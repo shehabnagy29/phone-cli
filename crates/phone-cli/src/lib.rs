@@ -185,6 +185,20 @@ pub fn dispatch_command(
                 backend::run_local_open(global, target)
             }
         }
+        Command::Wait(spec) => {
+            if global.cloud {
+                Err(CliError::bad_request("unsupported", "wait is local-only for now; --cloud is not supported"))
+            } else {
+                backend::run_local_wait(global, spec)
+            }
+        }
+        Command::Assert(spec) => {
+            if global.cloud {
+                Err(CliError::bad_request("unsupported", "assert is local-only for now; --cloud is not supported"))
+            } else {
+                backend::run_local_assert(global, spec)
+            }
+        }
         Command::Screenshot { path, base64 } => {
             if global.cloud {
                 cloud::run_cloud_screenshot(global, path.as_deref(), *base64)

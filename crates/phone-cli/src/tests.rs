@@ -18,7 +18,7 @@ use crate::backend::{
     adb_open_url_args, execute_engine_open, execute_engine_press, execute_engine_scroll,
     execute_engine_snapshot, execute_engine_snapshot_with_format, execute_engine_swipe,
     execute_engine_tap, execute_engine_type, is_url_target, map_interact_error, resolve_app_target,
-    scroll_points_for_direction, single_quote_sh, swipe_points_for_direction,
+    scroll_points_for_direction, single_quote_sh, swipe_points_for_direction, wait_satisfied,
 };
 use crate::browser_bridge::{
     decode_path_segment, encode_path_segment, is_allowed_ws_origin, is_valid_loopback_host,
@@ -29,7 +29,7 @@ use crate::cdp::{cdp_ws_call, fetch_devtools_tabs, probe_devtools_ws_url};
 use crate::cli::{
     parse_args, usage_for, BrowserProtocol, CdpAction, Command, DevicesAction, Direction,
     DoctorTarget, GlobalOptions, OutputFormat, SkillAction, SkillAgent, SkillScope,
-    SnapshotScreenshotSpec, SwipeSpec, TapSpec, TypeSpec,
+    SnapshotScreenshotSpec, SwipeSpec, TapSpec, TypeSpec, WaitSpec,
 };
 use crate::cloud::{
     build_cloud_browser_ws_url, build_cloud_interact_body, build_cloud_open_action,
@@ -220,6 +220,39 @@ fn parses_global_flags_anywhere_in_argv() {
             }
         })
     );
+}
+
+#[test]
+fn parses_wait_and_assert_verbs() {
+    assert_eq!(
+        parse_args(&s(&["wait", "--text", "المفضلة", "--timeout", "10"])).expect("wait").command,
+        Command::Wait(WaitSpec { selector: Selector::text("المفضلة"), timeout_secs: 10, gone: false, contains: false })
+    );
+    assert_eq!(
+        parse_args(&s(&["wait", "--desc", "Loading", "--gone", "--contains"])).expect("wait gone").command,
+        Command::Wait(WaitSpec { selector: Selector::desc("Loading").with_exact(false), timeout_secs: 30, gone: true, contains: true })
+    );
+    assert_eq!(
+        parse_args(&s(&["assert", "--res", "title"])).expect("assert").command,
+        Command::Assert(WaitSpec { selector: Selector::res("title"), timeout_secs: 30, gone: false, contains: false })
+    );
+    assert_eq!(
+        parse_args(&s(&["assert-text", "Egypt Radio"])).expect("assert-text").command,
+        Command::Assert(WaitSpec { selector: Selector::text("Egypt Radio"), timeout_secs: 30, gone: false, contains: false })
+    );
+    assert!(parse_args(&s(&["wait"])).is_err());
+    assert!(parse_args(&s(&["wait", "--text", "A", "--desc", "B"])).is_err());
+    assert!(parse_args(&s(&["wait", "--text", "A", "--timeout", "0"])).is_err());
+    assert!(parse_args(&s(&["assert", "--text", "A", "--timeout", "5"])).is_err());
+    assert!(parse_args(&s(&["assert-text"])).is_err());
+}
+
+#[test]
+fn wait_satisfied_predicate() {
+    assert!(wait_satisfied(1, false));
+    assert!(!wait_satisfied(0, false));
+    assert!(wait_satisfied(0, true));
+    assert!(!wait_satisfied(2, true));
 }
 
 #[test]

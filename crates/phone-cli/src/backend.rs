@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::adb::{
     android_keycode_for_name, android_keycode_for_press_key, classify_apple_device,
@@ -14,8 +14,8 @@ use lusor_drivers::adb::{
     FormFactor,
 };
 use lusor_drivers::interact::{
-    FillDispatch, Frame, InteractBackend, InteractElement, InteractEngine, InteractError, Point,
-    RawScreen, SnapshotScreen, Target,
+    match_elements, FillDispatch, Frame, InteractBackend, InteractElement, InteractEngine,
+    InteractError, Point, RawScreen, Selector, SnapshotScreen, Target,
 };
 use lusor_drivers::uiautomator::ScreenSize;
 use lusor_drivers::wda::{format_rect, WdaStatus};
@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 
 use crate::cli::{
     Direction, GlobalOptions, OutputFormat, SnapshotScreenshotSpec, SwipeSpec, TapSpec, TypeSpec,
+    WaitSpec,
 };
 use crate::cloud;
 use crate::device_aliases::{
@@ -3103,6 +3104,76 @@ pub fn run_local_open(global: &GlobalOptions, target: &str) -> Result<CommandOut
         let event = LiveActionEvent::banner("cli", "open", format_open_action_label(target));
         record_live_action_event_best_effort(session.platform, &session.device, &event);
         Ok(out)
+    })
+}
+
+fn selector_label(selector: &Selector) -> String {
+    format!("{} \"{}\"", selector.kind.as_str(), selector.value)
+}
+
+/// Pure predicate for `wait`/`assert`: satisfied when presence matches `gone`.
+#[must_use]
+pub fn wait_satisfied(match_count: usize, gone: bool) -> bool {
+    if gone { match_count == 0 } else { match_count > 0 }
+}
+
+/// Executes local `phone wait`: poll snapshots until the selector appears (or disappears).
+///
+/// # Errors
+/// Returns exit-1 `wait_timeout` when the deadline passes, or driver errors.
+pub fn run_local_wait(global: &GlobalOptions, spec: &WaitSpec) -> Result<CommandOutput, CliError> {
+    with_local_engine(global, |engine, _| {
+        let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs);
+        let mut polls = 0u64;
+        loop {
+            polls += 1;
+            let screen = engine.state().map_err(map_interact_error)?;
+            let count = match_elements(&screen.elements, &spec.selector).len();
+            if wait_satisfied(count, spec.gone) {
+                let label = selector_label(&spec.selector);
+                let state = if spec.gone { "gone" } else { "present" };
+                return Ok(CommandOutput::ok(
+                    format!("ok: {label} {state} (seq {}, {polls} poll(s))", screen.seq),
+                    json!({"action": "wait", "selector": label, "gone": spec.gone,
+                           "matches": count, "seq": screen.seq, "polls": polls}),
+                ));
+            }
+            if Instant::now() >= deadline {
+                let label = selector_label(&spec.selector);
+                let state = if spec.gone { "still present" } else { "not present" };
+                return Err(CliError::runtime(
+                    "wait_timeout",
+                    format!("{label} {state} after {}s ({polls} poll(s), seq {})", spec.timeout_secs, screen.seq),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    })
+}
+
+/// Executes local `phone assert` / `assert-text`: one snapshot, exit 0 or 1.
+///
+/// # Errors
+/// Returns exit-1 `assert_failed` when the condition does not hold, or driver errors.
+pub fn run_local_assert(global: &GlobalOptions, spec: &WaitSpec) -> Result<CommandOutput, CliError> {
+    with_local_engine(global, |engine, _| {
+        let screen = engine.state().map_err(map_interact_error)?;
+        let count = match_elements(&screen.elements, &spec.selector).len();
+        let label = selector_label(&spec.selector);
+        if wait_satisfied(count, spec.gone) {
+            let state = if spec.gone { "gone" } else { "present" };
+            Ok(CommandOutput::ok(
+                format!("ok: {label} {state} (seq {})", screen.seq),
+                json!({"action": "assert", "selector": label, "gone": spec.gone,
+                       "matches": count, "seq": screen.seq}),
+            ))
+        } else {
+            let state = if spec.gone { "still present" } else { "not present" };
+            Err(CliError::runtime(
+                "assert_failed",
+                format!("assert failed: {label} {state} (seq {})", screen.seq),
+            ))
+        }
     })
 }
 

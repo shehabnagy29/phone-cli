@@ -30,6 +30,9 @@ Commands:
   scroll <up|down|left|right>          Scroll the screen by direction and amount
   press <key>                          Press a hardware, keyboard, TV remote, or watch key
   open <app-or-url>                    Open an app alias, bundle/package ID, or URL
+  wait --text|--desc|--res <val>       Wait until an element appears (or --gone) [--timeout <s>]
+  assert --text|--desc|--res <val>     Exit 0 if element present (or --gone), 1 otherwise
+  assert-text <text>                   Exit 0 if text present, 1 otherwise
   screenshot [path] [--base64]         Capture the screen as PNG
   browser (cdp) <tabs|ws|url|eval|call> Inspect iOS 27+ Safari/WebView or Android Chrome/WebView
   map <show|route|validate|sanitize|record> Inspect, route, validate, scrub, or record app maps
@@ -243,6 +246,19 @@ pub enum DoctorTarget {
 pub struct TapSpec {
     /// Resolved target (`Ref`, `Selector`, or `Coords`).
     pub target: Target,
+}
+
+/// Parsed `phone wait` / `phone assert` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitSpec {
+    /// Selector to wait for (or, with `gone`, to wait to disappear).
+    pub selector: Selector,
+    /// Timeout in seconds for `wait` (`1..=600`, default `30`); unused by `assert`.
+    pub timeout_secs: u64,
+    /// Wait/assert for absence instead of presence.
+    pub gone: bool,
+    /// Match substrings instead of exact normalized strings.
+    pub contains: bool,
 }
 
 /// Parsed `phone type` specification.
@@ -900,6 +916,10 @@ pub enum Command {
         /// App name, package/bundle ID, or URL.
         target: String,
     },
+    /// `phone wait --text|--desc|--res <val> [--timeout <s>] [--gone] [--contains]`
+    Wait(WaitSpec),
+    /// `phone assert --text|--desc|--res <val> [--gone] [--contains]` / `phone assert-text <text>`
+    Assert(WaitSpec),
     /// `phone screenshot [path] [--base64]`
     Screenshot {
         /// Optional file path to save PNG bytes.
@@ -1189,6 +1209,9 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "scroll" => parse_scroll(tail)?,
         "press" => parse_press(tail)?,
         "open" => parse_open(tail)?,
+        "wait" => Command::Wait(parse_wait(tail, "wait")?),
+        "assert" => Command::Assert(parse_wait(tail, "assert")?),
+        "assert-text" => Command::Assert(parse_assert_text(tail)?),
         "screenshot" => parse_screenshot(tail)?,
         "browser" | "cdp" => Command::Cdp(parse_cdp(tail)?),
         "map" => Command::Map(parse_map(tail, mermaid_format)?),
@@ -1230,6 +1253,8 @@ pub fn usage_for(verb: Option<&str>) -> &'static str {
         Some("scroll") => "Usage: phone scroll <up|down|left|right> [--amount <0.05..0.95>]\n",
         Some("press") => "Usage: phone press <key>\n\nCore keys: home, back, enter, backspace, tab, escape, up, down, left, right, recent, search, volume-up, volume-down, power\nTV / D-pad / media keys: dpad_up (up), dpad_down (down), dpad_left (left), dpad_right (right), dpad_center (select, ok), menu, play_pause, media_play, media_pause, media_next, media_prev, rewind, fast_forward, channel_up, channel_down, mute, captions, guide, info\nWear OS / Watch keys: stem_primary (crown, watch_button), stem_1, stem_2, stem_3, sleep, wakeup\n",
         Some("open") => "Usage: phone open <app-name|bundle-id|package-name|url>\n",
+        Some("wait") => "Usage: phone wait --text|--desc|--res <val> [--timeout <1..600>] [--gone] [--contains] [--index <n>]\n",
+        Some("assert" | "assert-text") => "Usage: phone assert --text|--desc|--res <val> [--gone] [--contains] [--index <n>]\n       phone assert-text <text> [--gone] [--contains]\n",
         Some("screenshot") => "Usage: phone screenshot [path] [--base64]\n",
         Some("browser" | "cdp") => "Usage: phone browser <tabs|ws|url [new-url]|eval <js>|call <method> [params-json]> [--port <n>] [--tab <id-or-index>] [--protocol <webkit|cdp>] [--cdp-compat]\n       (alias: phone cdp ...)\n",
         Some("map") => "Usage: phone map show <path> [--format compact|markdown|json|mermaid]\n       phone map route <path> --to <target> [--app <app>] [--from-title <title>] [--max-depth <n>]\n       phone map validate <path> [--strict]\n       phone map sanitize <in-path> [--out <out-path> | --in-place] [--drop-points]\n       phone map record [--out <path>] [--steps <n>] [--interval-ms <n>] [--sanitize]\n",
@@ -1567,6 +1592,105 @@ fn parse_read(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Read {
         interactive,
         screenshot,
+    })
+}
+
+fn parse_wait(args: &[String], verb: &str) -> Result<WaitSpec, CliError> {
+    let mut text: Option<String> = None;
+    let mut desc: Option<String> = None;
+    let mut res: Option<String> = None;
+    let mut index: Option<usize> = None;
+    let mut timeout_secs: u64 = 30;
+    let mut gone = false;
+    let mut contains = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--text" || arg.starts_with("--text=") {
+            let val = take_opt_value(args, &mut idx, "--text")?;
+            set_unique(&mut text, val, "--text")?;
+        } else if arg == "--desc" || arg.starts_with("--desc=") {
+            let val = take_opt_value(args, &mut idx, "--desc")?;
+            set_unique(&mut desc, val, "--desc")?;
+        } else if arg == "--res" || arg.starts_with("--res=") {
+            let val = take_opt_value(args, &mut idx, "--res")?;
+            set_unique(&mut res, val, "--res")?;
+        } else if arg == "--index" || arg.starts_with("--index=") {
+            let val = take_opt_value(args, &mut idx, "--index")?;
+            index = Some(val.parse::<usize>().map_err(|_| {
+                CliError::bad_request("bad_request", "--index must be a non-negative integer")
+            })?);
+        } else if arg == "--timeout" || arg.starts_with("--timeout=") {
+            if verb != "wait" {
+                return Err(CliError::bad_request(
+                    "unsupported_option",
+                    "--timeout is only valid for wait",
+                ));
+            }
+            let val = take_opt_value(args, &mut idx, "--timeout")?;
+            timeout_secs = val.parse::<u64>().ok().filter(|v| (1..=600).contains(v)).ok_or_else(|| {
+                CliError::bad_request("bad_request", "--timeout must be an integer in 1..=600")
+            })?;
+        } else if arg == "--gone" {
+            gone = true;
+            idx += 1;
+        } else if arg == "--contains" {
+            contains = true;
+            idx += 1;
+        } else {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for {verb}"),
+            ));
+        }
+    }
+    let selector = match (text, desc, res) {
+        (Some(v), None, None) => Selector::text(v),
+        (None, Some(v), None) => Selector::desc(v),
+        (None, None, Some(v)) => Selector::res(v),
+        _ => {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("{verb} requires exactly one of --text, --desc, or --res"),
+            ))
+        }
+    };
+    let selector = selector.with_exact(!contains);
+    let selector = match index {
+        Some(i) => selector.with_index(i),
+        None => selector,
+    };
+    Ok(WaitSpec { selector, timeout_secs, gone, contains })
+}
+
+fn parse_assert_text(args: &[String]) -> Result<WaitSpec, CliError> {
+    let mut gone = false;
+    let mut contains = false;
+    let mut positionals: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--gone" => gone = true,
+            "--contains" => contains = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::bad_request(
+                    "unsupported_option",
+                    format!("unknown option \"{other}\" for assert-text"),
+                ))
+            }
+            _ => positionals.push(arg.clone()),
+        }
+    }
+    if positionals.len() != 1 {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "assert-text requires exactly one <text> argument",
+        ));
+    }
+    Ok(WaitSpec {
+        selector: Selector::text(require_non_empty(&positionals[0], "assert-text")?).with_exact(!contains),
+        timeout_secs: 30,
+        gone,
+        contains,
     })
 }
 
