@@ -74,6 +74,67 @@ pub const WALK_DENYLIST: &[&str] = &[
     "touch id",
     "navigate up",
     "back",
+    // Arabic equivalents (matched after Arabic folding, see
+    // `fold_arabic_label`): destructive, auth, payment, communication, back.
+    "حذف",
+    "احذف",
+    "إزالة",
+    "ازل",
+    "مسح",
+    "امسح",
+    "مسح البيانات",
+    "إعادة تعيين",
+    "إعادة ضبط",
+    "ضبط المصنع",
+    "تهيئة",
+    "فورمات",
+    "حذف الحساب",
+    "إغلاق الحساب",
+    "تعطيل الحساب",
+    "إلغاء التثبيت",
+    "حذف التطبيق",
+    "تسجيل الخروج",
+    "خروج",
+    "تسجيل الدخول",
+    "كلمة المرور",
+    "كلمة السر",
+    "رمز التحقق",
+    "رمز",
+    "بصمة",
+    "بصمة الإصبع",
+    "التعرف على الوجه",
+    "تحقق",
+    "سماح",
+    "منح الإذن",
+    "حظر",
+    "إبلاغ",
+    "شراء",
+    "اشتري",
+    "دفع",
+    "ادفع",
+    "الدفع",
+    "اشتراك",
+    "اشترك",
+    "إلغاء الاشتراك",
+    "طلب",
+    "اطلب",
+    "تأكيد الطلب",
+    "إتمام الشراء",
+    "تحويل",
+    "سحب",
+    "إيداع",
+    "بطاقة الائتمان",
+    "المحفظة",
+    "إرسال",
+    "ارسل",
+    "نشر",
+    "انشر",
+    "اتصال",
+    "اتصل",
+    "مكالمة",
+    "رجوع",
+    "عودة",
+    "السابق",
 ];
 
 /// One already-explored `(screen_key, label)` action persisted in a [`WalkCheckpoint`].
@@ -219,10 +280,29 @@ pub struct WalkOutcome {
     pub sanitize_stats: Option<SanitizeStats>,
 }
 
+/// Folds Arabic spelling variants so denylist matching cannot be evaded by
+/// diacritics/tatweel or hamza/teh-marbuta/alef-maksura spelling choices
+/// (e.g. "حَذْف", "إزالة" and "ازاله" all fold to the same form). Mirrors the
+/// selector folding in lusor-drivers' `normalize_words`.
+fn fold_arabic_label(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|ch| {
+            Some(match ch {
+                '\u{0640}' | '\u{064B}'..='\u{065F}' | '\u{0670}' => return None,
+                '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => '\u{0627}',
+                '\u{0629}' => '\u{0647}',
+                '\u{0649}' | '\u{0626}' => '\u{064A}',
+                '\u{0624}' => '\u{0648}',
+                other => other,
+            })
+        })
+        .collect()
+}
+
 /// Returns the matching denylist term if `label` contains any blocked word or phrase.
 #[must_use]
 pub fn match_denylist_term(label: &str) -> Option<&'static str> {
-    let normalized = map_name(label);
+    let normalized = fold_arabic_label(&map_name(label));
     if normalized.is_empty() {
         return None;
     }
@@ -236,7 +316,8 @@ pub fn match_denylist_term(label: &str) -> Option<&'static str> {
     }
 
     for &term in WALK_DENYLIST {
-        let term_words: Vec<&str> = term.split_whitespace().collect();
+        let folded_term = fold_arabic_label(term);
+        let term_words: Vec<&str> = folded_term.split_whitespace().collect();
         if term_words.is_empty() || term_words.len() > words.len() {
             continue;
         }

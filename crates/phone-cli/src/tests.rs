@@ -3824,6 +3824,20 @@ fn walk_bfs_denylist_dry_run_and_checkpoint_resume() {
     assert_eq!(match_denylist_term("Display & touch"), None);
     assert_eq!(match_denylist_term("Background apps"), None);
 
+    // Arabic denylist: destructive/auth/payment/communication/back match,
+    // including diacritic and spelling variants; benign labels do not.
+    assert_eq!(match_denylist_term("حذف الحساب"), Some("حذف"));
+    assert_eq!(match_denylist_term("حَذْف"), Some("حذف"));
+    assert_eq!(match_denylist_term("إزالة التطبيق"), Some("إزالة"));
+    assert_eq!(match_denylist_term("تسجيل الخروج"), Some("تسجيل الخروج"));
+    assert_eq!(match_denylist_term("إرسال الرسالة"), Some("إرسال"));
+    assert_eq!(match_denylist_term("شراء الآن"), Some("شراء"));
+    assert_eq!(match_denylist_term("كلمة المرور"), Some("كلمة المرور"));
+    assert_eq!(match_denylist_term("رجوع"), Some("رجوع"));
+    assert_eq!(match_denylist_term("الإعدادات"), None);
+    assert_eq!(match_denylist_term("المفضلة"), None);
+    assert_eq!(match_denylist_term("الشاشة والسطوع"), None);
+
     let tmp = tempfile::tempdir().expect("tempdir");
     let cp_path = tmp.path().join("walk.checkpoint.json");
     let out_path = tmp.path().join("final-map.json");

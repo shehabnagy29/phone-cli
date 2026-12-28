@@ -540,11 +540,45 @@ fn parse_canonical_non_neg_u64(digits: &str) -> Option<u64> {
     digits.parse::<u64>().ok()
 }
 
+/// Folds one character for selector matching: Arabic letter variants collapse
+/// to a canonical form, Arabic diacritics/tatweel are dropped, and Eastern
+/// Arabic numerals become ASCII digits. Returns `None` for dropped marks.
+/// This makes `--text`/`--desc` matching robust for Arabic-first UIs, where
+/// the same label is commonly spelled with or without hamza/diacritics and
+/// with ة/ه or ي/ى variation (e.g. "إعدادات" vs "اعدادات", "المفضلة" vs
+/// "المفضله").
+fn fold_selector_char(ch: char) -> Option<char> {
+    Some(match ch {
+        // Tatweel, harakat/diacritics, superscript alef, Qur'anic marks.
+        '\u{0640}' | '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06DC}'
+        | '\u{06DF}'..='\u{06E4}' | '\u{06E7}' | '\u{06E8}' | '\u{06EA}'..='\u{06ED}' => {
+            return None;
+        }
+        // Alef variants -> bare alef.
+        '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => '\u{0627}',
+        // Teh marbuta -> heh; alef maksura -> yeh; hamza carriers fold too.
+        '\u{0629}' => '\u{0647}',
+        '\u{0649}' | '\u{0626}' => '\u{064A}',
+        '\u{0624}' => '\u{0648}',
+        // Eastern Arabic numerals (both blocks) -> ASCII digits.
+        '\u{0660}'..='\u{0669}' => {
+            char::from_u32(u32::from(ch) - 0x0660 + u32::from('0')).unwrap_or(ch)
+        }
+        '\u{06F0}'..='\u{06F9}' => {
+            char::from_u32(u32::from(ch) - 0x06F0 + u32::from('0')).unwrap_or(ch)
+        }
+        other => other,
+    })
+}
+
 fn normalize_words(raw: &str) -> String {
     raw.split(is_js_whitespace)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+        .chars()
+        .filter_map(fold_selector_char)
+        .collect::<String>()
         .to_lowercase()
 }
 
@@ -1885,5 +1919,32 @@ mod tests {
             formatted: None,
         };
         assert!(!is_snapshot_continuous(&empty_snap, &empty_live, 0));
+    }
+
+    #[test]
+    fn arabic_selector_matching_folds_diacritics_and_letter_variants() {
+        // Diacritics/tatweel dropped; hamza/alef, teh-marbuta/heh and
+        // alef-maksura/yeh variants fold to one canonical spelling.
+        assert_eq!(normalize_words("حَذْف"), "حذف");
+        assert_eq!(normalize_words("حـــذف"), "حذف");
+        assert_eq!(normalize_words("الإعدادات"), "الاعدادات");
+        assert_eq!(normalize_words("المفضلة"), normalize_words("المفضله"));
+        assert_eq!(normalize_words("على"), normalize_words("علي"));
+        // Eastern Arabic numerals become ASCII digits.
+        assert_eq!(normalize_words("٩٨٫٢"), "98٫2");
+        assert_eq!(normalize_words("۱۲۳"), "123");
+
+        let els = vec![
+            sample_el("إعدادات الشاشة", None, None, "Button", [0, 0, 10, 10]),
+            sample_el("المفضلة", None, None, "Button", [0, 20, 10, 10]),
+            sample_el("٩٨.٢ FM", None, None, "Button", [0, 40, 10, 10]),
+        ];
+        assert_eq!(
+            match_elements(&els, &Selector::text("الاعدادات الشاشه")).len(),
+            1
+        );
+        assert_eq!(match_elements(&els, &Selector::text("المفضله")).len(), 1);
+        assert_eq!(match_elements(&els, &Selector::text("98.2 FM")).len(), 1);
+        assert_eq!(match_elements(&els, &Selector::text("حذف")).len(), 0);
     }
 }
