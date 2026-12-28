@@ -885,6 +885,8 @@ pub enum Command {
         interactive: bool,
         /// Optional simultaneous PNG screenshot capture.
         screenshot: Option<SnapshotScreenshotSpec>,
+        /// Emit only elements added/removed vs the previous persisted snapshot.
+        diff: bool,
     },
     /// `phone read` (clean Markdown screen output by default)
     Read {
@@ -1245,7 +1247,7 @@ pub fn usage_for(verb: Option<&str>) -> &'static str {
     match verb {
         Some("devices") => "Usage: phone devices [--cloud] [--wda-url <url>] [--vphone-sock <path> | --vphone-url <url>] [--json]\n       phone devices rename <id-or-name> <new-name>   (alias: name)\n       phone devices rename <id-or-name> --clear\n       phone devices unname <id-or-name>\n       phone devices wifi [id-or-name]                (alias: enable-wifi)\n",
         Some("doctor") => "Usage: phone doctor [ios|android|cloud] [--wda-url <url>] [--vphone-sock <path> | --vphone-url <url>] [--cloud] [--json]\n",
-        Some("snapshot" | "tree") => "Usage: phone snapshot [--interactive|-i] [--screenshot [path]] [--base64] [--format <compact|markdown|json>] [--device <id-or-name>] [--platform <ios|android>] [--cloud] [--json]\n",
+        Some("snapshot" | "tree") => "Usage: phone snapshot [--interactive|-i] [--diff] [--screenshot [path]] [--base64] [--format <compact|markdown|json>] [--device <id-or-name>] [--platform <ios|android>] [--cloud] [--json]\n",
         Some("read") => "Usage: phone read [--interactive|-i] [--screenshot [path]] [--base64] [--format <compact|markdown|json>] [--device <id-or-name>] [--platform <ios|android>] [--cloud] [--json]\n",
         Some("tap") => "Usage: phone tap <ref> [--seq <n>]\n       phone tap <x> <y>\n       phone tap --text|--desc|--res <val> [--index <n>]\n",
         Some("type") => "Usage: phone type <text> [--ref <eN> [--seq <n>] | --text|--desc|--res <val> [--index <n>]] [--clear] [--submit]\n",
@@ -1510,8 +1512,9 @@ fn parse_doctor(args: &[String]) -> Result<Command, CliError> {
 fn parse_snapshot_or_read(
     args: &[String],
     verb: &str,
-) -> Result<(bool, Option<SnapshotScreenshotSpec>), CliError> {
+) -> Result<(bool, Option<SnapshotScreenshotSpec>, bool), CliError> {
     let mut interactive = false;
+    let mut diff = false;
     let mut screenshot_seen = false;
     let mut screenshot_path: Option<String> = None;
     let mut base64 = false;
@@ -1519,7 +1522,16 @@ fn parse_snapshot_or_read(
 
     while idx < args.len() {
         let arg = args[idx].as_str();
-        if arg == "-i" || arg == "--interactive" {
+        if arg == "--diff" {
+            if verb != "snapshot" {
+                return Err(CliError::bad_request(
+                    "unsupported_option",
+                    "--diff is only valid for snapshot",
+                ));
+            }
+            diff = true;
+            idx += 1;
+        } else if arg == "-i" || arg == "--interactive" {
             interactive = true;
             idx += 1;
         } else if arg == "--base64" {
@@ -1576,19 +1588,20 @@ fn parse_snapshot_or_read(
         path: screenshot_path,
         base64,
     });
-    Ok((interactive, screenshot))
+    Ok((interactive, screenshot, diff))
 }
 
 fn parse_snapshot(args: &[String]) -> Result<Command, CliError> {
-    let (interactive, screenshot) = parse_snapshot_or_read(args, "snapshot")?;
+    let (interactive, screenshot, diff) = parse_snapshot_or_read(args, "snapshot")?;
     Ok(Command::Snapshot {
         interactive,
         screenshot,
+        diff,
     })
 }
 
 fn parse_read(args: &[String]) -> Result<Command, CliError> {
-    let (interactive, screenshot) = parse_snapshot_or_read(args, "read")?;
+    let (interactive, screenshot, _diff) = parse_snapshot_or_read(args, "read")?;
     Ok(Command::Read {
         interactive,
         screenshot,

@@ -18,7 +18,8 @@ use crate::backend::{
     adb_open_url_args, execute_engine_open, execute_engine_press, execute_engine_scroll,
     execute_engine_snapshot, execute_engine_snapshot_with_format, execute_engine_swipe,
     execute_engine_tap, execute_engine_type, is_url_target, map_interact_error, resolve_app_target,
-    scroll_points_for_direction, single_quote_sh, swipe_points_for_direction, wait_satisfied,
+    scroll_points_for_direction, single_quote_sh, snapshot_diff, swipe_points_for_direction,
+    wait_satisfied,
 };
 use crate::browser_bridge::{
     decode_path_segment, encode_path_segment, is_allowed_ws_origin, is_valid_loopback_host,
@@ -223,6 +224,43 @@ fn parses_global_flags_anywhere_in_argv() {
 }
 
 #[test]
+fn parses_snapshot_diff_flag() {
+    assert_eq!(
+        parse_args(&s(&["snapshot", "--diff"])).expect("diff").command,
+        Command::Snapshot { interactive: false, screenshot: None, diff: true }
+    );
+    assert!(parse_args(&s(&["read", "--diff"])).is_err());
+}
+
+#[test]
+fn snapshot_diff_reports_added_and_removed() {
+    let el = |r: &str, text: &str| InteractElement {
+        r#ref: Some(r.to_string()),
+        frame: [0, 0, 100, 50],
+        text: Some(text.to_string()),
+        desc: None,
+        id: None,
+        class: "android.widget.TextView".to_string(),
+        value: None,
+        range: None,
+        checked: None,
+        selected: None,
+        disabled: None,
+        focused: None,
+    };
+    let prev = SnapshotScreen { seq: 1, size: None, app: None, elements: vec![el("e0", "All"), el("e1", "Favorites")], formatted: None };
+    let cur = SnapshotScreen { seq: 2, size: None, app: None, elements: vec![el("e0", "All"), el("e1", "Music")], formatted: None };
+    let (added, removed) = snapshot_diff(Some(&prev), &cur);
+    assert_eq!(added, vec!["[e1] Music".to_string()]);
+    assert_eq!(removed, vec!["[e1] Favorites".to_string()]);
+    let (added, removed) = snapshot_diff(None, &cur);
+    assert_eq!(added.len(), 2);
+    assert!(removed.is_empty());
+    let (added, removed) = snapshot_diff(Some(&cur), &cur);
+    assert!(added.is_empty() && removed.is_empty());
+}
+
+#[test]
 fn parses_wait_and_assert_verbs() {
     assert_eq!(
         parse_args(&s(&["wait", "--text", "المفضلة", "--timeout", "10"])).expect("wait").command,
@@ -273,6 +311,7 @@ fn parses_all_thirteen_verbs_and_aliases() {
         Command::Snapshot {
             interactive: true,
             screenshot: None,
+            diff: false,
         }
     );
     assert_eq!(
@@ -553,6 +592,7 @@ fn session_persistence_and_locking_work_atomically() {
         cloud_task_id: None,
         seq: 4,
         snapshot: None,
+        screen_size: Some(ScreenSize::new(1080, 2400)),
     };
     save_session(tmp.path(), &session).expect("save");
     let loaded = load_session_optional(tmp.path(), &key)
@@ -1726,6 +1766,7 @@ fn parses_browser_and_cdp_alias_call_ws_read_and_format_flags() {
         Command::Read {
             interactive: true,
             screenshot: None,
+            diff: false,
         }
     );
     assert_eq!(
@@ -2788,6 +2829,7 @@ fn mcp_supports_phone_browser_phone_read_and_phone_cdp_alias() {
         Command::Read {
             interactive: true,
             screenshot: None,
+            diff: false,
         }
     );
     assert_eq!(read_global.read_output_format(), OutputFormat::Markdown);
@@ -10224,6 +10266,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 path: None,
                 base64: false,
             }),
+            diff: false,
         }
     );
     assert_eq!(
@@ -10236,6 +10279,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 path: Some("out.png".to_string()),
                 base64: false,
             }),
+            diff: false,
         }
     );
     assert_eq!(
@@ -10248,6 +10292,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 path: None,
                 base64: true,
             }),
+            diff: false,
         }
     );
     assert_eq!(
@@ -10260,6 +10305,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 path: Some("shot.png".to_string()),
                 base64: true,
             }),
+            diff: false,
         }
     );
     assert_eq!(
@@ -10286,6 +10332,7 @@ fn devices_subcommands_and_snapshot_screenshot_cli_parsing() {
                 path: None,
                 base64: false,
             }),
+            diff: false,
         }
     );
 
@@ -11199,6 +11246,7 @@ fn snapshot_screenshot_attachment_png_dimensions_and_mcp_image_content() {
                 path: None,
                 base64: true,
             }),
+            diff: false,
         }
     );
 
@@ -11211,6 +11259,7 @@ fn snapshot_screenshot_attachment_png_dimensions_and_mcp_image_content() {
             Command::Snapshot {
                 interactive,
                 screenshot,
+                diff: _,
             } => {
                 let mut out = format_snapshot_output(
                     &screen_clone,

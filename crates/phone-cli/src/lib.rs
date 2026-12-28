@@ -126,11 +126,16 @@ pub fn dispatch_command(
         Command::Snapshot {
             interactive,
             screenshot,
+            diff,
         } => {
             if global.cloud {
-                cloud::run_cloud_snapshot(global, *interactive, screenshot.as_ref())
+                if *diff {
+                    Err(CliError::bad_request("unsupported", "snapshot --diff is local-only for now; --cloud is not supported"))
+                } else {
+                    cloud::run_cloud_snapshot(global, *interactive, screenshot.as_ref())
+                }
             } else {
-                backend::run_local_snapshot(global, *interactive, screenshot.as_ref())
+                backend::run_local_snapshot(global, *interactive, screenshot.as_ref(), *diff)
             }
         }
         Command::Read {

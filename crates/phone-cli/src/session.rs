@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::interact::SnapshotScreen;
+use lusor_drivers::uiautomator::ScreenSize;
 use lusor_format::Platform;
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,9 @@ pub struct PersistedSession {
     /// Last active snapshot when still valid across turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotScreen>,
+    /// Cached display size (`wm size`) so later snapshots skip re-probing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_size: Option<ScreenSize>,
 }
 
 /// Derives a safe default session key from mode, platform, and device identifier.

@@ -2191,12 +2191,13 @@ where
             cloud_task_id: None,
             seq: 0,
             snapshot: None,
+            screen_size: None,
         },
     };
 
     let backend = match target {
         ResolvedLocalTarget::Android { serial } => BoxedLocalBackend::Android(LocalAdbBackend {
-            client: AdbClient::new(serial),
+            client: AdbClient::new(serial).with_screen_size_hint(session.screen_size),
         }),
         ResolvedLocalTarget::IosNative { device_id, driver } => {
             BoxedLocalBackend::Ios(LocalIosBackend {
@@ -2224,6 +2225,9 @@ where
     let result = f(&mut engine, &mut session);
 
     session.seq = engine.seq();
+    if let Some(size) = engine.active_snapshot().and_then(|s| s.size) {
+        session.screen_size = Some(size);
+    }
     session.snapshot = engine.take_active_snapshot();
     save_session(&sessions_dir, &session)?;
 
@@ -2922,11 +2926,102 @@ pub fn run_local_snapshot(
     global: &GlobalOptions,
     interactive: bool,
     screenshot: Option<&SnapshotScreenshotSpec>,
+    diff: bool,
 ) -> Result<CommandOutput, CliError> {
     let fmt = global.output_format();
-    with_local_engine(global, |engine, _| {
+    with_local_engine(global, |engine, session| {
+        if diff {
+            let previous = session.snapshot.clone();
+            let screen = engine.state().map_err(map_interact_error)?;
+            return Ok(format_snapshot_diff(previous.as_ref(), &screen));
+        }
         execute_local_snapshot_or_read(engine, interactive, fmt, false, screenshot)
     })
+}
+
+/// Stable identity signature for one element in snapshot diffs (ref excluded: refs shift).
+fn element_signature(el: &InteractElement) -> String {
+    format!(
+        "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        el.text, el.desc, el.id, el.class, el.frame, el.value, el.checked, el.selected,
+        el.disabled, el.focused
+    )
+}
+
+fn element_diff_label(el: &InteractElement) -> String {
+    let label = el.semantic_label().unwrap_or_else(|| el.class.clone());
+    match &el.r#ref {
+        Some(r) => format!("[{r}] {label}"),
+        None => label,
+    }
+}
+
+/// Multiset diff of two snapshots: `(added, removed)` element labels.
+///
+/// Elements are matched by content signature, so identical repeated rows count
+/// correctly and pure ref renumbering produces no diff.
+#[must_use]
+pub fn snapshot_diff(
+    previous: Option<&SnapshotScreen>,
+    current: &SnapshotScreen,
+) -> (Vec<String>, Vec<String>) {
+    let mut prev_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if let Some(prev) = previous {
+        for el in &prev.elements {
+            *prev_counts.entry(element_signature(el)).or_insert(0) += 1;
+        }
+    }
+    let mut added = Vec::new();
+    for el in &current.elements {
+        let sig = element_signature(el);
+        match prev_counts.get_mut(&sig) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => added.push(element_diff_label(el)),
+        }
+    }
+    let mut removed = Vec::new();
+    if let Some(prev) = previous {
+        let mut cur_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for el in &current.elements {
+            *cur_counts.entry(element_signature(el)).or_insert(0) += 1;
+        }
+        for el in &prev.elements {
+            let sig = element_signature(el);
+            match cur_counts.get_mut(&sig) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => removed.push(element_diff_label(el)),
+            }
+        }
+    }
+    (added, removed)
+}
+
+/// Formats `snapshot --diff` output (text + JSON) vs the previous persisted snapshot.
+#[must_use]
+pub fn format_snapshot_diff(
+    previous: Option<&SnapshotScreen>,
+    current: &SnapshotScreen,
+) -> CommandOutput {
+    let (added, removed) = snapshot_diff(previous, current);
+    let prev_seq = previous.map(|s| s.seq);
+    let mut text = format!(
+        "seq={} diff vs {}: +{} -{}",
+        current.seq,
+        prev_seq.map_or_else(|| "none".to_string(), |s| format!("seq {s}")),
+        added.len(),
+        removed.len()
+    );
+    for label in &added {
+        let _ = write!(text, "\n+ {label}");
+    }
+    for label in &removed {
+        let _ = write!(text, "\n- {label}");
+    }
+    CommandOutput::ok(
+        text,
+        json!({"action": "snapshot_diff", "seq": current.seq, "previousSeq": prev_seq,
+               "added": added, "removed": removed}),
+    )
 }
 
 /// Executes local `phone read` (Markdown by default unless overridden by `--format`/`--json`),

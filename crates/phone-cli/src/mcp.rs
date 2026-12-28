@@ -336,6 +336,7 @@ pub fn parse_mcp_tool_call(
             Command::Snapshot {
                 interactive,
                 screenshot,
+                diff: false,
             }
         }
         "phone_read" => {

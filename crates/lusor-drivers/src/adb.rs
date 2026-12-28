@@ -1282,6 +1282,7 @@ pub struct AdbClient {
     serial: Option<String>,
     timeout: Duration,
     sdk_level: OnceLock<Option<u32>>,
+    screen_size: OnceLock<Option<ScreenSize>>,
 }
 
 impl AdbClient {
@@ -1293,6 +1294,7 @@ impl AdbClient {
             serial: Some(serial.into()),
             timeout: DEFAULT_ADB_TIMEOUT,
             sdk_level: OnceLock::new(),
+            screen_size: OnceLock::new(),
         }
     }
 
@@ -1304,6 +1306,7 @@ impl AdbClient {
             serial: None,
             timeout: DEFAULT_ADB_TIMEOUT,
             sdk_level: OnceLock::new(),
+            screen_size: OnceLock::new(),
         }
     }
 
@@ -1319,6 +1322,22 @@ impl AdbClient {
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Seeds the cached display size (e.g. restored from a persisted session) so
+    /// `capture_ui` can skip the extra `wm size` spawn. Ignored if already cached.
+    #[must_use]
+    pub fn with_screen_size_hint(self, size: Option<ScreenSize>) -> Self {
+        if let Some(size) = size {
+            let _ = self.screen_size.set(Some(size));
+        }
+        self
+    }
+
+    /// Returns the cached display size, if one was seeded or already probed.
+    #[must_use]
+    pub fn cached_screen_size(&self) -> Option<ScreenSize> {
+        self.screen_size.get().copied().flatten()
     }
 
     /// Returns the bound device serial, if any.
@@ -1508,7 +1527,14 @@ impl AdbClient {
     /// Returns an error if `uiautomator dump` fails.
     pub fn capture_ui(&self) -> Result<AndroidUiCapture, AdbError> {
         let xml = self.dump_ui_xml()?;
-        let physical = self.wm_size().ok();
+        let physical = match self.screen_size.get() {
+            Some(cached) => *cached,
+            None => {
+                let probed = self.wm_size().ok();
+                let _ = self.screen_size.set(probed);
+                probed
+            }
+        };
         let parsed = parse_uiautomator_hierarchy(&xml, physical);
         let formatted = format_elements(&parsed.nodes, &FormatOptions::default());
         Ok(AndroidUiCapture {
