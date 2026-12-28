@@ -1825,7 +1825,6 @@ fn parses_browser_and_cdp_alias_call_ws_read_and_format_flags() {
         Command::Read {
             interactive: true,
             screenshot: None,
-            diff: false,
         }
     );
     assert_eq!(
@@ -2888,7 +2887,6 @@ fn mcp_supports_phone_browser_phone_read_and_phone_cdp_alias() {
         Command::Read {
             interactive: true,
             screenshot: None,
-            diff: false,
         }
     );
     assert_eq!(read_global.read_output_format(), OutputFormat::Markdown);

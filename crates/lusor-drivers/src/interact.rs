@@ -1958,7 +1958,7 @@ mod tests {
             sample_el("٩٨.٢ FM", None, None, "Button", [0, 40, 10, 10]),
         ];
         assert_eq!(
-            match_elements(&els, &Selector::text("الاعدادات الشاشه")).len(),
+            match_elements(&els, &Selector::text("اعدادات الشاشه")).len(),
             1
         );
         assert_eq!(match_elements(&els, &Selector::text("المفضله")).len(), 1);
