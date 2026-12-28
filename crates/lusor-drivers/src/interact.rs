@@ -1049,6 +1049,24 @@ impl<B: InteractBackend> InteractEngine<B> {
         Ok(resolved)
     }
 
+    /// Long-presses `target` by holding at its resolved point for `duration_ms`.
+    ///
+    /// # Errors
+    /// Returns target resolution (including [`InteractError::StaleRef`]) or driver errors.
+    pub fn long_press(&mut self, target: &Target, duration_ms: u32) -> Result<ResolvedTarget, InteractError> {
+        if duration_ms == 0 {
+            return Err(InteractError::InvalidTarget(
+                "long-press requires positive durationMs".to_string(),
+            ));
+        }
+        let resolved = self.resolve_target(target)?;
+        self.invalidate();
+        self.backend
+            .swipe(resolved.point, resolved.point, duration_ms.clamp(1, 10_000))
+            .map_err(InteractError::Driver)?;
+        Ok(resolved)
+    }
+
     /// Fills `target` with `text`.
     ///
     /// Validates `text` (non-empty, no NUL bytes, within [`MAX_TEXT_CHARS`]) before resolving

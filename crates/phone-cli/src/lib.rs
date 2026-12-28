@@ -204,6 +204,41 @@ pub fn dispatch_command(
                 backend::run_local_assert(global, spec)
             }
         }
+        Command::LongPress(spec) => {
+            if global.cloud {
+                Err(CliError::bad_request("unsupported", "long-press is local-only for now; --cloud is not supported"))
+            } else {
+                backend::run_local_long_press(global, spec)
+            }
+        }
+        Command::Install(spec) => {
+            if global.cloud {
+                Err(CliError::bad_request("unsupported", "install is local-only; --cloud is not supported"))
+            } else {
+                backend::run_local_install(global, spec)
+            }
+        }
+        Command::Uninstall { package, keep_data } => {
+            if global.cloud {
+                Err(CliError::bad_request("unsupported", "uninstall is local-only; --cloud is not supported"))
+            } else {
+                backend::run_local_uninstall(global, package, *keep_data)
+            }
+        }
+        Command::ClearData { package } => {
+            if global.cloud {
+                Err(CliError::bad_request("unsupported", "clear-data is local-only; --cloud is not supported"))
+            } else {
+                backend::run_local_clear_data(global, package)
+            }
+        }
+        Command::Logcat(spec) => {
+            if global.cloud {
+                Err(CliError::bad_request("unsupported", "logcat is local-only; --cloud is not supported"))
+            } else {
+                backend::run_local_logcat(global, spec)
+            }
+        }
         Command::Screenshot { path, base64 } => {
             if global.cloud {
                 cloud::run_cloud_screenshot(global, path.as_deref(), *base64)

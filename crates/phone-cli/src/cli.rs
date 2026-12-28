@@ -33,6 +33,11 @@ Commands:
   wait --text|--desc|--res <val>       Wait until an element appears (or --gone) [--timeout <s>]
   assert --text|--desc|--res <val>     Exit 0 if element present (or --gone), 1 otherwise
   assert-text <text>                   Exit 0 if text present, 1 otherwise
+  long-press <ref|x y|--text|...>      Long-press by ref, coordinates, or selector [--ms <n>]
+  install <apk> [--no-replace]         Install an APK (Android)
+  uninstall <package> [--keep-data]    Uninstall a package (Android)
+  clear-data <package>                 Clear app data (Android)
+  logcat [--tail <n>] [--grep <text>]  Print recent logcat lines (Android)
   screenshot [path] [--base64]         Capture the screen as PNG
   browser (cdp) <tabs|ws|url|eval|call> Inspect iOS 27+ Safari/WebView or Android Chrome/WebView
   map <show|route|validate|sanitize|record> Inspect, route, validate, scrub, or record app maps
@@ -259,6 +264,33 @@ pub struct WaitSpec {
     pub gone: bool,
     /// Match substrings instead of exact normalized strings.
     pub contains: bool,
+}
+
+/// Parsed `phone long-press` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongPressSpec {
+    /// Resolved target (`Ref`, `Selector`, or `Coords`).
+    pub target: Target,
+    /// Hold duration in milliseconds (`1..=10000`, default `600`).
+    pub duration_ms: u32,
+}
+
+/// Parsed `phone install` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSpec {
+    /// APK file path on this computer.
+    pub path: String,
+    /// Pass `-r` to replace an existing install (default `true`).
+    pub replace: bool,
+}
+
+/// Parsed `phone logcat` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogcatSpec {
+    /// Number of trailing lines to fetch (`1..=10000`, default `200`).
+    pub tail: usize,
+    /// Optional case-insensitive substring filter.
+    pub grep: Option<String>,
 }
 
 /// Parsed `phone type` specification.
@@ -922,6 +954,24 @@ pub enum Command {
     Wait(WaitSpec),
     /// `phone assert --text|--desc|--res <val> [--gone] [--contains]` / `phone assert-text <text>`
     Assert(WaitSpec),
+    /// `phone long-press ... [--ms <n>]`
+    LongPress(LongPressSpec),
+    /// `phone install <apk> [--no-replace]`
+    Install(InstallSpec),
+    /// `phone uninstall <package> [--keep-data]`
+    Uninstall {
+        /// Package name to uninstall.
+        package: String,
+        /// Keep app data/cache (`-k`).
+        keep_data: bool,
+    },
+    /// `phone clear-data <package>`
+    ClearData {
+        /// Package name whose data is cleared.
+        package: String,
+    },
+    /// `phone logcat [--tail <n>] [--grep <text>]`
+    Logcat(LogcatSpec),
     /// `phone screenshot [path] [--base64]`
     Screenshot {
         /// Optional file path to save PNG bytes.
@@ -1214,6 +1264,11 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "wait" => Command::Wait(parse_wait(tail, "wait")?),
         "assert" => Command::Assert(parse_wait(tail, "assert")?),
         "assert-text" => Command::Assert(parse_assert_text(tail)?),
+        "long-press" => Command::LongPress(parse_long_press(tail)?),
+        "install" => Command::Install(parse_install(tail)?),
+        "uninstall" => parse_uninstall(tail)?,
+        "clear-data" => parse_clear_data(tail)?,
+        "logcat" => Command::Logcat(parse_logcat(tail)?),
         "screenshot" => parse_screenshot(tail)?,
         "browser" | "cdp" => Command::Cdp(parse_cdp(tail)?),
         "map" => Command::Map(parse_map(tail, mermaid_format)?),
@@ -1257,6 +1312,11 @@ pub fn usage_for(verb: Option<&str>) -> &'static str {
         Some("open") => "Usage: phone open <app-name|bundle-id|package-name|url>\n",
         Some("wait") => "Usage: phone wait --text|--desc|--res <val> [--timeout <1..600>] [--gone] [--contains] [--index <n>]\n",
         Some("assert" | "assert-text") => "Usage: phone assert --text|--desc|--res <val> [--gone] [--contains] [--index <n>]\n       phone assert-text <text> [--gone] [--contains]\n",
+        Some("long-press") => "Usage: phone long-press <ref> [--seq <n>] [--ms <1..10000>]\n       phone long-press <x> <y> [--ms <n>]\n       phone long-press --text|--desc|--res <val> [--index <n>] [--ms <n>]\n",
+        Some("install") => "Usage: phone install <apk> [--no-replace]\n",
+        Some("uninstall") => "Usage: phone uninstall <package> [--keep-data]\n",
+        Some("clear-data") => "Usage: phone clear-data <package>\n",
+        Some("logcat") => "Usage: phone logcat [--tail <1..10000>] [--grep <text>]\n",
         Some("screenshot") => "Usage: phone screenshot [path] [--base64]\n",
         Some("browser" | "cdp") => "Usage: phone browser <tabs|ws|url [new-url]|eval <js>|call <method> [params-json]> [--port <n>] [--tab <id-or-index>] [--protocol <webkit|cdp>] [--cdp-compat]\n       (alias: phone cdp ...)\n",
         Some("map") => "Usage: phone map show <path> [--format compact|markdown|json|mermaid]\n       phone map route <path> --to <target> [--app <app>] [--from-title <title>] [--max-depth <n>]\n       phone map validate <path> [--strict]\n       phone map sanitize <in-path> [--out <out-path> | --in-place] [--drop-points]\n       phone map record [--out <path>] [--steps <n>] [--interval-ms <n>] [--sanitize]\n",
@@ -1705,6 +1765,91 @@ fn parse_assert_text(args: &[String]) -> Result<WaitSpec, CliError> {
         gone,
         contains,
     })
+}
+
+fn parse_long_press(args: &[String]) -> Result<LongPressSpec, CliError> {
+    let mut duration_ms: u32 = 600;
+    let mut rest: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--ms" || arg.starts_with("--ms=") {
+            let val = take_opt_value(args, &mut idx, "--ms")?;
+            duration_ms = val.parse::<u32>().ok().filter(|v| (1..=10_000).contains(v)).ok_or_else(|| {
+                CliError::bad_request("bad_request", "--ms must be an integer in 1..=10000")
+            })?;
+        } else {
+            rest.push(args[idx].clone());
+            idx += 1;
+        }
+    }
+    let tap = parse_tap(&rest)?;
+    Ok(LongPressSpec { target: tap.target, duration_ms })
+}
+
+fn parse_install(args: &[String]) -> Result<InstallSpec, CliError> {
+    let mut replace = true;
+    let mut positionals: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--no-replace" => replace = false,
+            "-r" | "--replace" => replace = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::bad_request("unsupported_option", format!("unknown option \"{other}\" for install")))
+            }
+            _ => positionals.push(arg.clone()),
+        }
+    }
+    if positionals.len() != 1 {
+        return Err(CliError::bad_request("bad_request", "install requires exactly one <apk> argument"));
+    }
+    Ok(InstallSpec { path: require_non_empty(&positionals[0], "install")?, replace })
+}
+
+fn parse_uninstall(args: &[String]) -> Result<Command, CliError> {
+    let mut keep_data = false;
+    let mut positionals: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--keep-data" | "-k" => keep_data = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::bad_request("unsupported_option", format!("unknown option \"{other}\" for uninstall")))
+            }
+            _ => positionals.push(arg.clone()),
+        }
+    }
+    if positionals.len() != 1 {
+        return Err(CliError::bad_request("bad_request", "uninstall requires exactly one <package> argument"));
+    }
+    Ok(Command::Uninstall { package: require_non_empty(&positionals[0], "uninstall")?, keep_data })
+}
+
+fn parse_clear_data(args: &[String]) -> Result<Command, CliError> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return Err(CliError::bad_request("bad_request", "clear-data requires exactly one <package> argument"));
+    }
+    Ok(Command::ClearData { package: require_non_empty(&args[0], "clear-data")? })
+}
+
+fn parse_logcat(args: &[String]) -> Result<LogcatSpec, CliError> {
+    let mut tail: usize = 200;
+    let mut grep: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--tail" || arg.starts_with("--tail=") {
+            let val = take_opt_value(args, &mut idx, "--tail")?;
+            tail = val.parse::<usize>().ok().filter(|v| (1..=10_000).contains(v)).ok_or_else(|| {
+                CliError::bad_request("bad_request", "--tail must be an integer in 1..=10000")
+            })?;
+        } else if arg == "--grep" || arg.starts_with("--grep=") {
+            let val = take_opt_value(args, &mut idx, "--grep")?;
+            set_unique(&mut grep, val, "--grep")?;
+        } else {
+            return Err(CliError::bad_request("unsupported_option", format!("unknown option \"{arg}\" for logcat")));
+        }
+    }
+    Ok(LogcatSpec { tail, grep })
 }
 
 #[allow(clippy::too_many_lines)]

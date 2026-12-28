@@ -1837,6 +1837,91 @@ impl AdbClient {
         Ok(())
     }
 
+    /// Installs an APK via `adb install [-r] <path>`; returns trimmed stdout.
+    ///
+    /// # Errors
+    /// Returns [`AdbError::CommandFailed`] if install fails or reports `Failure [...]`.
+    pub fn install_apk(&self, path: &str, replace: bool) -> Result<String, AdbError> {
+        let mut args: Vec<&str> = vec!["install"];
+        if replace { args.push("-r"); }
+        args.push(path);
+        let out = self.run_raw_with_timeout(&args, "install", Duration::from_secs(300))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() || stdout.contains("Failure") {
+            return Err(AdbError::CommandFailed {
+                command: "install".to_string(),
+                code: out.status.code(),
+                detail: first_diagnostic_line(&stdout, &stderr, out.status.code()),
+            });
+        }
+        Ok(stdout.trim().to_string())
+    }
+
+    /// Uninstalls a package via `adb uninstall [-k] <package>`; returns trimmed stdout.
+    ///
+    /// # Errors
+    /// Returns [`AdbError::InvalidInput`] for a bad package name or
+    /// [`AdbError::CommandFailed`] if uninstall fails.
+    pub fn uninstall_package(&self, package: &str, keep_data: bool) -> Result<String, AdbError> {
+        validate_package_name(package)?;
+        let mut args: Vec<&str> = vec!["uninstall"];
+        if keep_data { args.push("-k"); }
+        args.push(package);
+        let out = self.run_raw(&args, "uninstall")?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() || stdout.contains("Failure") {
+            return Err(AdbError::CommandFailed {
+                command: "uninstall".to_string(),
+                code: out.status.code(),
+                detail: first_diagnostic_line(&stdout, &stderr, out.status.code()),
+            });
+        }
+        Ok(stdout.trim().to_string())
+    }
+
+    /// Clears app data via `adb shell pm clear <package>`.
+    ///
+    /// # Errors
+    /// Returns [`AdbError::InvalidInput`] for a bad package name or
+    /// [`AdbError::CommandFailed`] if `pm clear` fails.
+    pub fn clear_data(&self, package: &str) -> Result<String, AdbError> {
+        validate_package_name(package)?;
+        let stdout = self.run_shell_checked(&["pm", "clear", package], "shell pm clear")?;
+        Ok(stdout.trim().to_string())
+    }
+
+    /// Returns the last `lines` logcat lines (`adb logcat -d -t <lines>`),
+    /// optionally filtered to lines containing `grep` (case-insensitive).
+    ///
+    /// # Errors
+    /// Returns [`AdbError::CommandFailed`] if logcat fails.
+    pub fn logcat_tail(&self, lines: usize, grep: Option<&str>) -> Result<String, AdbError> {
+        let n = lines.clamp(1, 10_000).to_string();
+        let out = self.run_raw(&["logcat", "-d", "-t", &n], "logcat -d")?;
+        if !out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(AdbError::CommandFailed {
+                command: "logcat -d".to_string(),
+                code: out.status.code(),
+                detail: first_diagnostic_line(&stdout, &stderr, out.status.code()),
+            });
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        Ok(match grep {
+            Some(needle) if !needle.is_empty() => {
+                let needle = needle.to_ascii_lowercase();
+                text.lines()
+                    .filter(|l| l.to_ascii_lowercase().contains(&needle))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => text.trim_end().to_string(),
+        })
+    }
+
     /// Creates an `adb forward` port mapping and returns trimmed stdout.
     ///
     /// # Errors

@@ -30,7 +30,8 @@ use crate::cdp::{cdp_ws_call, fetch_devtools_tabs, probe_devtools_ws_url};
 use crate::cli::{
     parse_args, usage_for, BrowserProtocol, CdpAction, Command, DevicesAction, Direction,
     DoctorTarget, GlobalOptions, OutputFormat, SkillAction, SkillAgent, SkillScope,
-    SnapshotScreenshotSpec, SwipeSpec, TapSpec, TypeSpec, WaitSpec,
+    InstallSpec, LogcatSpec, LongPressSpec, SnapshotScreenshotSpec, SwipeSpec, TapSpec,
+    TypeSpec, WaitSpec,
 };
 use crate::cloud::{
     build_cloud_browser_ws_url, build_cloud_interact_body, build_cloud_open_action,
@@ -258,6 +259,41 @@ fn snapshot_diff_reports_added_and_removed() {
     assert!(removed.is_empty());
     let (added, removed) = snapshot_diff(Some(&cur), &cur);
     assert!(added.is_empty() && removed.is_empty());
+}
+
+#[test]
+fn parses_long_press_and_app_management_verbs() {
+    assert_eq!(
+        parse_args(&s(&["long-press", "--text", "Favorites", "--ms", "900"])).expect("lp").command,
+        Command::LongPress(LongPressSpec { target: Target::Selector(Selector::text("Favorites")), duration_ms: 900 })
+    );
+    assert_eq!(
+        parse_args(&s(&["long-press", "100", "200"])).expect("lp xy").command,
+        Command::LongPress(LongPressSpec { target: Target::Coords(Point { x: 100, y: 200 }), duration_ms: 600 })
+    );
+    assert!(parse_args(&s(&["long-press", "100", "200", "--ms", "0"])).is_err());
+    assert_eq!(
+        parse_args(&s(&["install", "app.apk"])).expect("install").command,
+        Command::Install(InstallSpec { path: "app.apk".to_string(), replace: true })
+    );
+    assert_eq!(
+        parse_args(&s(&["install", "app.apk", "--no-replace"])).expect("install nr").command,
+        Command::Install(InstallSpec { path: "app.apk".to_string(), replace: false })
+    );
+    assert_eq!(
+        parse_args(&s(&["uninstall", "com.example.app", "--keep-data"])).expect("uninstall").command,
+        Command::Uninstall { package: "com.example.app".to_string(), keep_data: true }
+    );
+    assert_eq!(
+        parse_args(&s(&["clear-data", "com.example.app"])).expect("clear").command,
+        Command::ClearData { package: "com.example.app".to_string() }
+    );
+    assert_eq!(
+        parse_args(&s(&["logcat", "--tail", "50", "--grep", "egypt"])).expect("logcat").command,
+        Command::Logcat(LogcatSpec { tail: 50, grep: Some("egypt".to_string()) })
+    );
+    assert!(parse_args(&s(&["install"])).is_err());
+    assert!(parse_args(&s(&["logcat", "--tail", "0"])).is_err());
 }
 
 #[test]

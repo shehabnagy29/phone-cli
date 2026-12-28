@@ -25,8 +25,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::cli::{
-    Direction, GlobalOptions, OutputFormat, SnapshotScreenshotSpec, SwipeSpec, TapSpec, TypeSpec,
-    WaitSpec,
+    Direction, GlobalOptions, InstallSpec, LogcatSpec, LongPressSpec, OutputFormat,
+    SnapshotScreenshotSpec, SwipeSpec, TapSpec, TypeSpec, WaitSpec,
 };
 use crate::cloud;
 use crate::device_aliases::{
@@ -3270,6 +3270,97 @@ pub fn run_local_assert(global: &GlobalOptions, spec: &WaitSpec) -> Result<Comma
             ))
         }
     })
+}
+
+/// Executes local `phone long-press`.
+///
+/// # Errors
+/// Returns [`CliError`] on stale ref, missing element, or driver failure.
+pub fn run_local_long_press(
+    global: &GlobalOptions,
+    spec: &LongPressSpec,
+) -> Result<CommandOutput, CliError> {
+    with_local_engine(global, |engine, _| {
+        let resolved = engine
+            .long_press(&spec.target, spec.duration_ms)
+            .map_err(map_interact_error)?;
+        Ok(CommandOutput::ok(
+            format!("ok: long-pressed ({}, {}) for {}ms", resolved.point.x, resolved.point.y, spec.duration_ms),
+            json!({"action": "long_press", "x": resolved.point.x, "y": resolved.point.y,
+                   "durationMs": spec.duration_ms, "ref": resolved.r#ref,
+                   "label": resolved.semantic_label}),
+        ))
+    })
+}
+
+fn android_client(global: &GlobalOptions, verb: &str) -> Result<AdbClient, CliError> {
+    match resolve_local_target(global)? {
+        ResolvedLocalTarget::Android { serial } => Ok(AdbClient::new(serial)),
+        _ => Err(CliError::bad_request(
+            "unsupported",
+            format!("{verb} is Android-only"),
+        )),
+    }
+}
+
+/// Executes local `phone install <apk>` (Android).
+///
+/// # Errors
+/// Returns [`CliError`] on non-Android target or install failure.
+pub fn run_local_install(global: &GlobalOptions, spec: &InstallSpec) -> Result<CommandOutput, CliError> {
+    if !Path::new(&spec.path).is_file() {
+        return Err(CliError::bad_request("bad_request", format!("APK not found: {}", spec.path)));
+    }
+    let client = android_client(global, "install")?;
+    let out = client.install_apk(&spec.path, spec.replace)
+        .map_err(|e| CliError::runtime("install_error", e.to_string()))?;
+    Ok(CommandOutput::ok(
+        format!("ok: installed {} ({out})", spec.path),
+        json!({"action": "install", "path": spec.path, "replace": spec.replace, "output": out}),
+    ))
+}
+
+/// Executes local `phone uninstall <package>` (Android).
+///
+/// # Errors
+/// Returns [`CliError`] on non-Android target or uninstall failure.
+pub fn run_local_uninstall(global: &GlobalOptions, package: &str, keep_data: bool) -> Result<CommandOutput, CliError> {
+    let client = android_client(global, "uninstall")?;
+    let out = client.uninstall_package(package, keep_data)
+        .map_err(|e| CliError::runtime("uninstall_error", e.to_string()))?;
+    Ok(CommandOutput::ok(
+        format!("ok: uninstalled {package} ({out})"),
+        json!({"action": "uninstall", "package": package, "keepData": keep_data, "output": out}),
+    ))
+}
+
+/// Executes local `phone clear-data <package>` (Android).
+///
+/// # Errors
+/// Returns [`CliError`] on non-Android target or `pm clear` failure.
+pub fn run_local_clear_data(global: &GlobalOptions, package: &str) -> Result<CommandOutput, CliError> {
+    let client = android_client(global, "clear-data")?;
+    let out = client.clear_data(package)
+        .map_err(|e| CliError::runtime("clear_data_error", e.to_string()))?;
+    Ok(CommandOutput::ok(
+        format!("ok: cleared data for {package} ({out})"),
+        json!({"action": "clear_data", "package": package, "output": out}),
+    ))
+}
+
+/// Executes local `phone logcat [--tail <n>] [--grep <text>]` (Android, read-only).
+///
+/// # Errors
+/// Returns [`CliError`] on non-Android target or logcat failure.
+pub fn run_local_logcat(global: &GlobalOptions, spec: &LogcatSpec) -> Result<CommandOutput, CliError> {
+    let client = android_client(global, "logcat")?;
+    let text = client.logcat_tail(spec.tail, spec.grep.as_deref())
+        .map_err(|e| CliError::runtime("logcat_error", e.to_string()))?;
+    let lines = if text.is_empty() { 0 } else { text.lines().count() };
+    Ok(CommandOutput::ok(
+        text.clone(),
+        json!({"action": "logcat", "tail": spec.tail, "grep": spec.grep, "lines": lines, "log": text}),
+    ))
 }
 
 /// Executes local `phone screenshot`.
