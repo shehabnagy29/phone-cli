@@ -33,7 +33,8 @@ mod tests;
 use serde_json::json;
 
 use crate::cli::{
-    parse_args, usage_for, Command, DevicesAction, GlobalOptions, OutputFormat, VERSION,
+    parse_args, usage_for, CdpAction, Command, DevicesAction, GlobalOptions, MapAction,
+    OutputFormat, SkillAction, WdaAction, VERSION,
 };
 use crate::output::{emit_error, emit_output, CliError, CommandOutput};
 
@@ -86,6 +87,57 @@ fn has_json_hint(args: &[String]) -> bool {
     false
 }
 
+/// Returns `true` when `PHONE_CLI_READ_ONLY` is set to `1`/`true`/`yes` (case-insensitive).
+#[must_use]
+pub fn read_only_enabled() -> bool {
+    std::env::var("PHONE_CLI_READ_ONLY").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    })
+}
+
+/// Returns `true` for commands that change device, app, or host state.
+///
+/// Read-only commands (`devices` list, `doctor`, `snapshot`, `read`, `wait`, `assert`,
+/// `screenshot`, `logcat`, `map show/route/validate`, `skill show`, `wda status`,
+/// `walk --dry-run`, `live --read-only`, browser `tabs`/`ws`) return `false`.
+#[must_use]
+pub fn command_is_mutating(command: &Command) -> bool {
+    match command {
+        Command::Help(_)
+        | Command::Version
+        | Command::Doctor(_)
+        | Command::Snapshot { .. }
+        | Command::Read { .. }
+        | Command::Wait(_)
+        | Command::Assert(_)
+        | Command::Screenshot { .. }
+        | Command::Logcat(_)
+        | Command::Watch(_)
+        | Command::Mcp => false,
+        Command::Devices(action) => !matches!(action, DevicesAction::List),
+        Command::Cdp(action) => !matches!(action, CdpAction::Tabs { .. } | CdpAction::Ws { .. }),
+        Command::Map(action) => matches!(
+            action,
+            MapAction::Sanitize { .. } | MapAction::Record { .. }
+        ),
+        Command::Walk(spec) => !spec.dry_run,
+        Command::Live(spec) => !spec.read_only,
+        Command::Skill(action) => matches!(action, SkillAction::Install { .. }),
+        Command::Wda(action) => !matches!(action, WdaAction::Status(_)),
+        Command::Tap(_)
+        | Command::Type(_)
+        | Command::Swipe(_)
+        | Command::Scroll { .. }
+        | Command::Press { .. }
+        | Command::Open { .. }
+        | Command::LongPress(_)
+        | Command::Install(_)
+        | Command::Uninstall { .. }
+        | Command::ClearData { .. }
+        | Command::Record(_) => true,
+    }
+}
+
 /// Executes a parsed [`Command`] with [`GlobalOptions`] and returns its [`CommandOutput`].
 ///
 /// # Errors
@@ -96,6 +148,12 @@ pub fn dispatch_command(
     global: &GlobalOptions,
     command: &Command,
 ) -> Result<CommandOutput, CliError> {
+    if read_only_enabled() && command_is_mutating(command) {
+        return Err(CliError::bad_request(
+            "read_only",
+            "PHONE_CLI_READ_ONLY is set: mutating commands are refused",
+        ));
+    }
     match command {
         Command::Help(verb) => {
             let text = usage_for(verb.as_deref());

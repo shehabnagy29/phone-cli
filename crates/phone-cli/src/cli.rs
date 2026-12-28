@@ -61,6 +61,9 @@ Global Options (accepted anywhere):
   --json                               Output structured JSON on every command
   -V, --version                        Print version
   -h, --help                           Show help
+
+Environment:
+  PHONE_CLI_READ_ONLY=1                Refuse mutating commands (tap/type/install/...)
 ";
 
 /// Output format controlled by `--format` or `--json`.

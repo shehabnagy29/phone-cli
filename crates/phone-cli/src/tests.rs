@@ -38,7 +38,7 @@ use crate::cloud::{
     build_cloud_press_action, build_cloud_tap_action, build_cloud_type_actions,
     parse_cloud_snapshot_output, validate_cloud_api_url,
 };
-use crate::dispatch_command;
+use crate::{command_is_mutating, dispatch_command};
 use crate::ios_native::{
     extract_webinspector_eval_value, ios_devices_from_entries, ios_doctor_from_report,
     map_ios_press_action, parse_native_snapshot_json, parse_raw_screen_json,
@@ -294,6 +294,29 @@ fn parses_long_press_and_app_management_verbs() {
     );
     assert!(parse_args(&s(&["install"])).is_err());
     assert!(parse_args(&s(&["logcat", "--tail", "0"])).is_err());
+}
+
+#[test]
+fn read_only_guard_classifies_mutating_commands() {
+    let cmd = |args: &[&str]| parse_args(&s(args)).expect("parse").command;
+    for args in [
+        vec!["snapshot"], vec!["read"], vec!["devices"], vec!["doctor"],
+        vec!["wait", "--text", "A"], vec!["assert-text", "A"], vec!["logcat"],
+        vec!["screenshot"], vec!["skill", "show"], vec!["walk", "--dry-run"],
+        vec!["live", "--read-only"],
+    ] {
+        assert!(!command_is_mutating(&cmd(&args)), "{args:?} should be read-only");
+    }
+    for args in [
+        vec!["tap", "1", "2"], vec!["type", "hi"], vec!["swipe", "up"],
+        vec!["press", "home"], vec!["open", "com.example.app"],
+        vec!["long-press", "1", "2"], vec!["install", "a.apk"],
+        vec!["uninstall", "com.example.app"], vec!["clear-data", "com.example.app"],
+        vec!["walk"], vec!["live"], vec!["skill", "install"],
+        vec!["devices", "rename", "x", "y"],
+    ] {
+        assert!(command_is_mutating(&cmd(&args)), "{args:?} should be mutating");
+    }
 }
 
 #[test]
