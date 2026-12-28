@@ -1688,20 +1688,6 @@ impl AdbClient {
         Ok(())
     }
 
-    /// Types text into the focused Android field.
-    ///
-    /// ASCII lines use `input text`; non-ASCII lines (such as Korean Hangul)
-    /// set the clipboard via `cmd clipboard set-text` and paste it with Ctrl+V, falling back to
-    /// `KEYCODE_PASTE` when `input keycombination` is unsupported.
-    /// If `cmd clipboard` is unsupported (including exit-0 `No shell command implementation.`),
-    /// returns an error without pasting stale clipboard contents. The previous
-    /// clipboard is saved via `cmd clipboard get-text` when supported and restored
-    /// after pasting (cleared when it cannot be read), so typed text is not left behind.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AdbError::InvalidInput`] if `text` is empty, contains NUL bytes, or exceeds
-    /// [`MAX_TEXT_CHARS`], or [`AdbError::CommandFailed`] / [`AdbError::TimedOut`] if `adb` fails.
     /// Best-effort read of the current clipboard text via `cmd clipboard get-text`.
     ///
     /// Returns `None` when the device does not support it (older Android builds
@@ -1720,7 +1706,8 @@ impl AdbClient {
         {
             return None;
         }
-        Some(stdout.strip_suffix('\n').unwrap_or(&stdout).strip_suffix('\r').unwrap_or(stdout.strip_suffix('\n').unwrap_or(&stdout)).to_string())
+        let trimmed = stdout.strip_suffix('\n').unwrap_or(&stdout);
+        Some(trimmed.strip_suffix('\r').unwrap_or(trimmed).to_string())
     }
 
     /// Best-effort clipboard restore after paste-typing: put back the saved text,
@@ -1734,6 +1721,20 @@ impl AdbClient {
         );
     }
 
+    /// Types text into the focused Android field.
+    ///
+    /// ASCII lines use `input text`; non-ASCII lines (such as Korean Hangul)
+    /// set the clipboard via `cmd clipboard set-text` and paste it with Ctrl+V, falling back to
+    /// `KEYCODE_PASTE` when `input keycombination` is unsupported.
+    /// If `cmd clipboard` is unsupported (including exit-0 `No shell command implementation.`),
+    /// returns an error without pasting stale clipboard contents. The previous
+    /// clipboard is saved via `cmd clipboard get-text` when supported and restored
+    /// after pasting (cleared when it cannot be read), so typed text is not left behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdbError::InvalidInput`] if `text` is empty, contains NUL bytes, or exceeds
+    /// [`MAX_TEXT_CHARS`], or [`AdbError::CommandFailed`] / [`AdbError::TimedOut`] if `adb` fails.
     pub fn text(&self, text: &str) -> Result<(), AdbError> {
         validate_text(text)?;
 
