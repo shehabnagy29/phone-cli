@@ -1694,14 +1694,62 @@ impl AdbClient {
     /// set the clipboard via `cmd clipboard set-text` and paste it with Ctrl+V, falling back to
     /// `KEYCODE_PASTE` when `input keycombination` is unsupported.
     /// If `cmd clipboard` is unsupported (including exit-0 `No shell command implementation.`),
-    /// returns an error without pasting stale clipboard contents.
+    /// returns an error without pasting stale clipboard contents. The previous
+    /// clipboard is saved via `cmd clipboard get-text` when supported and restored
+    /// after pasting (cleared when it cannot be read), so typed text is not left behind.
     ///
     /// # Errors
     ///
     /// Returns [`AdbError::InvalidInput`] if `text` is empty, contains NUL bytes, or exceeds
     /// [`MAX_TEXT_CHARS`], or [`AdbError::CommandFailed`] / [`AdbError::TimedOut`] if `adb` fails.
+    /// Best-effort read of the current clipboard text via `cmd clipboard get-text`.
+    ///
+    /// Returns `None` when the device does not support it (older Android builds
+    /// only implement `set-text`), so callers can fall back to clearing.
+    fn clipboard_get_text(&self) -> Option<String> {
+        let output = self
+            .run_raw(&["shell", "cmd", "clipboard", "get-text"], "shell cmd clipboard get-text")
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if clipboard_unsupported_reason(&stdout, &stderr).is_some()
+            || has_android_shell_error(&format!("{stdout}\n{stderr}"))
+        {
+            return None;
+        }
+        Some(stdout.strip_suffix('\n').unwrap_or(&stdout).strip_suffix('\r').unwrap_or(stdout.strip_suffix('\n').unwrap_or(&stdout)).to_string())
+    }
+
+    /// Best-effort clipboard restore after paste-typing: put back the saved text,
+    /// or clear the clipboard when the previous contents could not be read, so
+    /// typed (possibly sensitive) text is not left behind.
+    fn clipboard_restore(&self, saved: Option<&str>) {
+        let quoted = single_quote_sh(saved.unwrap_or(""));
+        let _ = self.run_raw(
+            &["shell", "cmd", "clipboard", "set-text", &quoted],
+            "shell cmd clipboard set-text (restore)",
+        );
+    }
+
     pub fn text(&self, text: &str) -> Result<(), AdbError> {
         validate_text(text)?;
+
+        // Save the clipboard before the first non-ASCII (paste-typed) line so it
+        // can be restored afterwards; ASCII lines never touch the clipboard.
+        let needs_clipboard = text.lines().any(|l| !l.is_ascii() && !l.is_empty());
+        let saved_clipboard = if needs_clipboard { self.clipboard_get_text() } else { None };
+        let mut clipboard_touched = false;
+        let result = self.text_inner(text, &mut clipboard_touched);
+        if clipboard_touched {
+            self.clipboard_restore(saved_clipboard.as_deref());
+        }
+        result
+    }
+
+    fn text_inner(&self, text: &str, clipboard_touched: &mut bool) -> Result<(), AdbError> {
 
         for (idx, line) in text.split('\n').enumerate() {
             let line = line.strip_suffix('\r').unwrap_or(line);
@@ -1747,6 +1795,7 @@ impl AdbClient {
                         detail: first_diagnostic_line(&stdout, &stderr, output.status.code()),
                     });
                 }
+                *clipboard_touched = true;
                 self.paste()?;
             }
         }
@@ -2763,6 +2812,36 @@ exit 0"#,
             "must paste with Ctrl+V, which Flutter text fields handle: {calls}"
         );
         assert!(!calls.contains("keyevent 279"), "must paste once: {calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restores_previous_clipboard_after_non_ascii_typing() {
+        let _guard = STUB_ADB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log = tmp.path().join("calls.log");
+        let stub = write_stub_adb(
+            tmp.path(),
+            &format!(
+                r#"printf '%s\n' "$*" >> "{}"
+if [ "$4" = "cmd" ] && [ "$5" = "clipboard" ] && [ "$6" = "get-text" ]; then
+  printf 'old-clip\n'
+fi
+exit 0"#,
+                log.display()
+            ),
+        );
+
+        let client = AdbClient::new("emulator-5554").with_adb_path(stub.display().to_string());
+        client.text("شاورما").expect("type Arabic text");
+
+        let calls = std::fs::read_to_string(&log).expect("read log");
+        let get_pos = calls.find("cmd clipboard get-text").expect("get-text first");
+        let set_pos = calls.find("cmd clipboard set-text").expect("set-text");
+        let restore_pos = calls.rfind("cmd clipboard set-text 'old-clip'").expect("restore old clipboard");
+        assert!(get_pos < set_pos && set_pos < restore_pos, "{calls}");
     }
 
     #[cfg(unix)]
