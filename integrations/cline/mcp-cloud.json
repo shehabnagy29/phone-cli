@@ -3,6 +3,9 @@
     "phone": {
       "command": "npx",
       "args": ["-y", "phone-cli", "mcp", "--cloud"],
+      "env": {
+        "LUSOR_API_KEY": "${env:LUSOR_API_KEY}"
+      },
       "disabled": false,
       "autoApprove": []
     }

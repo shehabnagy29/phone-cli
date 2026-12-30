@@ -1,0 +1,5 @@
+Package {
+    name: "phone_cli_blood"
+    version: "0.3.0"
+    entry: "phone_cli_blood.main"
+}

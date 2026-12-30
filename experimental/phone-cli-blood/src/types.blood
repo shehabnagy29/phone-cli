@@ -1,0 +1,390 @@
+namespace phone_cli_blood
+
+/// Axis-aligned rectangle in device pixels.
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub left: i64,
+    pub top: i64,
+    pub right: i64,
+    pub bottom: i64,
+}
+
+/// Display dimensions in device pixels or points.
+@derive(Copy, Eq, Show)
+pub struct ScreenSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Mobile platform target.
+@derive(Copy, Eq, Show)
+pub enum Platform {
+    Android,
+    Ios,
+}
+
+/// Returns the lowercase wire name for a platform.
+pub fn Platform.as_str(p: Platform) -> str {
+    match p {
+        Platform.Android => "android",
+        Platform.Ios => "ios",
+    }
+}
+
+/// Hardware or virtual device form factor.
+@derive(Copy, Eq, Show)
+pub enum FormFactor {
+    Phone,
+    Tablet,
+    Tv,
+    Watch,
+    Vision,
+    Foldable,
+    Desktop,
+}
+
+/// Returns the canonical lowercase wire name for a FormFactor.
+pub fn FormFactor.as_str(ff: FormFactor) -> str {
+    match ff {
+        FormFactor.Phone => "phone",
+        FormFactor.Tablet => "tablet",
+        FormFactor.Tv => "tv",
+        FormFactor.Watch => "watch",
+        FormFactor.Vision => "vision",
+        FormFactor.Foldable => "foldable",
+        FormFactor.Desktop => "desktop",
+    }
+}
+
+/// Operating system variant reported on local devices.
+@derive(Copy, Eq, Show)
+pub enum DeviceOs {
+    Android,
+    AndroidTv,
+    FireTv,
+    WearOs,
+    Ios,
+    IpadOs,
+    TvOs,
+    WatchOs,
+    VisionOs,
+}
+
+/// Returns the canonical lowercase wire name for a DeviceOs.
+pub fn DeviceOs.as_str(os: DeviceOs) -> str {
+    match os {
+        DeviceOs.Android => "android",
+        DeviceOs.AndroidTv => "android-tv",
+        DeviceOs.FireTv => "fire-tv",
+        DeviceOs.WearOs => "wear-os",
+        DeviceOs.Ios => "ios",
+        DeviceOs.IpadOs => "ipados",
+        DeviceOs.TvOs => "tvos",
+        DeviceOs.WatchOs => "watchos",
+        DeviceOs.VisionOs => "visionos",
+    }
+}
+
+priv fn classify_apple_token(raw: str, allow_loose_name: bool) -> Option<(FormFactor, DeviceOs)> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.is_empty() {
+        return .None
+    }
+    if lower.starts_with("appletv")
+        || lower.contains("apple tv")
+        || lower.contains("appletv")
+        || lower.starts_with("tvos")
+        || (!allow_loose_name && lower == "tv")
+    {
+        return .Some((FormFactor.Tv, DeviceOs.TvOs))
+    }
+    if lower.starts_with("realitydevice")
+        || lower.contains("realitydevice")
+        || lower.starts_with("visionos")
+        || lower.starts_with("xros")
+        || lower.contains("vision pro")
+        || lower.contains("apple vision")
+        || (!allow_loose_name && lower == "vision")
+    {
+        return .Some((FormFactor.Vision, DeviceOs.VisionOs))
+    }
+    if lower.starts_with("watch") || lower.contains("apple watch") || lower.starts_with("watchos") {
+        return .Some((FormFactor.Watch, DeviceOs.WatchOs))
+    }
+    if lower.starts_with("ipad")
+        || lower.contains("ipad")
+        || lower.starts_with("ipados")
+        || (!allow_loose_name && lower == "tablet")
+    {
+        return .Some((FormFactor.Tablet, DeviceOs.IpadOs))
+    }
+    if lower.starts_with("iphone19,4")
+        || lower.contains("iphone19,4")
+        || lower.contains("iphone duo")
+        || (!allow_loose_name && lower == "foldable")
+    {
+        return .Some((FormFactor.Foldable, DeviceOs.Ios))
+    }
+    if lower.starts_with("iphone")
+        || lower.contains("iphone")
+        || lower.starts_with("ipod")
+        || lower.starts_with("vphone")
+        || lower.starts_with("vresearch")
+        || (!allow_loose_name && (lower == "ios" || lower == "phone"))
+    {
+        return .Some((FormFactor.Phone, DeviceOs.Ios))
+    }
+    .None
+}
+
+/// Classifies an Apple physical, simulator, or virtual device into (FormFactor, DeviceOs).
+/// Prefers runtime and hardware model/device_type identifiers over user-assigned display name.
+pub fn classify_apple_device(
+    model: Option<str>,
+    device_type: Option<str>,
+    runtime: Option<str>,
+    name: Option<str>,
+) -> Option<(FormFactor, DeviceOs)> {
+    if runtime is .Some(rt_raw) {
+        let rt = std.text.ascii_lower_str(rt_raw.trim())
+        if !rt.is_empty() {
+            if rt.starts_with("tvos") {
+                return .Some((FormFactor.Tv, DeviceOs.TvOs))
+            }
+            if rt.starts_with("watchos") {
+                return .Some((FormFactor.Watch, DeviceOs.WatchOs))
+            }
+            if rt.starts_with("xros") || rt.starts_with("visionos") {
+                return .Some((FormFactor.Vision, DeviceOs.VisionOs))
+            }
+            if rt.starts_with("ipados") {
+                return .Some((FormFactor.Tablet, DeviceOs.IpadOs))
+            }
+            if rt.starts_with("ios") {
+                if model is .Some(m) {
+                    if classify_apple_token(m, false) is .Some(c) { return .Some(c) }
+                }
+                if device_type is .Some(dt) {
+                    if classify_apple_token(dt, false) is .Some(c) { return .Some(c) }
+                }
+                if name is .Some(n) {
+                    if classify_apple_token(n, true) is .Some(c) { return .Some(c) }
+                }
+                return .Some((FormFactor.Phone, DeviceOs.Ios))
+            }
+        }
+    }
+    if model is .Some(m) {
+        if classify_apple_token(m, false) is .Some(c) { return .Some(c) }
+    }
+    if device_type is .Some(dt) {
+        if classify_apple_token(dt, false) is .Some(c) { return .Some(c) }
+    }
+    if name is .Some(n) {
+        if classify_apple_token(n, true) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn csv_has_ci(csv: str, needle: str) -> bool {
+    let want = std.text.ascii_lower_str(needle)
+    for tok in csv.split(",") {
+        if std.text.ascii_lower_str(tok.trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn features_has_ci(features: Vec<str>, needle: str) -> bool {
+    let want = std.text.ascii_lower_str(needle)
+    for raw in features {
+        let t = raw.trim()
+        let feat = if t.starts_with("feature:") { t[8..t.len()].trim() } else { t }
+        if std.text.ascii_lower_str(feat) == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Classifies an Android device into (FormFactor, DeviceOs) from build characteristics,
+/// manufacturer/model properties, and pm feature entries.
+pub fn classify_android_form_factor(
+    characteristics: str,
+    manufacturer: str,
+    model: str,
+    features: Vec<str>,
+) -> (FormFactor, DeviceOs) {
+    if features_has_ci(features, "android.hardware.type.watch") || csv_has_ci(characteristics, "watch") {
+        return (FormFactor.Watch, DeviceOs.WearOs)
+    }
+
+    let mf_lower = std.text.ascii_lower_str(manufacturer.trim())
+    let model_lower = std.text.ascii_lower_str(model.trim())
+    let is_amazon = mf_lower.contains("amazon")
+    let has_tv_feature = features_has_ci(features, "android.software.leanback")
+        || features_has_ci(features, "android.hardware.type.television")
+        || csv_has_ci(characteristics, "tv")
+    let is_fire_tv_model = model_lower.starts_with("aft")
+        || model_lower.contains("fire tv")
+        || model_lower.contains("firetv")
+
+    if features_has_ci(features, "amazon.hardware.fire_tv")
+        || (is_amazon && (has_tv_feature || is_fire_tv_model))
+    {
+        return (FormFactor.Tv, DeviceOs.FireTv)
+    }
+    if has_tv_feature {
+        return (FormFactor.Tv, DeviceOs.AndroidTv)
+    }
+    if features_has_ci(features, "android.hardware.type.pc")
+        || csv_has_ci(characteristics, "desktop")
+        || csv_has_ci(characteristics, "pc")
+    {
+        return (FormFactor.Desktop, DeviceOs.Android)
+    }
+    if features_has_ci(features, "android.hardware.sensor.hinge_angle")
+        || csv_has_ci(characteristics, "foldable")
+    {
+        return (FormFactor.Foldable, DeviceOs.Android)
+    }
+    if csv_has_ci(characteristics, "tablet") {
+        return (FormFactor.Tablet, DeviceOs.Android)
+    }
+    (FormFactor.Phone, DeviceOs.Android)
+}
+
+/// Infers (FormFactor, DeviceOs) for an Android device from adb devices -l metadata.
+pub fn classify_android_device_hint(
+    model: Option<str>,
+    product: Option<str>,
+    device: Option<str>,
+) -> (FormFactor, DeviceOs) {
+    let raw_model = model ?? ""
+    let combined = std.text.ascii_lower_str("$raw_model ${product ?? ""} ${device ?? ""}")
+    let characteristics = ""
+    let manufacturer = ""
+    let features: Vec<str> = []
+
+    if combined.contains("gwear") || combined.contains("wearos") || combined.contains("watch") {
+        characteristics = "watch"
+    } else if combined.contains("firetv") || combined.contains("fire_tv") || combined.contains(" aft") || combined.starts_with("aft") {
+        characteristics = "tv"
+        manufacturer = "Amazon"
+        features.push("amazon.hardware.fire_tv")
+    } else if combined.contains("_atv") || combined.contains("android_tv") || combined.contains("androidtv")
+        || combined.contains("chromecast") || combined.contains("shield") || combined.contains("bravia")
+        || combined.contains("adt-")
+    {
+        characteristics = "tv"
+        features.push("android.software.leanback")
+    } else if combined.contains("tablet") || combined.contains("pixel_tablet") || combined.contains("tab_") {
+        characteristics = "tablet"
+    } else if combined.contains("fold") || combined.contains("flip") {
+        characteristics = "foldable"
+    }
+    classify_android_form_factor(characteristics, manufacturer, raw_model, features)
+}
+
+/// Boolean flags from AccessibilityNodeInfo.
+@derive(Copy, Eq, Show)
+pub struct NodeFlags {
+    pub clickable: bool = false,
+    pub focusable: bool = false,
+    pub checkable: bool = false,
+    pub scrollable: bool = false,
+    pub long_clickable: bool = false,
+    pub focused: bool = false,
+    pub enabled: bool = false,
+    pub checked: Option<bool> = .None,
+    pub selected: Option<bool> = .None,
+    pub password: Option<bool> = .None,
+}
+
+/// Current, minimum, and maximum value of a slider, progress bar, or rating bar.
+@derive(Copy)
+pub struct NodeRange {
+    pub current: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// Row membership metadata for web and native lists.
+@derive(Eq)
+pub struct NodeRow {
+    pub index: i64,
+    pub count: i64,
+    pub list: str,
+}
+
+/// Scroll axis of an on-screen scrollable container.
+@derive(Copy, Eq, Show)
+pub enum ScrollAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// One node from an accessibility-tree walk in depth-first pre-order.
+pub struct StructuredNode {
+    pub stable_id: str = "",
+    pub class_name: str = "",
+    pub resource_id: Option<str> = .None,
+    pub text: Option<str> = .None,
+    pub content_desc: Option<str> = .None,
+    pub bounds: Bounds = Bounds { left: 0, top: 0, right: 0, bottom: 0 },
+    pub depth: u64 = 0,
+    pub visibility_pct: f64 = 100.0,
+    pub flags: NodeFlags = NodeFlags {},
+    pub range: Option<NodeRange> = .None,
+    pub offscreen: Option<bool> = .None,
+    pub row: Option<NodeRow> = .None,
+    pub can_scroll_forward: Option<bool> = .None,
+    pub can_scroll_backward: Option<bool> = .None,
+    pub scroll_axis: Option<ScrollAxis> = .None,
+    pub drawing_order: Option<u32> = .None,
+    pub item_count: Option<u32> = .None,
+    pub from_index: Option<u32> = .None,
+    pub to_index: Option<u32> = .None,
+    pub input_method: Option<bool> = .None,
+}
+
+/// Presentation tier for element formatting.
+@derive(Copy, Eq, Show)
+pub enum Verbosity {
+    Compact,
+    Default,
+    Full,
+}
+
+/// Subset filter applied before 1-based [N] indices are assigned.
+@derive(Copy, Eq, Show)
+pub enum OnlyFilter {
+    All,
+    Clickable,
+    Focused,
+    Editable,
+}
+
+/// Options controlling screen element formatting.
+@derive(Copy, Eq, Show)
+pub struct FormatOptions {
+    pub verbosity: Verbosity = Verbosity.Default,
+    pub only: OnlyFilter = OnlyFilter.All,
+}
+
+/// Entry mapping a 1-based [N] index to its node bounds and stable ID.
+@derive(Eq)
+pub struct InteractiveElement {
+    pub index: u64,
+    pub bounds: Bounds,
+    pub stable_id: str,
+}
+
+/// Rendered tree string and interactive index table.
+@derive(Eq)
+pub struct FormatResult {
+    pub elements: str,
+    pub element_count: u64,
+    pub interactive: Vec<InteractiveElement>,
+}

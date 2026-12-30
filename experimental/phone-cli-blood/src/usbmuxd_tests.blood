@@ -1,0 +1,269 @@
+namespace phone_cli_blood
+
+priv fn mock_usbmuxd_handle_one(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let res: Result<bool, TransportError> = try {
+        let hdr_bytes = socket_read_exact_timeout(conn, USBMUXD_HEADER_LEN, 2_000, "mock usbmuxd hdr")?
+        let hdr = decode_usbmuxd_header(hdr_bytes.view_of())?
+        let body = socket_read_exact_timeout(conn, hdr.length.to_u64() - USBMUXD_HEADER_LEN, 2_000, "mock usbmuxd body")?
+        let req = decode_plist(body.view_of())?
+        let msg_type = plist_dict_str(req, "MessageType") ?? ""
+
+        if msg_type == "ListDevices" {
+            let usb_props: Vec<PlistEntry> = []
+            plist_dict_set(mut usb_props, "ConnectionType", PlistValue.String { value: "USB" })
+            plist_dict_set(mut usb_props, "SerialNumber", PlistValue.String { value: "00008130-001122334455667E" })
+            plist_dict_set(mut usb_props, "ProductID", PlistValue.Int { value: 4776 })
+            plist_dict_set(mut usb_props, "LocationID", PlistValue.Int { value: 1048576 })
+            let usb_dev: Vec<PlistEntry> = []
+            plist_dict_set(mut usb_dev, "DeviceID", PlistValue.Int { value: 7 })
+            plist_dict_set(mut usb_dev, "Properties", PlistValue.Dict { entries: usb_props })
+
+            let sa_v4: Vec<u8> = [
+                0x10u8, 0x02u8, 0x00u8, 0x00u8,
+                192u8, 168u8, 1u8, 55u8,
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            ]
+            let net_props: Vec<PlistEntry> = []
+            plist_dict_set(mut net_props, "ConnectionType", PlistValue.String { value: "Network" })
+            plist_dict_set(mut net_props, "SerialNumber", PlistValue.String { value: "00008130-AABBCCDDEEFF0011" })
+            plist_dict_set(mut net_props, "NetworkAddress", PlistValue.Data { bytes: sa_v4 })
+            let net_dev: Vec<PlistEntry> = []
+            plist_dict_set(mut net_dev, "DeviceID", PlistValue.Int { value: 9 })
+            plist_dict_set(mut net_dev, "Properties", PlistValue.Dict { entries: net_props })
+
+            let resp: Vec<PlistEntry> = []
+            plist_dict_set(mut resp, "DeviceList", PlistValue.Array {
+                items: [
+                    PlistValue.Dict { entries: usb_dev },
+                    PlistValue.Dict { entries: net_dev },
+                ],
+            })
+            let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+            socket_send_all(conn, pkt.view_of(), "mock ListDevices")?
+            true
+        } else if msg_type == "ReadBUID" {
+            let resp: Vec<PlistEntry> = []
+            plist_dict_set(mut resp, "BUID", PlistValue.String { value: "MOCK-HOST-BUID-001" })
+            let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+            socket_send_all(conn, pkt.view_of(), "mock ReadBUID")?
+            true
+        } else if msg_type == "ReadPairRecord" {
+            let pr_id = plist_dict_str(req, "PairRecordID") ?? ""
+            if pr_id == "00008130-001122334455667E" {
+                let inner: Vec<PlistEntry> = []
+                plist_dict_set(mut inner, "HostID", PlistValue.String { value: "HOST-UUID-01" })
+                plist_dict_set(mut inner, "SystemBUID", PlistValue.String { value: "MOCK-HOST-BUID-001" })
+                plist_dict_set(mut inner, "WiFiMACAddress", PlistValue.String { value: "aa:bb:cc:dd:ee:ff" })
+                plist_dict_set(mut inner, "HostCertificate", PlistValue.Data { bytes: std.bytes.of_str("CERT") })
+                plist_dict_set(mut inner, "HostPrivateKey", PlistValue.Data { bytes: std.bytes.of_str("KEY") })
+                plist_dict_set(mut inner, "DeviceCertificate", PlistValue.Data { bytes: std.bytes.of_str("DEVCERT") })
+                plist_dict_set(mut inner, "RootCertificate", PlistValue.Data { bytes: std.bytes.of_str("ROOTCERT") })
+                let pr_xml = encode_xml_plist(PlistValue.Dict { entries: inner })?
+                let resp: Vec<PlistEntry> = []
+                plist_dict_set(mut resp, "PairRecordData", PlistValue.Data { bytes: pr_xml })
+                let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+                socket_send_all(conn, pkt.view_of(), "mock ReadPairRecord")?
+                true
+            } else {
+                let resp: Vec<PlistEntry> = []
+                plist_dict_set(mut resp, "MessageType", PlistValue.String { value: "Result" })
+                plist_dict_set(mut resp, "Number", PlistValue.Int { value: 2 })
+                let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+                socket_send_all(conn, pkt.view_of(), "mock ReadPairRecord err")?
+                true
+            }
+        } else if msg_type == "Connect" {
+            let dev_id = plist_dict_u64(req, "DeviceID") ?? 0u64
+            let wire_port = plist_dict_u64(req, "PortNumber") ?? 0u64
+            if dev_id == 7u64 && wire_port == 32498u64 {
+                let resp: Vec<PlistEntry> = []
+                plist_dict_set(mut resp, "MessageType", PlistValue.String { value: "Result" })
+                plist_dict_set(mut resp, "Number", PlistValue.Int { value: 0 })
+                let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+                socket_send_all(conn, pkt.view_of(), "mock Connect ok")?
+                let ping = socket_read_exact_timeout(conn, 4, 2_000, "mock tunnel ping")?
+                socket_send_all(conn, ping.view_of(), "mock tunnel echo")?
+                true
+            } else {
+                let resp: Vec<PlistEntry> = []
+                plist_dict_set(mut resp, "MessageType", PlistValue.String { value: "Result" })
+                plist_dict_set(mut resp, "Number", PlistValue.Int { value: 3 })
+                let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+                socket_send_all(conn, pkt.view_of(), "mock Connect refused")?
+                true
+            }
+        } else {
+            false
+        }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+test "usbmuxd address resolution and network-byte-order port swap" {
+    assert usbmuxd_wire_port(62078u16) == 32498u16
+    assert usbmuxd_wire_port(8100u16) == 0xA41Fu16
+    assert usbmuxd_wire_port(0x1234u16) == 0x3412u16
+
+    assert parse_usbmuxd_addr(.None, false)? == UsbmuxdAddr.Unix { path: "/var/run/usbmuxd" }
+    assert parse_usbmuxd_addr(.None, true)? == UsbmuxdAddr.Tcp { host: "127.0.0.1", port: 27015, is_v6: false }
+    assert parse_usbmuxd_addr(.Some("/tmp/custom-usbmuxd.sock"), false)? == UsbmuxdAddr.Unix { path: "/tmp/custom-usbmuxd.sock" }
+    assert parse_usbmuxd_addr(.Some("UNIX:/tmp/u.sock"), false)? == UsbmuxdAddr.Unix { path: "/tmp/u.sock" }
+    assert parse_usbmuxd_addr(.Some("127.0.0.1:27015"), false)? == UsbmuxdAddr.Tcp { host: "127.0.0.1", port: 27015, is_v6: false }
+    assert parse_usbmuxd_addr(.Some("TCP:127.0.0.1:27016"), false)? == UsbmuxdAddr.Tcp { host: "127.0.0.1", port: 27016, is_v6: false }
+    assert parse_usbmuxd_addr(.Some("[::1]:27015"), false)? == UsbmuxdAddr.Tcp { host: "::1", port: 27015, is_v6: true }
+}
+
+test "usbmuxd mock TCP server handles ListDevices ReadBUID ReadPairRecord and Connect port swap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = UsbmuxdAddr.Tcp { host: "127.0.0.1", port, is_v6: false }
+
+        scope {
+            let srv = fork {
+                let all_ok = true
+                let i: u64 = 0
+                while i < 5 {
+                    let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+                    match acc_res {
+                        .Ok(conn) => {
+                            let ok = mock_usbmuxd_handle_one(conn)
+                            std.sys.Net.close_quiet(move conn)
+                            if !ok { all_ok = false }
+                        }
+                        .Err(_) => {
+                            all_ok = false
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                all_ok
+            }
+
+            let client_res: Result<(), TransportError> = try {
+                let devs = usbmuxd_list_devices_at(addr, 2_000)?
+                assert devs.len() == 2
+                assert devs[0].device_id == 7
+                assert devs[0].udid == "00008130-001122334455667E"
+                assert devs[0].connection == UsbmuxdConnection.Usb
+                assert devs[0].product_id == .Some(4776)
+                assert devs[1].device_id == 9
+                assert devs[1].connection == UsbmuxdConnection.Network { address: "192.168.1.55" }
+
+                let buid = usbmuxd_read_buid_at(addr, 2_000)?
+                assert buid == "MOCK-HOST-BUID-001"
+
+                let pr = usbmuxd_read_pair_record_at(addr, "00008130-001122334455667E", 2_000)?
+                assert pr.host_id == .Some("HOST-UUID-01")
+                assert pr.wifi_mac_address == .Some("aa:bb:cc:dd:ee:ff")
+                assert pr.has_host_certificate
+                assert pr.has_host_private_key
+                assert pr.has_device_certificate
+                assert pr.has_root_certificate
+                assert !pr.has_escrow_bag
+
+                let tun_fd = usbmuxd_connect_at(addr, 7u32, 62078u16, 2_000)?
+                defer std.sys.Net.close_quiet(move tun_fd)
+                socket_send_all(tun_fd, std.bytes.of_str("PING").view_of(), "test ping")?
+                let echo = socket_read_exact_timeout(tun_fd, 4, 2_000, "test echo")?
+                let echo_s = echo.to_str() catch {
+                    std.Malformed { .. } => fail TransportError { message: "non-utf8 echo" },
+                }
+                assert echo_s == "PING"
+
+                let refused_res: Result<std.os.Fd, TransportError> = try usbmuxd_connect_at(addr, 7u32, 9999u16, 2_000)
+                match refused_res {
+                    .Ok(fd_bad) => {
+                        std.sys.Net.close_quiet(move fd_bad)
+                        assert false
+                    }
+                    .Err(TransportError { message }) => {
+                        assert message.contains("connection refused")
+                    }
+                }
+            }
+
+            match client_res {
+                .Ok(_) => {
+                    let srv_ok = std.tasks.Task.join_ok(move srv)
+                    assert srv_ok
+                }
+                .Err(e) => {
+                    std.tasks.Task.cancel(move srv)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+test "usbmuxd mock AF_UNIX domain socket server handles ListDevices and Connect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (pid, seq) = std.sys.Fs.temp_seed("bux")
+        let dir = "/tmp/bux-$pid-$seq"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let sock_path = "$dir/u.sock"
+        let listener = std.sys.Unix.listen(sock_path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = UsbmuxdAddr.Unix { path: sock_path.clone() }
+
+        scope {
+            let srv = fork {
+                provide { std.sys.Unix.Live } {
+                    let all_ok = true
+                    let i: u64 = 0
+                    while i < 2 {
+                        let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+                        match acc_res {
+                            .Ok(conn) => {
+                                let ok = mock_usbmuxd_handle_one(conn)
+                                std.sys.Net.close_quiet(move conn)
+                                if !ok { all_ok = false }
+                            }
+                            .Err(_) => {
+                                all_ok = false
+                                break
+                            }
+                        }
+                        i += 1
+                    }
+                    all_ok
+                }
+            }
+
+            let client_res: Result<(), TransportError> = try {
+                let devs = usbmuxd_list_devices_at(addr, 2_000)?
+                assert devs.len() == 2
+                assert devs[0].udid == "00008130-001122334455667E"
+
+                let tun_fd = usbmuxd_connect_at(addr, 7u32, 62078u16, 2_000)?
+                defer std.sys.Net.close_quiet(move tun_fd)
+                socket_send_all(tun_fd, std.bytes.of_str("UNIX").view_of(), "unix ping")?
+                let echo = socket_read_exact_timeout(tun_fd, 4, 2_000, "unix echo")?
+                let echo_s = echo.to_str() catch {
+                    std.Malformed { .. } => fail TransportError { message: "non-utf8 unix echo" },
+                }
+                assert echo_s == "UNIX"
+            }
+
+            match client_res {
+                .Ok(_) => {
+                    let srv_ok = std.tasks.Task.join_ok(move srv)
+                    assert srv_ok
+                }
+                .Err(e) => {
+                    std.tasks.Task.cancel(move srv)
+                    fail e
+                }
+            }
+        }
+    }
+}

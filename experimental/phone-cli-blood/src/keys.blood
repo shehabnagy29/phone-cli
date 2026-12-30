@@ -1,0 +1,197 @@
+namespace phone_cli_blood
+
+/// Canonical keyboard keys accepted by press actions.
+@derive(Copy, Eq, Show)
+pub enum PressKey {
+    Enter,
+    Backspace,
+    Tab,
+    Escape,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Search,
+}
+
+/// Returns the wire string name for a canonical press key.
+pub fn PressKey.as_str(k: PressKey) -> str {
+    match k {
+        PressKey.Enter => "Enter",
+        PressKey.Backspace => "Backspace",
+        PressKey.Tab => "Tab",
+        PressKey.Escape => "Escape",
+        PressKey.ArrowUp => "ArrowUp",
+        PressKey.ArrowDown => "ArrowDown",
+        PressKey.ArrowLeft => "ArrowLeft",
+        PressKey.ArrowRight => "ArrowRight",
+        PressKey.Search => "Search",
+    }
+}
+
+/// Ordered canonical press-key names matching @lusor/format PRESS_KEYS.
+pub fn press_key_names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(9)
+    out.push("Enter")
+    out.push("Backspace")
+    out.push("Tab")
+    out.push("Escape")
+    out.push("ArrowUp")
+    out.push("ArrowDown")
+    out.push("ArrowLeft")
+    out.push("ArrowRight")
+    out.push("Search")
+    out
+}
+
+/// Strictly parses a canonical PressKey wire string.
+pub fn parse_press_key(s: str) -> Option<PressKey> {
+    match s {
+        "Enter" => .Some(PressKey.Enter),
+        "Backspace" => .Some(PressKey.Backspace),
+        "Tab" => .Some(PressKey.Tab),
+        "Escape" => .Some(PressKey.Escape),
+        "ArrowUp" => .Some(PressKey.ArrowUp),
+        "ArrowDown" => .Some(PressKey.ArrowDown),
+        "ArrowLeft" => .Some(PressKey.ArrowLeft),
+        "ArrowRight" => .Some(PressKey.ArrowRight),
+        "Search" => .Some(PressKey.Search),
+        _ => .None,
+    }
+}
+
+/// Normalizes a case-insensitive key name or alias into a canonical key string.
+pub fn normalize_key(raw: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(raw.trim())
+    match key {
+        "enter" | "return" | "confirm" => .Some("Enter"),
+        "backspace" | "delete" | "del" => .Some("Backspace"),
+        "tab" => .Some("Tab"),
+        "escape" | "esc" => .Some("Escape"),
+        "up" | "arrowup" | "arrow_up" | "arrow-up" | "dpad_up" | "dpad-up" => .Some("ArrowUp"),
+        "down" | "arrowdown" | "arrow_down" | "arrow-down" | "dpad_down" | "dpad-down" => .Some("ArrowDown"),
+        "left" | "arrowleft" | "arrow_left" | "arrow-left" | "dpad_left" | "dpad-left" => .Some("ArrowLeft"),
+        "right" | "arrowright" | "arrow_right" | "arrow-right" | "dpad_right" | "dpad-right" => .Some("ArrowRight"),
+        "dpad_center" | "dpad-center" | "dpadcenter" | "select" | "ok" => .Some("dpad-center"),
+        "search" | "search_key" | "search-key" => .Some("Search"),
+        "home" => .Some("home"),
+        "back" => .Some("back"),
+        "recent" | "recents" | "app_switch" | "app_switcher" | "app-switch" | "app-switcher" => .Some("app_switcher"),
+        "space" => .Some("space"),
+        "menu" => .Some("menu"),
+        "power" | "lock" => .Some("power"),
+        "volume_up" | "volume-up" | "volumeup" | "vol_up" | "vol-up" | "volup" => .Some("volume_up"),
+        "volume_down" | "volume-down" | "volumedown" | "vol_down" | "vol-down" | "voldown" => .Some("volume_down"),
+        "mute" | "volume_mute" | "volume-mute" => .Some("mute"),
+        "play_pause" | "play-pause" | "playpause" | "media_play_pause" | "media-play-pause" => .Some("play-pause"),
+        "media_play" | "media-play" | "play" => .Some("media-play"),
+        "media_pause" | "media-pause" | "pause" => .Some("media-pause"),
+        "media_next" | "media-next" | "next" => .Some("media-next"),
+        "media_prev" | "media-prev" | "media_previous" | "media-previous" | "prev" | "previous" => .Some("media-prev"),
+        "rewind" | "media_rewind" | "media-rewind" => .Some("rewind"),
+        "fast_forward" | "fast-forward" | "fastforward" | "ff" | "media_fast_forward" | "media-fast-forward" => .Some("fast-forward"),
+        "channel_up" | "channel-up" | "ch_up" | "ch-up" => .Some("channel-up"),
+        "channel_down" | "channel-down" | "ch_down" | "ch-down" => .Some("channel-down"),
+        "captions" | "cc" | "subtitles" => .Some("captions"),
+        "guide" | "tv_guide" | "tv-guide" => .Some("guide"),
+        "info" => .Some("info"),
+        "stem_primary" | "stem-primary" | "crown" | "watch_button" | "watch-button" => .Some("stem-primary"),
+        "stem_1" | "stem-1" => .Some("stem-1"),
+        "stem_2" | "stem-2" => .Some("stem-2"),
+        "stem_3" | "stem-3" => .Some("stem-3"),
+        "sleep" => .Some("sleep"),
+        "wakeup" | "wake_up" | "wake-up" | "wake" => .Some("wakeup"),
+        "paste" => .Some("paste"),
+        _ => .None,
+    }
+}
+
+/// Maps a canonical PressKey to its Android KeyEvent keycode.
+pub fn android_keycode_for_press_key(k: PressKey) -> u32 {
+    match k {
+        PressKey.Enter | PressKey.Search => 66,
+        PressKey.Backspace => 67,
+        PressKey.Tab => 61,
+        PressKey.Escape => 111,
+        PressKey.ArrowUp => 19,
+        PressKey.ArrowDown => 20,
+        PressKey.ArrowLeft => 21,
+        PressKey.ArrowRight => 22,
+    }
+}
+
+/// Maps a named key string to its Android KeyEvent keycode.
+pub fn android_keycode_for_name(name: str) -> Option<u32> {
+    let key = std.text.ascii_lower_str(name.trim())
+    match key {
+        "home" => .Some(3),
+        "back" => .Some(4),
+        "enter" | "return" | "confirm" | "search" => .Some(66),
+        "delete" | "backspace" | "del" => .Some(67),
+        "tab" => .Some(61),
+        "space" => .Some(62),
+        "escape" | "esc" => .Some(111),
+        "recent" | "recents" | "app_switch" | "app_switcher" | "app-switch" | "app-switcher" => .Some(187),
+        "menu" => .Some(82),
+        "search_key" | "search-key" => .Some(84),
+        "power" | "lock" => .Some(26),
+        "volume_up" | "volume-up" | "volumeup" | "vol_up" | "vol-up" | "volup" => .Some(24),
+        "volume_down" | "volume-down" | "volumedown" | "vol_down" | "vol-down" | "voldown" => .Some(25),
+        "up" | "arrowup" | "arrow_up" | "arrow-up" | "dpad_up" | "dpad-up" => .Some(19),
+        "down" | "arrowdown" | "arrow_down" | "arrow-down" | "dpad_down" | "dpad-down" => .Some(20),
+        "left" | "arrowleft" | "arrow_left" | "arrow-left" | "dpad_left" | "dpad-left" => .Some(21),
+        "right" | "arrowright" | "arrow_right" | "arrow-right" | "dpad_right" | "dpad-right" => .Some(22),
+        "dpad_center" | "dpad-center" | "dpadcenter" | "select" | "ok" => .Some(23),
+        "play_pause" | "play-pause" | "playpause" | "media_play_pause" | "media-play-pause" => .Some(85),
+        "media_next" | "media-next" | "next" => .Some(87),
+        "media_prev" | "media-prev" | "media_previous" | "media-previous" | "prev" | "previous" => .Some(88),
+        "rewind" | "media_rewind" | "media-rewind" => .Some(89),
+        "fast_forward" | "fast-forward" | "fastforward" | "ff" | "media_fast_forward" | "media-fast-forward" => .Some(90),
+        "media_play" | "media-play" | "play" => .Some(126),
+        "media_pause" | "media-pause" | "pause" => .Some(127),
+        "mute" | "volume_mute" | "volume-mute" => .Some(164),
+        "info" => .Some(165),
+        "channel_up" | "channel-up" | "ch_up" | "ch-up" => .Some(166),
+        "channel_down" | "channel-down" | "ch_down" | "ch-down" => .Some(167),
+        "guide" | "tv_guide" | "tv-guide" => .Some(172),
+        "captions" | "cc" | "subtitles" => .Some(175),
+        "sleep" => .Some(223),
+        "wakeup" | "wake_up" | "wake-up" | "wake" => .Some(224),
+        "stem_primary" | "stem-primary" | "crown" | "watch_button" | "watch-button" => .Some(264),
+        "stem_1" | "stem-1" => .Some(265),
+        "stem_2" | "stem-2" => .Some(266),
+        "stem_3" | "stem-3" => .Some(267),
+        "paste" => .Some(279),
+        _ => .None,
+    }
+}
+
+/// Maps a named key to a Lusor iOS WDA /inputs/key wire key name.
+pub fn wda_key_for_name(name: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(name.trim())
+    match key {
+        "home" => .Some("home"),
+        "back" => .Some("back"),
+        "app_switcher" | "app-switcher" | "recent" | "recents" | "app_switch" => .Some("app_switcher"),
+        "enter" | "return" | "confirm" | "search" => .Some("enter"),
+        "backspace" | "delete" | "del" => .Some("backspace"),
+        "volume_up" | "volume-up" | "volumeup" | "vol_up" | "vol-up" | "volup" => .Some("volume_up"),
+        "volume_down" | "volume-down" | "volumedown" | "vol_down" | "vol-down" | "voldown" => .Some("volume_down"),
+        "lock" | "power" => .Some("lock"),
+        "tab" => .Some("tab"),
+        "escape" | "esc" => .Some("escape"),
+        _ => .None,
+    }
+}
+
+/// Maps a numeric keycode to a Lusor iOS WDA /inputs/key wire key name.
+pub fn wda_key_for_keycode(code: u32) -> Option<str> {
+    match code {
+        3 => .Some("home"),
+        66 => .Some("enter"),
+        67 => .Some("backspace"),
+        61 => .Some("tab"),
+        111 => .Some("escape"),
+        _ => .None,
+    }
+}

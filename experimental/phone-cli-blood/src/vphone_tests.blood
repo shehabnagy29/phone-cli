@@ -1,0 +1,685 @@
+namespace phone_cli_blood
+
+test "vphone machine name validation and vm name inference" {
+    assert is_valid_vphone_machine_name("iphone16")
+    assert is_valid_vphone_machine_name("apple-tv_4k")
+    assert !is_valid_vphone_machine_name("")
+    assert !is_valid_vphone_machine_name(".")
+    assert !is_valid_vphone_machine_name("..")
+    assert !is_valid_vphone_machine_name(".hidden")
+    assert !is_valid_vphone_machine_name("a/b")
+    assert !is_valid_vphone_machine_name("a\\b")
+    assert !is_valid_vphone_machine_name("   ")
+
+    assert infer_vphone_vm_name("/home/user/.vphone/machines/ios27/vphone.sock") == .Some("ios27")
+    assert infer_vphone_vm_name("/tmp/.hidden/vphone.sock") == .None
+}
+
+test "vphone press key mapper supports mobile TV and Watch remote keys and rejects back or recent" {
+    assert map_vphone_press_action("home")? == VphonePressAction.Button { name: "home" }
+    assert map_vphone_press_action("crown")? == VphonePressAction.Button { name: "home" }
+    assert map_vphone_press_action("stem-1")? == VphonePressAction.Button { name: "side" }
+    assert map_vphone_press_action("power")? == VphonePressAction.Button { name: "power" }
+    assert map_vphone_press_action("volume-up")? == VphonePressAction.Button { name: "volume_up" }
+    assert map_vphone_press_action("dpad-center")? == VphonePressAction.Key { name: "return" }
+    assert map_vphone_press_action("select")? == VphonePressAction.Key { name: "return" }
+    assert map_vphone_press_action("menu")? == VphonePressAction.Hid { page: 0x0Cu16, usage: 0x0040u16 }
+    assert map_vphone_press_action("play-pause")? == VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00CDu16 }
+    assert map_vphone_press_action("channel-up")? == VphonePressAction.Hid { page: 0x0Cu16, usage: 0x009Cu16 }
+    assert map_vphone_press_action("mute")? == VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00E2u16 }
+    assert map_vphone_press_action("stem-2")? == VphonePressAction.Hid { page: 0x0Cu16, usage: 0x0095u16 }
+    assert map_vphone_press_action("sleep")? == VphonePressAction.Hid { page: 0x01u16, usage: 0x0082u16 }
+    assert map_vphone_press_action("wakeup")? == VphonePressAction.Hid { page: 0x01u16, usage: 0x0083u16 }
+
+    let back_rejected = false
+    try { let _ = map_vphone_press_action("back")? } catch { TransportError { .. } => { back_rejected = true } }
+    assert back_rejected
+
+    let recent_rejected = false
+    try { let _ = map_vphone_press_action("recent")? } catch { TransportError { .. } => { recent_rejected = true } }
+    assert recent_rejected
+}
+
+test "vphone ui tree parser handles vphone 3x and vphone-blood snapshot shapes" {
+    let v3_json = "{\"elements\":[{\"role\":\"button\",\"label\":\"Wi-Fi\",\"identifier\":\"wifi_row\",\"frame\":[16,120,360,44],\"selected\":true},{\"role\":\"switch\",\"label\":\"Airplane Mode\",\"value\":\"1\",\"frame\":{\"x\":16,\"y\":180,\"width\":360,\"height\":44}},{\"role\":\"other\",\"label\":\"Hidden\",\"visible\":false,\"frame\":[0,0,100,20]},{\"role\":\"other\",\"label\":\"TraitBtn\",\"traits\":1,\"frame\":[16,240,120,40]}]}"
+    let v3_els = parse_vphone_ui_tree(std.json.Value.parse(v3_json)?)
+    assert v3_els.len() == 3
+    assert v3_els[0].class_name == "XCUIElementTypeButton"
+    assert v3_els[0].text == .Some("Wi-Fi")
+    assert v3_els[0].id == .Some("wifi_row")
+    assert v3_els[0].selected == .Some(true)
+    assert v3_els[0].interactive
+
+    assert v3_els[1].class_name == "XCUIElementTypeSwitch"
+    assert v3_els[1].checked == .Some(true)
+
+    assert v3_els[2].class_name == "XCUIElementTypeButton"
+    assert v3_els[2].text == .Some("TraitBtn")
+
+    let vb_json = "{\"seq\":1,\"display\":{\"width\":1179,\"height\":2556},\"elements\":[{\"ref\":\"e0\",\"index\":0,\"role\":\"button\",\"label\":\"Home\",\"res\":\"home_btn\",\"interactive\":true,\"frame\":{\"x\":100,\"y\":2400,\"width\":200,\"height\":80}}]}"
+    let vb_els = parse_vphone_ui_tree(std.json.Value.parse(vb_json)?)
+    assert vb_els.len() == 1
+    assert vb_els[0].text == .Some("Home")
+    assert vb_els[0].id == .Some("home_btn")
+    assert vb_els[0].frame == Frame { x: 100, y: 2400, width: 200, height: 80 }
+
+    assert is_vphone_springboard_refusal("frontmost app could not be verified")
+    assert is_vphone_springboard_refusal("SpringBoard is active")
+    assert !is_vphone_springboard_refusal("connection refused")
+}
+
+test "vphone socket path validator refuses regular files directories and symlinks" {
+    provide { std.sys.Host } {
+        let (pid, seq) = std.sys.Fs.temp_seed("vpval")
+        let dir = "/tmp/vpval-$pid-$seq"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let reg_file = "$dir/not-a-sock.txt"
+        std.sys.Fs.write(reg_file, std.bytes.of_str("hello"))?
+
+        let reg_refused = false
+        try { let _ = validate_vphone_socket_path(reg_file)? } catch { TransportError { .. } => { reg_refused = true } }
+        assert reg_refused
+
+        let dir_refused = false
+        try { let _ = validate_vphone_socket_path(dir)? } catch { TransportError { .. } => { dir_refused = true } }
+        assert dir_refused
+
+        let real_sock = "$dir/vphone.sock"
+        let listener = std.sys.Unix.listen(real_sock, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let ok_norm = validate_vphone_socket_path(real_sock)?
+        assert ok_norm == std.sys.Fs.resolve(real_sock)?
+
+        let link_sock = "$dir/link.sock"
+        std.sys.Fs.symlink(real_sock, link_sock)?
+        let sym_refused = false
+        try { let _ = validate_vphone_socket_path(link_sock)? } catch { TransportError { .. } => { sym_refused = true } }
+        assert sym_refused
+    }
+}
+
+priv fn mock_vphone_3x_handle_one(conn: std.os.Fd, state_idx: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = ""
+    let res: Result<str, TransportError> = try {
+        let line = unix_read_line_timeout(conn, 65_536, 2_000, "mock vphone 3x")?
+        let req = std.json.Value.parse(line) catch {
+            std.json.Bad { .. } => fail TransportError { message: "bad json" },
+        }
+        let t = if req.get_view("t") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+        if t == "ping" {
+            let reply = "{\"ok\":true}\n"
+            socket_send_all(conn, std.bytes.of_str(reply).view_of(), "mock ping")?
+            return "ping"
+        }
+        if t == "rpc" {
+            let method = if req.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+            let resp_line = if method == "device.info" {
+                "{\"ok\":true,\"result\":{\"name\":\"Living Room TV\",\"model\":\"AppleTV18,1\",\"ios_version\":\"27.2\",\"udid\":\"VPHONE-TV-001\"}}\n"
+            } else if method == "device.screen" {
+                "{\"ok\":true,\"result\":{\"width\":1920,\"height\":1080}}\n"
+            } else if method == "apps.foreground" {
+                "{\"ok\":true,\"result\":{\"bundle_id\":\"com.apple.TVSettings\"}}\n"
+            } else if method == "ui.tree" {
+                if state_idx == 1 {
+                    "{\"ok\":true,\"result\":{\"elements\":[{\"role\":\"button\",\"label\":\"Network\",\"identifier\":\"net_btn\",\"frame\":[100,200,300,80]}]}}\n"
+                } else {
+                    "{\"ok\":true,\"result\":{\"elements\":[{\"role\":\"button\",\"label\":\"Wi-Fi\",\"identifier\":\"wifi_btn\",\"frame\":[100,200,300,80]},{\"role\":\"button\",\"label\":\"Ethernet\",\"frame\":[100,300,300,80]}]}}\n"
+                }
+            } else if method == "screen.screenshot" {
+                "{\"ok\":true,\"result\":{\"png\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}\n"
+            } else {
+                "{\"ok\":true,\"result\":{\"ok\":true}}\n"
+            }
+            socket_send_all(conn, std.bytes.of_str(resp_line).view_of(), "mock rpc")?
+            return method
+        }
+        ""
+    }
+    match res {
+        .Ok(m) => { out = m }
+        .Err(_) => {}
+    }
+    out
+}
+
+test "vphone 3x Unix socket driver handles discovery snapshot tap long-tap type press open screenshot and stale_ref" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (pid, seq) = std.sys.Fs.temp_seed("vp3x")
+        let root = "/tmp/vp3x-$pid-$seq"
+        let mach_dir = "$root/tv-guest"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(mach_dir, 0o700)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let sock_path = "$mach_dir/vphone.sock"
+        let listener = std.sys.Unix.listen(sock_path, 16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let expected_sock = std.sys.Fs.resolve(sock_path)?
+
+        scope {
+            let srv = fork {
+                provide { std.sys.Unix.Live } {
+                    let methods: Vec<str> = []
+                    let ui_reads: u64 = 0
+                    let i: u64 = 0
+                    while i < 14 {
+                        let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+                        match acc_res {
+                            .Ok(conn) => {
+                                let m = mock_vphone_3x_handle_one(conn, if ui_reads == 0 { 1 } else { 2 })
+                                if m == "ui.tree" {
+                                    ui_reads += 1
+                                }
+                                methods.push(m)
+                                std.sys.Net.close_quiet(move conn)
+                            }
+                            .Err(_) => { break }
+                        }
+                        i += 1
+                    }
+                    methods
+                }
+            }
+
+            let client_res: Result<(), TransportError> = try {
+                let discovered = discover_vphone_devices_in_dirs([root.clone()])
+                assert discovered.len() == 1
+                assert discovered[0].id == "vphone:tv-guest"
+                assert discovered[0].form_factor == .Some(FormFactor.Tv)
+                assert discovered[0].device_os == .Some(DeviceOs.TvOs)
+                assert discovered[0].protocol == VphoneProtocol.Vphone3x
+                assert discovered[0].sock_path == expected_sock
+
+                let engine = InteractEngine.new()
+                provide { VphoneTransport(sock_path.clone(), VphoneProtocol.Vphone3x) } {
+                    let snap1 = engine.state() catch { e => fail TransportError { message: e.message() } }
+                    assert snap1.seq == 1
+                    assert snap1.app == .Some("com.apple.TVSettings")
+                    assert snap1.size == .Some(ScreenSize { width: 1920, height: 1080 })
+                    assert snap1.elements.len() == 1
+                    assert snap1.elements[0].ref_id == .Some("e0")
+
+                    let tapped = engine.tap(Target.Ref { ref_id: "e0", seq: .Some(1) }) catch {
+                        e => fail TransportError { message: e.message() }
+                    }
+                    assert tapped.point == Point { x: 250, y: 240 }
+
+                    let saw_stale = false
+                    try {
+                        let _ = engine.long_tap(Target.Ref { ref_id: "e0", seq: .Some(1) }, 800)?
+                    } catch {
+                        InteractError.StaleRef { current_seq, screen, .. } => {
+                            saw_stale = current_seq == 2 && screen.is_some()
+                        }
+                        other => fail TransportError { message: other.message() }
+                    }
+                    assert saw_stale
+
+                    let lt = engine.long_tap(Target.Ref { ref_id: "e0", seq: .Some(2) }, 750) catch {
+                        e => fail TransportError { message: e.message() }
+                    }
+                    assert lt.point == Point { x: 250, y: 240 }
+
+                    engine.type_text("hello", false) catch { e => fail TransportError { message: e.message() } }
+                    engine.key(.Some("play-pause"), .None) catch { e => fail TransportError { message: e.message() } }
+                    engine.open_app("com.apple.TVSettings", .None) catch { e => fail TransportError { message: e.message() } }
+                }
+
+                let png = vphone_screenshot(sock_path, VphoneProtocol.Vphone3x)?
+                assert is_valid_png(png.view_of())
+            }
+
+            match client_res {
+                .Ok(_) => {
+                    let seen = std.tasks.Task.join_ok(move srv)
+                    assert seen.contains("ping")
+                    assert seen.contains("device.info")
+                    assert seen.contains("ui.tree")
+                    assert seen.contains("input.tap")
+                    assert seen.contains("input.long_press")
+                    assert seen.contains("input.type")
+                    assert seen.contains("input.hid")
+                    assert seen.contains("apps.launch")
+                    assert seen.contains("screen.screenshot")
+                }
+                .Err(e) => {
+                    std.tasks.Task.cancel(move srv)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+priv fn mock_vphone_blood_handle_one(conn: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = ""
+    let res: Result<str, TransportError> = try {
+        let line = unix_read_line_timeout(conn, 65_536, 2_000, "mock vphone-blood")?
+        let req = std.json.Value.parse(line) catch {
+            std.json.Bad { .. } => fail TransportError { message: "bad json" },
+        }
+        let method_opt: Option<str> = if req.get_view("method") is .Some(mv) { mv.as_str() } else { .None }
+        let .Some(method) = method_opt else {
+            let err_reply = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"missing method\"}}\n"
+            socket_send_all(conn, std.bytes.of_str(err_reply).view_of(), "mock vb err")?
+            return "missing_method"
+        }
+        let reply = if method == "ping" {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"protocol\":\"vphone-blood-v2\"}}\n"
+        } else if method == "status" {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"vphone-watch\",\"model\":\"Watch7,18\",\"iosVersion\":\"27.0\"}}\n"
+        } else if method == "snapshot.ui" {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"seq\":1,\"display\":{\"width\":410,\"height\":502},\"elements\":[{\"ref\":\"e0\",\"index\":0,\"role\":\"button\",\"label\":\"Workout\",\"interactive\":true,\"frame\":{\"x\":20,\"y\":40,\"width\":370,\"height\":80}}]}}\n"
+        } else if method == "screen.screenshot" {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"png\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQklAAAACKAEtuO9PhAAAAAElFTkSuQmCC\",\"mimeType\":\"image/png\",\"width\":410,\"height\":502}}\n"
+        } else if method == "input.tap" {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"method not found: input.tap\"}}\n"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n"
+        }
+        socket_send_all(conn, std.bytes.of_str(reply).view_of(), "mock vb ok")?
+        method
+    }
+    match res {
+        .Ok(m) => { out = m }
+        .Err(_) => {}
+    }
+    out
+}
+
+test "vphone-blood JSON-RPC 2.0 Unix socket auto-detection snapshot touch and button press" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (pid, seq) = std.sys.Fs.temp_seed("vpbl")
+        let dir = "/tmp/vpbl-$pid-$seq"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let sock_path = "$dir/vphone.sock"
+        let listener = std.sys.Unix.listen(sock_path, 16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                provide { std.sys.Unix.Live } {
+                    let methods: Vec<str> = []
+                    let i: u64 = 0
+                    while i < 14 {
+                        let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+                        match acc_res {
+                            .Ok(conn) => {
+                                methods.push(mock_vphone_blood_handle_one(conn))
+                                std.sys.Net.close_quiet(move conn)
+                            }
+                            .Err(_) => { break }
+                        }
+                        i += 1
+                    }
+                    methods
+                }
+            }
+
+            let client_res: Result<(), TransportError> = try {
+                let info = probe_vphone_socket(sock_path, .Some("watch-vm"))?
+                assert info.protocol == VphoneProtocol.VphoneBloodJsonRpc
+                assert info.form_factor == .Some(FormFactor.Watch)
+                assert info.device_os == .Some(DeviceOs.WatchOs)
+
+                let engine = InteractEngine.new()
+                provide { VphoneTransport(sock_path.clone(), VphoneProtocol.VphoneBloodJsonRpc) } {
+                    let snap = engine.state() catch { e => fail TransportError { message: e.message() } }
+                    assert snap.size == .Some(ScreenSize { width: 410, height: 502 })
+                    assert snap.elements.len() == 1
+                    assert snap.elements[0].text == .Some("Workout")
+                    let _ = engine.tap(Target.Ref { ref_id: "e0", seq: .Some(1) }) catch {
+                        e => fail TransportError { message: e.message() }
+                    }
+                    engine.home() catch { e => fail TransportError { message: e.message() } }
+                }
+                vphone_type_text(sock_path, VphoneProtocol.VphoneBloodJsonRpc, "hello", true)?
+                vphone_press_key(sock_path, VphoneProtocol.VphoneBloodJsonRpc, "play-pause")?
+                vphone_open_app(sock_path, VphoneProtocol.VphoneBloodJsonRpc, "com.apple.Preferences")?
+                vphone_open_app(sock_path, VphoneProtocol.VphoneBloodJsonRpc, "https://example.com")?
+                let shot = vphone_screenshot(sock_path, VphoneProtocol.VphoneBloodJsonRpc)?
+                assert is_valid_png(shot.view_of())
+            }
+
+            match client_res {
+                .Ok(_) => {
+                    let seen = std.tasks.Task.join_ok(move srv)
+                    assert seen.contains("missing_method")
+                    assert seen.contains("ping")
+                    assert seen.contains("status")
+                    assert seen.contains("snapshot.ui")
+                    assert seen.contains("input.tap")
+                    assert seen.contains("input.touch")
+                    assert seen.contains("input.button")
+                    assert seen.contains("input.type")
+                    assert seen.contains("input.hid")
+                    assert seen.contains("apps.launch")
+                    assert seen.contains("apps.open_url")
+                    assert seen.contains("screen.screenshot")
+                }
+                .Err(e) => {
+                    std.tasks.Task.cancel(move srv)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+test "vphone session resume binds strictly to vphone.sock path" {
+    let vp_sess = PersistedSession {
+        id: "s-vp",
+        platform: Platform.Ios,
+        device: "vphone:iphone16",
+        vphone_sock: .Some("/tmp/machines/iphone16/vphone.sock"),
+        seq: 2,
+    }
+    validate_resume_target(vp_sess, .None, .None, .Some("/tmp/machines/iphone16/vphone.sock"))?
+    validate_resume_target(vp_sess, .Some("vphone:iphone16"), .None, .None)?
+
+    let diff_sock = false
+    try {
+        validate_resume_target(vp_sess, .None, .None, .Some("/tmp/machines/other/vphone.sock"))?
+    } catch {
+        SessionError { code, .. } => { diff_sock = code == "device_mismatch" }
+    }
+    assert diff_sock
+
+    let cross_wda = false
+    try {
+        validate_resume_target(vp_sess, .None, .Some("http://127.0.0.1:8100"), .None)?
+    } catch {
+        SessionError { code, .. } => { cross_wda = code == "device_mismatch" }
+    }
+    assert cross_wda
+
+    // Locked target-binding verification catches implicit first-use resolution races.
+    verify_resolved_session_binding(
+        vp_sess,
+        Platform.Ios,
+        "vphone:iphone16",
+        .None,
+        .Some("/tmp/machines/iphone16/vphone.sock"),
+    )?
+
+    let race_other_guest = false
+    try {
+        verify_resolved_session_binding(
+            vp_sess,
+            Platform.Ios,
+            "vphone:other",
+            .None,
+            .Some("/tmp/machines/other/vphone.sock"),
+        )?
+    } catch {
+        SessionError { code, .. } => { race_other_guest = code == "device_mismatch" }
+    }
+    assert race_other_guest
+
+    let race_wrong_transport = false
+    try {
+        verify_resolved_session_binding(
+            vp_sess,
+            Platform.Android,
+            "emulator-5554",
+            .None,
+            .None,
+        )?
+    } catch {
+        SessionError { code, .. } => { race_wrong_transport = code == "device_mismatch" }
+    }
+    assert race_wrong_transport
+}
+
+test "vphone socket path validator canonicalizes relative paths to absolute while refusing symlinks" {
+    provide { std.sys.Host } {
+        let (pid, seq) = std.sys.Fs.temp_seed("vpcanon")
+        let tmp_base = std.sys.Fs.resolve("/tmp")?
+        let dir = "$tmp_base/vpcanon-$pid-$seq"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let real_sock = "$dir/vphone.sock"
+        let listener = std.sys.Unix.listen(real_sock, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let cwd = std.sys.Fs.resolve(".")?
+        let rel_sock = std.path.relative(cwd, real_sock)
+        assert !rel_sock.starts_with("/")
+        let canonical = validate_vphone_socket_path(rel_sock)?
+        assert canonical.starts_with("/")
+        assert canonical == std.sys.Fs.resolve(real_sock)?
+
+        let sym_sock = "$dir/rel-link.sock"
+        std.sys.Fs.symlink(real_sock, sym_sock)?
+        let rel_sym = std.path.relative(cwd, sym_sock)
+        let sym_refused = false
+        try {
+            let _ = validate_vphone_socket_path(rel_sym)?
+        } catch {
+            TransportError { .. } => { sym_refused = true }
+        }
+        assert sym_refused
+    }
+}
+
+test "vphone unix connect and roundtrip enforce bounded timeout deadline" {
+    provide { std.sys.Host } {
+        let (pid, seq) = std.sys.Fs.temp_seed("vpto")
+        let dir = "/tmp/vpto-$pid-$seq"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let sock_path = "$dir/vphone.sock"
+        let listener = std.sys.Unix.listen(sock_path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let zero_deadline_hit = false
+        try {
+            let fd = vphone_unix_connect_timeout(sock_path, 0, "zero-deadline")?
+            std.sys.Net.close_quiet(move fd)
+        } catch {
+            TransportError { message } => {
+                zero_deadline_hit = message.contains("timed out")
+            }
+        }
+        assert zero_deadline_hit
+
+        let timer = std.time.Timer.start()
+        let rt_timed_out = false
+        try {
+            let _ = vphone_unix_json_roundtrip(sock_path, "{\"t\":\"ping\"}", 80, "stalled-peer")?
+        } catch {
+            TransportError { message } => {
+                rt_timed_out = message.contains("timed out")
+            }
+        }
+        let elapsed_ms = timer.elapsed_ns() / 1_000_000
+        assert rt_timed_out
+        assert elapsed_ms >= 60
+        assert elapsed_ms < 2_000
+    }
+}
+
+priv fn mock_vphone_blood_parity_reply(req: std.json.Value, step_idx: u64) -> (str, str) {
+    let method = if req.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+    let reply = if method == "ping" {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"protocol\":\"vphone-blood-v2\"}}\n"
+    } else if method == "status" {
+        if step_idx < 3u64 {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"iphone-live\",\"backend\":\"macos-hv\",\"abiVersion\":\"3.5.1\",\"state\":\"running\",\"running\":true}}\n"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"iphone-mock\",\"backend\":\"mock\",\"abiVersion\":\"3.5.1\",\"state\":\"running\",\"running\":true}}\n"
+        }
+    } else if method == "snapshot.ui" {
+        if step_idx == 3u64 {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"seq\":1,\"backend\":\"macos-hv\",\"state\":\"running\",\"source\":\"guest_ui_tree\",\"coordSpace\":\"points\",\"simulated\":false,\"app\":\"com.apple.Preferences\",\"display\":{\"width\":1179,\"height\":2556,\"coordWidth\":393,\"coordHeight\":852},\"elements\":[{\"ref\":\"e0\",\"index\":0,\"role\":\"button\",\"label\":\"General\",\"interactive\":true,\"frame\":{\"x\":16,\"y\":120,\"width\":361,\"height\":44}}]}}\n"
+        } else if step_idx == 7u64 {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"seq\":2,\"backend\":\"macos-hv\",\"state\":\"running\",\"source\":\"display_fallback\",\"simulated\":false,\"guestAgentError\":\"guest_rpc_error: frontmost app could not be verified\",\"display\":{\"width\":1179,\"height\":2556,\"coordWidth\":1179,\"coordHeight\":2556},\"elements\":[]}}\n"
+        } else if step_idx == 8u64 {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"seq\":3,\"backend\":\"macos-hv\",\"state\":\"running\",\"source\":\"display_fallback\",\"simulated\":false,\"guestAgentError\":\"guest_agent_unavailable: vsock down\",\"display\":{\"width\":1179,\"height\":2556,\"coordWidth\":1179,\"coordHeight\":2556},\"elements\":[]}}\n"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"seq\":4,\"backend\":\"mock\",\"state\":\"running\",\"source\":\"display_fallback\",\"simulated\":true,\"display\":{\"width\":1179,\"height\":2556},\"elements\":[]}}\n"
+        }
+    } else if method == "input.tap" {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n"
+    } else if method == "input.swipe" {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"durationMs\":450}}\n"
+    } else if method == "input.long_press" {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"durationMs\":900}}\n"
+    } else if method == "apps.list" {
+        if step_idx == 6u64 {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"simulated\":false,\"apps\":[{\"bundle_id\":\"com.apple.Preferences\",\"name\":\"Settings\",\"state\":\"running\"},{\"bundle_id\":\"com.apple.mobilesafari\",\"name\":\"Safari\",\"state\":\"not_running\"}]}}\n"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"simulated\":true,\"apps\":[]}}\n"
+        }
+    } else if method == "screen.screenshot" {
+        if step_idx == 10u64 {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"png\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQklAAAACKAEtuO9PhAAAAAElFTkSuQmCC\",\"mimeType\":\"image/png\",\"simulated\":true}}\n"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"no framebuffer frame yet\",\"data\":{\"code\":\"frame_unavailable\"}}}\n"
+        }
+    } else if method == "apps.launch" {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"simulated\":true}}\n"
+    } else if method == "" {
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"missing method\"}}\n"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n"
+    }
+    (method, reply)
+}
+
+test "vphone-blood real-session parity forwards coordSpace, swipe/long_press duration, apps.list, and rejects mock/display_fallback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p_apps = parse_cli_args(["apps", "--filter", "running"])?
+        assert p_apps.command is CliCommand.Apps { filter: .Some("running") }
+        assert (try parse_cli_args(["apps", "--filter", "bogus"])).is_err()
+
+        let (pid, seq) = std.sys.Fs.temp_seed("vpparity")
+        let dir = "/tmp/vpparity-$pid-$seq"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let sock_path = "$dir/vphone.sock"
+        let listener = std.sys.Unix.listen(sock_path, 16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                provide { std.sys.Unix.Live } {
+                    let seen_lines: Vec<str> = []
+                    let i: u64 = 0
+                    while i < 16u64 {
+                        let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(listener)
+                        match acc_res {
+                            .Ok(conn) => {
+                                let handled_res: Result<str, TransportError> = try {
+                                    let line = unix_read_line_timeout(conn, 65_536, 2_000, "parity mock")?
+                                    let req = std.json.Value.parse(line) catch {
+                                        std.json.Bad { .. } => fail TransportError { message: "bad json" },
+                                    }
+                                    let (_, reply) = mock_vphone_blood_parity_reply(req, i)
+                                    socket_send_all(conn, std.bytes.of_str(reply).view_of(), "parity reply")?
+                                    line
+                                }
+                                if handled_res is .Ok(raw_line) {
+                                    seen_lines.push(raw_line)
+                                }
+                                std.sys.Net.close_quiet(move conn)
+                            }
+                            .Err(_) => { break }
+                        }
+                        i += 1
+                    }
+                    seen_lines
+                }
+            }
+
+            let client_res: Result<(), TransportError> = try {
+                let info = probe_vphone_socket(sock_path, .Some("live-vm"))?
+                assert info.protocol == VphoneProtocol.VphoneBloodJsonRpc
+
+                let scr = vphone_read_screen(sock_path, VphoneProtocol.VphoneBloodJsonRpc)?
+                assert scr.size == .Some(ScreenSize { width: 393u32, height: 852u32 })
+                assert scr.app == .Some("com.apple.Preferences")
+                assert scr.elements.len() == 1u64
+                assert scr.elements[0].text == .Some("General")
+
+                vphone_tap(sock_path, VphoneProtocol.VphoneBloodJsonRpc, Point { x: 196, y: 142 })?
+                vphone_swipe(sock_path, VphoneProtocol.VphoneBloodJsonRpc, Point { x: 196, y: 650 }, Point { x: 196, y: 200 }, 450u32)?
+                let apps = vphone_list_apps(sock_path, VphoneProtocol.VphoneBloodJsonRpc, .Some("running"))?
+                assert apps.len() == 2u64
+                assert apps[0].bundle_id == "com.apple.Preferences"
+                assert apps[0].name == .Some("Settings")
+                assert apps[0].state == .Some("running")
+
+                let sb_scr = vphone_read_screen(sock_path, VphoneProtocol.VphoneBloodJsonRpc)?
+                assert sb_scr.elements.is_empty()
+                assert sb_scr.app == .Some("com.apple.springboard")
+
+                let fb_err = try vphone_read_screen(sock_path, VphoneProtocol.VphoneBloodJsonRpc)
+                assert fb_err.is_err()
+                if fb_err is .Err(TransportError { message }) {
+                    assert message.contains("refusing display_fallback")
+                }
+
+                let sim_snap = try vphone_read_screen(sock_path, VphoneProtocol.VphoneBloodJsonRpc)
+                assert sim_snap.is_err()
+                if sim_snap is .Err(TransportError { message }) {
+                    assert message.contains("simulated")
+                }
+
+                let sim_shot = try vphone_screenshot(sock_path, VphoneProtocol.VphoneBloodJsonRpc)
+                assert sim_shot.is_err()
+                if sim_shot is .Err(TransportError { message }) {
+                    assert message.contains("simulated")
+                }
+
+                let unavail_shot = try vphone_screenshot(sock_path, VphoneProtocol.VphoneBloodJsonRpc)
+                assert unavail_shot.is_err()
+                if unavail_shot is .Err(TransportError { message }) {
+                    assert message.contains("frame_unavailable")
+                }
+
+                vphone_long_tap(sock_path, VphoneProtocol.VphoneBloodJsonRpc, Point { x: 196, y: 142 }, 900u32)?
+
+                let mock_probe = try probe_vphone_socket(sock_path, .Some("mock-vm"))
+                assert mock_probe.is_err()
+                if mock_probe is .Err(TransportError { message }) {
+                    assert message.contains("mock backend")
+                }
+            }
+
+            match client_res {
+                .Ok(_) => {
+                    let seen = std.tasks.Task.join_ok(move srv)
+                    assert seen.len() == 16u64
+                    assert seen[4].contains("\"method\":\"input.tap\"")
+                    assert seen[4].contains("\"useSnapshotSpace\":true")
+                    assert seen[5].contains("\"method\":\"input.swipe\"")
+                    assert seen[5].contains("\"durationMs\":450")
+                    assert seen[5].contains("\"useSnapshotSpace\":true")
+                    assert seen[12].contains("\"method\":\"input.long_press\"")
+                    assert seen[12].contains("\"durationMs\":900")
+                    assert seen[12].contains("\"useSnapshotSpace\":true")
+                }
+                .Err(e) => {
+                    std.tasks.Task.cancel(move srv)
+                    fail e
+                }
+            }
+        }
+    }
+}

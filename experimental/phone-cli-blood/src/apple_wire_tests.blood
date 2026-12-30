@@ -1,0 +1,330 @@
+namespace phone_cli_blood
+
+test "lockdownd framing round-trips QueryType GetValue StartSession StartService and RSDCheckin" {
+    let qt = lockdown_query_type_req("blood-phone")
+    let qt_frame = encode_lockdown_frame(qt)?
+    assert qt_frame.len() > 4
+    let (qt_dec, qt_used) = decode_lockdown_frame(qt_frame.view_of())?
+    assert qt_used == qt_frame.len()
+    assert plist_dict_str(qt_dec, "Request") == .Some("QueryType")
+    assert plist_dict_str(qt_dec, "Label") == .Some("blood-phone")
+
+    let gv = lockdown_get_value_req("blood-phone", .Some("ProductVersion"), .Some("com.apple.mobile.wireless_lockdown"))
+    let (gv_dec, _) = decode_lockdown_frame(encode_lockdown_frame(gv)?.view_of())?
+    assert plist_dict_str(gv_dec, "Key") == .Some("ProductVersion")
+    assert plist_dict_str(gv_dec, "Domain") == .Some("com.apple.mobile.wireless_lockdown")
+
+    let ss = lockdown_start_session_req("blood-phone", "HOST-1", "BUID-1")
+    let (ss_dec, _) = decode_lockdown_frame(encode_lockdown_frame(ss)?.view_of())?
+    assert plist_dict_str(ss_dec, "HostID") == .Some("HOST-1")
+    assert plist_dict_str(ss_dec, "SystemBUID") == .Some("BUID-1")
+
+    let stop = lockdown_stop_session_req("blood-phone", .Some("SESS-9"))
+    let (stop_dec, _) = decode_lockdown_frame(encode_lockdown_frame(stop)?.view_of())?
+    assert plist_dict_str(stop_dec, "SessionID") == .Some("SESS-9")
+
+    let svc = lockdown_start_service_req("com.apple.internal.devicecompute.CoreDeviceProxy", .Some([1u8, 2u8, 3u8]))
+    let (svc_dec, _) = decode_lockdown_frame(encode_lockdown_frame(svc)?.view_of())?
+    assert plist_dict_str(svc_dec, "Service") == .Some("com.apple.internal.devicecompute.CoreDeviceProxy")
+    assert plist_dict_data(svc_dec, "EscrowBag") == .Some([1u8, 2u8, 3u8])
+
+    let checkin = lockdown_rsd_checkin_req("blood-phone")
+    let (ck_dec, _) = decode_lockdown_frame(encode_lockdown_frame(checkin)?.view_of())?
+    assert plist_dict_str(ck_dec, "Request") == .Some("RSDCheckin")
+    assert plist_dict_str(ck_dec, "ProtocolVersion") == .Some("2")
+
+    let ss_resp_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut ss_resp_entries, "EnableSessionSSL", PlistValue.Bool { value: true })
+    plist_dict_set(mut ss_resp_entries, "SessionID", PlistValue.String { value: "SES-42" })
+    let ss_info = parse_lockdown_start_session(PlistValue.Dict { entries: ss_resp_entries })?
+    assert ss_info.enable_session_ssl
+    assert ss_info.session_id == .Some("SES-42")
+
+    let svc_resp_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut svc_resp_entries, "Port", PlistValue.Int { value: 50123 })
+    plist_dict_set(mut svc_resp_entries, "EnableServiceSSL", PlistValue.Bool { value: true })
+    plist_dict_set(mut svc_resp_entries, "Service", PlistValue.String { value: "com.apple.internal.devicecompute.CoreDeviceProxy" })
+    let svc_info = parse_lockdown_start_service(PlistValue.Dict { entries: svc_resp_entries })?
+    assert svc_info.port == 50123u16
+    assert svc_info.enable_service_ssl
+
+    let err_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut err_entries, "Error", PlistValue.String { value: "PasswordProtected" })
+    let err_res: Result<LockdownSessionInfo, TransportError> = try parse_lockdown_start_session(PlistValue.Dict { entries: err_entries })
+    assert err_res.is_err()
+}
+
+test "lockdownd live probe over mock usbmuxd TCP server reads ProductVersion and ProductType" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = UsbmuxdAddr.Tcp { host: "127.0.0.1", port, is_v6: false }
+
+        scope {
+            let srv = fork {
+                let run_res: Result<bool, TransportError> = try {
+                    let conn = std.sys.Net.accept(listener) catch {
+                        std.sys.IoError { kind, .. } => fail TransportError { message: kind.message() },
+                    }
+                    defer std.sys.Net.close_quiet(move conn)
+
+                    let hdr_bytes = socket_read_exact_timeout(conn, USBMUXD_HEADER_LEN, 2_000, "srv ux hdr")?
+                    let hdr = decode_usbmuxd_header(hdr_bytes.view_of())?
+                    let body = socket_read_exact_timeout(conn, hdr.length.to_u64() - USBMUXD_HEADER_LEN, 2_000, "srv ux body")?
+                    let req = decode_plist(body.view_of())?
+                    assert plist_dict_str(req, "MessageType") == .Some("Connect")
+                    assert plist_dict_u64(req, "PortNumber") == .Some(32498u64)
+
+                    let ok_entries: Vec<PlistEntry> = []
+                    plist_dict_set(mut ok_entries, "MessageType", PlistValue.String { value: "Result" })
+                    plist_dict_set(mut ok_entries, "Number", PlistValue.Int { value: 0 })
+                    let ok_pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: ok_entries }, hdr.tag)?
+                    socket_send_all(conn, ok_pkt.view_of(), "srv ux connect ok")?
+
+                    let i: u64 = 0
+                    while i < 5 {
+                        let lhdr = socket_read_exact_timeout(conn, 4, 2_000, "srv ld len")?
+                        let r = std.bytes.Reader.new(lhdr.view_of())
+                        let lbody = socket_read_exact_timeout(conn, (r.u32_be() ?? 0u32).to_u64(), 2_000, "srv ld body")?
+                        let lreq = decode_plist(lbody.view_of())?
+                        let rtype = plist_dict_str(lreq, "Request") ?? ""
+                        let resp_entries: Vec<PlistEntry> = []
+                        if rtype == "QueryType" {
+                            plist_dict_set(mut resp_entries, "Type", PlistValue.String { value: "com.apple.mobile.lockdown" })
+                        } else if rtype == "GetValue" {
+                            let k = plist_dict_str(lreq, "Key") ?? ""
+                            if k == "ProductVersion" {
+                                plist_dict_set(mut resp_entries, "Value", PlistValue.String { value: "27.2" })
+                            } else if k == "ProductType" {
+                                plist_dict_set(mut resp_entries, "Value", PlistValue.String { value: "iPhone17,1" })
+                            } else if k == "DeviceClass" {
+                                plist_dict_set(mut resp_entries, "Value", PlistValue.String { value: "iPhone" })
+                            } else {
+                                plist_dict_set(mut resp_entries, "Error", PlistValue.String { value: "GetProhibited" })
+                            }
+                        }
+                        let frame = encode_lockdown_frame(PlistValue.Dict { entries: resp_entries })?
+                        socket_send_all(conn, frame.view_of(), "srv ld resp")?
+                        i += 1
+                    }
+                    true
+                }
+                match run_res {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+            }
+
+            let client_res: Result<(), TransportError> = try {
+                let probe = lockdown_probe_untrusted(addr, 7u32, 2_000)?
+                assert probe.service_type == .Some("com.apple.mobile.lockdown")
+                assert probe.product_version == .Some("27.2")
+                assert probe.product_type == .Some("iPhone17,1")
+                assert probe.device_class == .Some("iPhone")
+                assert probe.device_name == .None
+            }
+            match client_res {
+                .Ok(_) => {
+                    let srv_ok = std.tasks.Task.join_ok(move srv)
+                    assert srv_ok
+                }
+                .Err(e) => {
+                    std.tasks.Task.cancel(move srv)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+test "CDTunnel handshake IPv6 framing and HTTP2 RemoteXPC RSD frames round-trip cleanly" {
+    let req = encode_cdtunnel_handshake_req(CDTUNNEL_DEFAULT_MTU)
+    assert std.bytes.cmp(req.view_of()[0..8], std.bytes.of_str("CDTunnel").view_of()) == std.Ordering.Equal
+    let body_len = (req[8].to_u64() << 8) | req[9].to_u64()
+    assert 10 + body_len == req.len()
+
+    let resp_json = "{\"clientParameters\":{\"address\":\"fd12:3456:789a::1\",\"netmask\":\"ffff:ffff:ffff:ffff::\",\"mtu\":16000},\"serverAddress\":\"fd12:3456:789a::2\",\"serverRSDPort\":58783}"
+    let resp_wire = std.bytes.Bytes.with_capacity(10 + resp_json.len())
+    resp_wire.push_str("CDTunnel")
+    resp_wire.push_u16_be(resp_json.len().to_u16())
+    resp_wire.push_str(resp_json)
+    let info = decode_cdtunnel_handshake_resp(resp_wire.view_of())?
+    assert info.client_address == "fd12:3456:789a::1"
+    assert info.server_address == "fd12:3456:789a::2"
+    assert info.mtu == 16000u16
+    assert info.server_rsd_port == 58783u16
+
+    let pkt = std.bytes.Bytes.zeroed(44)
+    let hdr_mut = pkt.slice_mut(0, 6)
+    hdr_mut[0] = 0x60u8
+    hdr_mut[5] = 4u8
+    let (plen, tlen) = parse_ipv6_packet_frame(pkt.view_of())?
+    assert plen == 4u16
+    assert tlen == 44u64
+
+    let sframe = H2Frame.Settings {
+        stream_id: 0,
+        flags: 0,
+        settings: [
+            H2Setting.MaxConcurrentStreams { value: 100 },
+            H2Setting.InitialWindowSize { value: 1_048_576 },
+        ],
+    }
+    let sbytes = encode_h2_frame(sframe)?
+    let .Some((sdec, sused)) = parse_h2_frame(sbytes.view_of())? else { assert false }
+    assert sused == sbytes.len()
+    assert sdec == sframe
+
+    let wframe = H2Frame.WindowUpdate { stream_id: 0, increment: 983_041 }
+    let wbytes = encode_h2_frame(wframe)?
+    let .Some((wdec, _)) = parse_h2_frame(wbytes.view_of())? else { assert false }
+    assert wdec == wframe
+
+    let uuid_bytes: [u8; 16] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x00u8,
+    ]
+    let expected_uuid = std.text.join(["11223344", "5566", "7788", "99aa", "bbccddeeff00"], "-")
+    assert format_uuid_bytes(uuid_bytes) == expected_uuid
+    let hs_xpc = build_rsd_handshake_xpc(uuid_bytes)
+    let xpc_msg = XpcMessage {
+        flags: XPC_FLAG_ALWAYS_SET | XPC_FLAG_DATA,
+        message_id: 1,
+        body: .Some(hs_xpc),
+    }
+    let xpc_wire = encode_xpc_message(xpc_msg)?
+    let dframe = H2Frame.Data { stream_id: 1, payload: xpc_wire.clone(), end_stream: false }
+    let dbytes = encode_h2_frame(dframe)?
+    let .Some((H2Frame.Data { payload: unpacked_xpc, .. }, _)) = parse_h2_frame(dbytes.view_of())? else { assert false }
+    let .Some((dec_msg, xpc_used)) = decode_xpc_message(unpacked_xpc.view_of())? else { assert false }
+    assert xpc_used == unpacked_xpc.len()
+    assert dec_msg.message_id == 1
+    assert dec_msg.flags == (XPC_FLAG_ALWAYS_SET | XPC_FLAG_DATA)
+
+    let rsd_resp = XpcValue.Dict {
+        entries: [
+            XpcEntry { key: "MessagingProtocolVersion", value: XpcValue.Int64 { value: 7 } },
+            XpcEntry { key: "UUID", value: XpcValue.String { value: "device-uuid-1" } },
+            XpcEntry {
+                key: "Services",
+                value: XpcValue.Dict {
+                    entries: [
+                        XpcEntry {
+                            key: AX_AUDIT_RSD_SERVICE,
+                            value: XpcValue.Dict {
+                                entries: [
+                                    XpcEntry { key: "Entitlement", value: XpcValue.String { value: "com.apple.private.ax" } },
+                                    XpcEntry { key: "Port", value: XpcValue.String { value: "59001" } },
+                                    XpcEntry {
+                                        key: "Properties",
+                                        value: XpcValue.Dict {
+                                            entries: [
+                                                XpcEntry { key: "UsesRemoteXPC", value: XpcValue.Bool { value: false } },
+                                                XpcEntry { key: "ServiceVersion", value: XpcValue.Int64 { value: 2 } },
+                                            ],
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    ],
+                },
+            },
+        ],
+    }
+    let rsd_wire = encode_xpc_object(rsd_resp)?
+    let rsd_obj = decode_xpc_object(rsd_wire.view_of())?
+    let rsd_info = parse_rsd_handshake_xpc(rsd_obj)?
+    assert rsd_info.protocol_version == 7
+    assert rsd_info.uuid == "device-uuid-1"
+    assert rsd_info.services.len() == 1
+    assert rsd_info.services[0].name == AX_AUDIT_RSD_SERVICE
+    assert rsd_info.services[0].port == 59001u16
+    assert !rsd_info.services[0].uses_remote_xpc
+    assert rsd_info.services[0].service_version == .Some(2)
+}
+
+test "DTX DVT-AX message codec handles single-fragment multi-fragment legacy and modern 0xF0 aux" {
+    let req = build_dvt_ax_request_message(42u32, true)?
+    let wire = encode_dtx_message(req)
+    let (dec, used) = decode_dtx_frames(wire.view_of())?
+    assert used == wire.len()
+    assert dec.header.identifier == 42u32
+    assert dec.header.expects_reply
+    assert dec.payload_header.msg_type == DTX_MSG_TYPE_DISPATCH
+    assert dec.aux.len() == 1
+
+    let sel_plist = decode_bplist(dec.raw_data.view_of())?
+    assert plist_dict_str(sel_plist, "$$archiver") == .Some("NSKeyedArchiver")
+    let .Some(objs) = plist_dict_array(sel_plist, "$$objects") else { assert false }
+    assert plist_eq(objs[1], PlistValue.String { value: "clientNeedsAccessibility:" })
+
+    let modern_body = std.bytes.Bytes.new()
+    modern_body.push_u32_le(0x0Au32)
+    modern_body.push_u32_le(0x03u32)
+    modern_body.push_u32_le(77u32)
+    let dump_bytes = std.bytes.of_str("hdr:AXPTreeDumpTypeInitialDump:tail")
+    modern_body.push_u32_le(0x0Au32)
+    modern_body.push_u32_le(0x02u32)
+    modern_body.push_u32_le(dump_bytes.len().to_u32())
+    modern_body.push_bytes(dump_bytes.view_of())
+
+    let modern_aux = std.bytes.Bytes.with_capacity(16 + modern_body.len())
+    modern_aux.push_u32_le(0x0000_01F0u32)
+    modern_aux.push_u32_le(0u32)
+    modern_aux.push_u64_le(modern_body.len())
+    modern_aux.push_bytes(modern_body.view_of())
+
+    let parsed_aux = decode_dtx_aux(modern_aux.view_of())?
+    assert parsed_aux.len() == 2
+    assert parsed_aux[0] is DtxAuxValue.U32 { value: 77u32 }
+    if parsed_aux[1] is DtxAuxValue.Array { bytes } {
+        assert classify_dvt_ax_dump(bytes.view_of()) == DvtAxDumpKind.Initial
+    } else {
+        assert false
+    }
+    assert classify_dvt_ax_dump(std.bytes.of_str("AXPTreeDumpTypeAdditionalData").view_of()) == DvtAxDumpKind.Additional
+
+    let payload_all = wire[32..wire.len()]
+    let split = payload_all.len() / 2
+    let part1 = payload_all[0..split]
+    let part2 = payload_all[split..payload_all.len()]
+
+    let multi = std.bytes.Bytes.with_capacity(96 + payload_all.len())
+    multi.push_u32_le(DTX_MAGIC)
+    multi.push_u32_le(DTX_HEADER_LEN)
+    multi.push_u16_le(0u16)
+    multi.push_u16_le(3u16)
+    multi.push_u32_le(payload_all.len().to_u32())
+    multi.push_u32_le(99u32)
+    multi.push_u32_le(1u32)
+    multi.push_u32_le(5u32)
+    multi.push_u32_le(0u32)
+    multi.push_u32_le(DTX_MAGIC)
+    multi.push_u32_le(DTX_HEADER_LEN)
+    multi.push_u16_le(1u16)
+    multi.push_u16_le(3u16)
+    multi.push_u32_le(part1.len().to_u32())
+    multi.push_u32_le(99u32)
+    multi.push_u32_le(1u32)
+    multi.push_u32_le(5u32)
+    multi.push_u32_le(0u32)
+    multi.push_bytes(part1)
+    multi.push_u32_le(DTX_MAGIC)
+    multi.push_u32_le(DTX_HEADER_LEN)
+    multi.push_u16_le(2u16)
+    multi.push_u16_le(3u16)
+    multi.push_u32_le(part2.len().to_u32())
+    multi.push_u32_le(99u32)
+    multi.push_u32_le(1u32)
+    multi.push_u32_le(5u32)
+    multi.push_u32_le(0u32)
+    multi.push_bytes(part2)
+
+    let (reassembled, multi_used) = decode_dtx_frames(multi.view_of())?
+    assert multi_used == multi.len()
+    assert reassembled.header.identifier == 99u32
+    assert reassembled.header.channel == 5i32
+    assert reassembled.raw_data == dec.raw_data
+}

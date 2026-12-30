@@ -1,0 +1,866 @@
+namespace phone_cli_blood
+
+priv const IOS_NATIVE_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Environment variable overriding the companion zero-Xcode iOS 27+ helper binary path.
+pub const IOS_NATIVE_HELPER_ENV: str = "BLOOD_PHONE_IOS_HELPER"
+
+/// Environment variable overriding the managed companion helper directory.
+pub const IOS_NATIVE_HELPER_DIR_ENV: str = "BLOOD_PHONE_HELPER_DIR"
+
+/// Native iOS 27+ device record returned by the companion phone-cli helper.
+@derive(Eq)
+pub struct IosNativeDevice {
+    pub id: str,
+    pub name: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub state: str = "ready",
+    pub transport: Option<str> = .None,
+    pub ios_version: Option<str> = .None,
+    pub ready: bool = false,
+    pub recovery_hint: Option<str> = .None,
+}
+
+/// Native iOS 27+ diagnostic status returned by `<helper> doctor ios --json`.
+@derive(Eq)
+pub struct IosNativeDoctor {
+    pub ok: bool,
+    pub status: str,
+    pub detail: str,
+    pub fix: Option<str> = .None,
+    pub helper_version: Option<str> = .None,
+}
+
+/// Options controlling native iOS text entry.
+@derive(Copy, Eq, Show)
+pub struct IosTypeOptions {
+    pub clear: bool = false,
+    pub submit: bool = false,
+}
+
+/// Companion helper binary lookup outcome.
+@derive(Eq)
+pub enum HelperDiscovery {
+    Found { path: str, explicit: bool },
+    NotInstalled,
+}
+
+/// Compares two iOS UDIDs case-insensitively while ignoring hyphens.
+pub fn same_ios_udid(a: str, b: str) -> bool {
+    let na = normalize_udid_token(a)
+    let nb = normalize_udid_token(b)
+    !na.is_empty() && na == nb
+}
+
+priv fn normalize_udid_token(raw: str) -> str {
+    std.text.ascii_lower_str(raw.trim()).replace("-", "")
+}
+
+/// Returns true when query matches a native iOS device's display name or model case-insensitively.
+pub fn ios_native_device_matches_name(dev: IosNativeDevice, query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return false
+    }
+    if dev.name is .Some(n) {
+        if std.text.ascii_lower_str(n.trim()) == q {
+            return true
+        }
+    }
+    if dev.model is .Some(m) {
+        if std.text.ascii_lower_str(m.trim()) == q {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats a readable label for a native iOS 27+ device.
+pub fn ios_native_display_label(dev: IosNativeDevice) -> str {
+    let base: str = if dev.name is .Some(n) {
+        let t = n.trim()
+        if !t.is_empty() { t } else { "-" }
+    } else if dev.model is .Some(m) {
+        let t = m.trim()
+        if !t.is_empty() { t } else { "-" }
+    } else {
+        "-"
+    }
+    if dev.ios_version is .Some(v) {
+        let tv = v.trim()
+        if !tv.is_empty() {
+            if base == "-" {
+                return "iOS $tv"
+            }
+            return "$base (iOS $tv)"
+        }
+    }
+    base
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        let initial = std.sys.Fs.stat(path)?
+        if initial.kind == std.sys.FileKind.Symlink {
+            let resolved = std.sys.Fs.resolve(path)?
+            .Some(std.sys.Fs.stat(resolved)?)
+        } else {
+            .Some(initial)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(st) = st_opt else { return false }
+    if st.kind != std.sys.FileKind.File {
+        return false
+    }
+    if std.os.windows() {
+        return true
+    }
+    (st.mode & 0o111u16) != 0u16
+}
+
+priv fn helper_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let candidate = std.path.join(dir, "phone")
+    if is_executable_file(candidate) {
+        return .Some(candidate)
+    }
+    if std.os.windows() {
+        let win_candidate = std.path.join(dir, "phone.exe")
+        if is_executable_file(win_candidate) {
+            return .Some(win_candidate)
+        }
+    }
+    .None
+}
+
+/// Resolves the companion iOS 27+ helper binary in priority order:
+/// 1. BLOOD_PHONE_IOS_HELPER (fails loudly if set to a missing or non-executable path)
+/// 2. BLOOD_PHONE_HELPER_DIR/phone (and phone.exe on Windows)
+/// 3. ~/.blood-phone/bin/phone (and phone.exe on Windows)
+/// 4. phone on PATH
+/// 5. phone-cli on PATH
+pub fn discover_ios_native_helper() -> HelperDiscovery needs { std.sys.Env, std.sys.Fs } fails { TransportError } {
+    if std.sys.Env.var(IOS_NATIVE_HELPER_ENV) is .Some(raw_override) {
+        let trimmed = raw_override.trim()
+        if !trimmed.is_empty() {
+            if !is_executable_file(trimmed) {
+                fail TransportError {
+                    message: "BLOOD_PHONE_IOS_HELPER points to \"$trimmed\", which does not exist or is not an executable file",
+                }
+            }
+            return HelperDiscovery.Found { path: trimmed, explicit: true }
+        }
+    }
+
+    if std.sys.Env.var(IOS_NATIVE_HELPER_DIR_ENV) is .Some(raw_dir) {
+        let trimmed_dir = raw_dir.trim()
+        if !trimmed_dir.is_empty() {
+            if helper_in_dir(trimmed_dir) is .Some(dir_helper) {
+                return HelperDiscovery.Found { path: dir_helper, explicit: false }
+            }
+        }
+    }
+
+    if std.sys.home_dir() is .Some(home) {
+        let managed_dir = std.path.join(std.path.join(home, ".blood-phone"), "bin")
+        if helper_in_dir(managed_dir) is .Some(managed) {
+            return HelperDiscovery.Found { path: managed, explicit: false }
+        }
+    }
+
+    if std.sys.which("phone", std.sys.WhichMode.BinaryOnly) is .Some(found_phone) {
+        return HelperDiscovery.Found { path: found_phone, explicit: false }
+    }
+    if std.sys.which("phone-cli", std.sys.WhichMode.BinaryOnly) is .Some(found_cli) {
+        return HelperDiscovery.Found { path: found_cli, explicit: false }
+    }
+
+    HelperDiscovery.NotInstalled
+}
+
+/// Builds a bounded helper session identifier prefixed with `blood-`.
+pub fn ios_native_helper_session_id(session: str) -> str {
+    let raw = std.text.Builder.with_capacity(64)
+    let limit = std.num.min(session.len(), 122u64)
+    let i: u64 = 0
+    while i < limit {
+        let b = session.byte(i)
+        if b < 128 && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+            raw.push_byte(b)
+        } else {
+            raw.push_byte('_')
+        }
+        i += 1
+    }
+    let clean = raw.finish()
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "blood-default"
+    } else {
+        "blood-$clean"
+    }
+}
+
+/// Decodes standard RFC 4648 base64 (ignoring ASCII whitespace) into raw bytes.
+pub fn decode_base64(input: str) -> Vec<u8> fails { TransportError } {
+    let cleaned = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            cleaned.push_byte(b)
+        }
+        i += 1
+    }
+    let view = cleaned.view_of()
+    let n = view.len()
+    if n == 0 {
+        return []
+    }
+    if n % 4 != 0 {
+        fail TransportError { message: "invalid base64 length ($n)" }
+    }
+    let out = std.bytes.Bytes.with_capacity((n / 4) * 3)
+    let pos: u64 = 0
+    while pos < n {
+        let c0 = view[pos]
+        let c1 = view[pos + 1]
+        let c2 = view[pos + 2]
+        let c3 = view[pos + 3]
+        let v0 = decode_b64_digit(c0)?
+        let v1 = decode_b64_digit(c1)?
+        let pad2 = c2 == '='
+        let pad3 = c3 == '='
+        if pad2 && !pad3 {
+            fail TransportError { message: "invalid base64 padding" }
+        }
+        if (pad2 || pad3) && pos + 4 < n {
+            fail TransportError { message: "invalid base64 padding before end of payload" }
+        }
+        let v2 = if pad2 { 0u32 } else { decode_b64_digit(c2)? }
+        let v3 = if pad3 { 0u32 } else { decode_b64_digit(c3)? }
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        out.push_byte(((triple >> 16) & 255).to_u8())
+        if !pad2 {
+            out.push_byte(((triple >> 8) & 255).to_u8())
+        }
+        if !pad3 {
+            out.push_byte((triple & 255).to_u8())
+        }
+        pos += 4
+    }
+    out.into_vec()
+}
+
+priv fn decode_b64_digit(b: u8) -> u32 fails { TransportError } {
+    if b >= 'A' && b <= 'Z' {
+        (b - 'A').to_u32()
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a' + 26).to_u32()
+    } else if b >= '0' && b <= '9' {
+        (b - '0' + 52).to_u32()
+    } else if b == '+' {
+        62u32
+    } else if b == '/' {
+        63u32
+    } else {
+        fail TransportError { message: "invalid base64 character byte $b" }
+    }
+}
+
+/// Validates the 8-byte PNG file signature.
+pub fn is_valid_png(bytes: [u8]) -> bool {
+    bytes.len() >= 8
+        && bytes[0] == 0x89
+        && bytes[1] == 0x50
+        && bytes[2] == 0x4E
+        && bytes[3] == 0x47
+        && bytes[4] == 0x0D
+        && bytes[5] == 0x0A
+        && bytes[6] == 0x1A
+        && bytes[7] == 0x0A
+}
+
+/// Builds fixed-argv arguments for `<helper> devices --json`.
+pub fn build_ios_native_devices_args() -> Vec<str> {
+    ["devices", "--json"]
+}
+
+/// Builds fixed-argv arguments for `<helper> doctor ios --json`.
+pub fn build_ios_native_doctor_args() -> Vec<str> {
+    ["doctor", "ios", "--json"]
+}
+
+/// Builds fixed-argv arguments for `<helper> snapshot --device <udid> --session <session> --json`.
+pub fn build_ios_native_snapshot_args(udid: str, helper_session: str) -> Vec<str> {
+    ["snapshot", "--device", udid.clone(), "--session", helper_session.clone(), "--json"]
+}
+
+/// Builds fixed-argv arguments for `<helper> tap <x> <y> --device <udid> --json`.
+pub fn build_ios_native_tap_args(udid: str, point: Point) -> Vec<str> {
+    ["tap", "${point.x}", "${point.y}", "--device", udid.clone(), "--json"]
+}
+
+/// Builds fixed-argv arguments for `<helper> long-tap <x> <y> --ms <ms> --device <udid> --json`.
+pub fn build_ios_native_long_tap_args(udid: str, point: Point, duration_ms: u32) -> Vec<str> {
+    let ms = std.num.clamp(duration_ms, MIN_LONG_TAP_MS, MAX_LONG_TAP_MS)
+    ["long-tap", "${point.x}", "${point.y}", "--ms", "$ms", "--device", udid.clone(), "--json"]
+}
+
+/// Builds fixed-argv arguments for `<helper> type [--clear] [--submit] --device <udid> --json -- <text>`.
+/// Global flags and type options precede `--` so leading-dash text is parsed verbatim.
+pub fn build_ios_native_type_args(udid: str, text: str, opts: IosTypeOptions) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("type")
+    args.push("--device")
+    args.push(udid.clone())
+    args.push("--json")
+    if opts.clear {
+        args.push("--clear")
+    }
+    if opts.submit {
+        args.push("--submit")
+    }
+    args.push("--")
+    args.push(text.clone())
+    args
+}
+
+/// Builds fixed-argv arguments for `<helper> swipe <x1> <y1> <x2> <y2> --ms <ms> --device <udid> --json`.
+pub fn build_ios_native_swipe_args(udid: str, start: Point, end: Point, duration_ms: u32) -> Vec<str> {
+    let ms = std.num.clamp(duration_ms, 1u32, 60_000u32)
+    [
+        "swipe",
+        "${start.x}",
+        "${start.y}",
+        "${end.x}",
+        "${end.y}",
+        "--ms",
+        "$ms",
+        "--device",
+        udid.clone(),
+        "--json",
+    ]
+}
+
+/// Maps internal or CLI key names to canonical `phone press <key>` tokens.
+pub fn normalize_ios_native_key(key: str) -> str {
+    let lower = std.text.ascii_lower_str(key.trim())
+    match lower {
+        "enter" | "return" | "confirm" => "enter",
+        "backspace" | "delete" | "del" => "backspace",
+        "tab" => "tab",
+        "escape" | "esc" => "escape",
+        "up" | "arrowup" | "arrow_up" | "arrow-up" => "up",
+        "down" | "arrowdown" | "arrow_down" | "arrow-down" => "down",
+        "left" | "arrowleft" | "arrow_left" | "arrow-left" => "left",
+        "right" | "arrowright" | "arrow_right" | "arrow-right" => "right",
+        "search" => "search",
+        "home" => "home",
+        "back" => "back",
+        "recent" | "recents" | "app_switcher" | "app-switcher" => "recent",
+        "volume_up" | "volume-up" | "vol-up" | "volup" => "volume-up",
+        "volume_down" | "volume-down" | "vol-down" | "voldown" => "volume-down",
+        "power" | "lock" => "power",
+        other => other,
+    }
+}
+
+/// Builds fixed-argv arguments for `<helper> press <key> --device <udid> --json`.
+pub fn build_ios_native_press_args(udid: str, key: str) -> Vec<str> {
+    ["press", normalize_ios_native_key(key), "--device", udid.clone(), "--json"]
+}
+
+/// Builds fixed-argv arguments for `<helper> open <target> --device <udid> --json`.
+pub fn build_ios_native_open_args(udid: str, target: str) -> Vec<str> {
+    ["open", target.clone(), "--device", udid.clone(), "--json"]
+}
+
+/// Builds fixed-argv arguments for `<helper> screenshot --base64 --json --device <udid>`.
+pub fn build_ios_native_screenshot_args(udid: str) -> Vec<str> {
+    ["screenshot", "--base64", "--json", "--device", udid.clone()]
+}
+
+priv fn extract_json_error_message(val: std.json.Value) -> Option<str> {
+    let err_str: Option<str> = if val.get_view("error") is .Some(ev) {
+        ev.as_str()
+    } else if val.get_view("message") is .Some(mv) {
+        mv.as_str()
+    } else {
+        .None
+    }
+    let .Some(msg) = err_str else { return .None }
+    if val.get_view("hint") is .Some(hv) {
+        if hv.as_str() is .Some(hint) {
+            if !hint.trim().is_empty() {
+                return .Some("$msg (hint: $hint)")
+            }
+        }
+    }
+    .Some(msg)
+}
+
+priv fn opt_nonempty_json_str(val: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = val.get_view(key) else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    if s.trim().is_empty() {
+        .None
+    } else {
+        .Some(s)
+    }
+}
+
+/// Parses `<helper> devices --json`, keeping ONLY native iOS devices (`platform == "ios"` and `driver == "native"`).
+pub fn parse_ios_native_devices_json(raw: str) -> Vec<IosNativeDevice> fails { TransportError } {
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail TransportError { message: "iOS native helper returned invalid JSON for devices" },
+    }
+    if root.get_view("ok") is .Some(okv) {
+        if okv.as_bool() == .Some(false) {
+            let msg = extract_json_error_message(root) ?? "iOS native helper devices command failed"
+            fail TransportError { message: msg }
+        }
+    }
+    let out: Vec<IosNativeDevice> = []
+    let .Some(arr) = root.get_view("devices") else {
+        return out
+    }
+    let count = arr.len()
+    let i: u64 = 0
+    while i < count {
+        if arr.at_view(i) is .Some(item_v) {
+            let item = item_v.to_owned()
+            let platform = opt_nonempty_json_str(item, "platform") ?? ""
+            let driver = opt_nonempty_json_str(item, "driver") ?? ""
+            if platform == "ios" && driver == "native" {
+                if opt_nonempty_json_str(item, "id") is .Some(id) {
+                    let state = opt_nonempty_json_str(item, "state") ?? "device"
+                    let ready: bool = if item.get_view("ready") is .Some(rv) {
+                        rv.as_bool() ?? (state == "ready" || state == "device")
+                    } else {
+                        state == "ready" || state == "device"
+                    }
+                    out.push(IosNativeDevice {
+                        id,
+                        name: opt_nonempty_json_str(item, "name"),
+                        model: opt_nonempty_json_str(item, "model"),
+                        state,
+                        transport: opt_nonempty_json_str(item, "transport"),
+                        ios_version: opt_nonempty_json_str(item, "iosVersion"),
+                        ready,
+                        recovery_hint: opt_nonempty_json_str(item, "recoveryHint"),
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parses `<helper> doctor ios --json` into an IosNativeDoctor record.
+pub fn parse_ios_native_doctor_json(raw: str) -> IosNativeDoctor fails { TransportError } {
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail TransportError { message: "iOS native helper returned invalid JSON for doctor" },
+    }
+    let helper_version = opt_nonempty_json_str(root, "version")
+
+    if root.get_view("checks") is .Some(checks) {
+        let n = checks.len()
+        let i: u64 = 0
+        while i < n {
+            if checks.at_view(i) is .Some(cv) {
+                let c = cv.to_owned()
+                if opt_nonempty_json_str(c, "id") == .Some("ios.native") {
+                    let status = opt_nonempty_json_str(c, "status") ?? "warn"
+                    let detail = opt_nonempty_json_str(c, "detail") ?? "iOS 27+ helper check returned no detail"
+                    let fix = opt_nonempty_json_str(c, "fix")
+                    return IosNativeDoctor {
+                        ok: status == "ok",
+                        status,
+                        detail,
+                        fix,
+                        helper_version,
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    let ok: bool = if root.get_view("ready") is .Some(rv) {
+        if rv.get_view("ios") is .Some(iv) {
+            iv.as_bool() ?? false
+        } else {
+            false
+        }
+    } else if root.get_view("ok") is .Some(okv) {
+        okv.as_bool() ?? false
+    } else {
+        false
+    }
+    let detail = opt_nonempty_json_str(root, "summary")
+        ?? extract_json_error_message(root)
+        ?? (if ok { "iOS 27+ native helper is ready" } else { "no ready iOS 27+ device reported by helper" })
+    let status = if ok { "ok" } else { "warn" }
+    IosNativeDoctor {
+        ok,
+        status,
+        detail,
+        fix: .None,
+        helper_version,
+    }
+}
+
+/// Parses `<helper> snapshot --json` into a blood-phone RawScreen (leaving ref_id unstamped for InteractEngine).
+pub fn parse_ios_native_snapshot_json(raw: str) -> RawScreen fails { TransportError } {
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail TransportError { message: "iOS native helper returned invalid JSON for snapshot" },
+    }
+    if root.get_view("ok") is .Some(okv) {
+        if okv.as_bool() == .Some(false) {
+            let msg = extract_json_error_message(root) ?? "iOS native snapshot failed"
+            fail TransportError { message: msg }
+        }
+    }
+    let app = opt_nonempty_json_str(root, "app")
+    let size: Option<ScreenSize> = .None
+    if root.get_view("screen") is .Some(szv) {
+        if szv.get_view("width") is .Some(wv) {
+            if szv.get_view("height") is .Some(hv) {
+                if wv.as_u64() is .Some(w) {
+                    if hv.as_u64() is .Some(h) {
+                        if w > 0 && h > 0 {
+                            size = .Some(ScreenSize { width: w.to_u32(), height: h.to_u32() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let elements: Vec<InteractElement> = []
+    if root.get_view("elements") is .Some(arr) {
+        let count = arr.len()
+        let i: u64 = 0
+        while i < count {
+            if arr.at_view(i) is .Some(ev) {
+                let item = ev.to_owned()
+                let frame = Frame { x: 0, y: 0, width: 0, height: 0 }
+                if item.get_view("frame") is .Some(fv) {
+                    if fv.len() == 4 {
+                        let fx = if fv.at_view(0) is .Some(v0) { v0.as_i64() ?? 0 } else { 0 }
+                        let fy = if fv.at_view(1) is .Some(v1) { v1.as_i64() ?? 0 } else { 0 }
+                        let fw = if fv.at_view(2) is .Some(v2) { v2.as_i64() ?? 0 } else { 0 }
+                        let fh = if fv.at_view(3) is .Some(v3) { v3.as_i64() ?? 0 } else { 0 }
+                        frame = Frame { x: fx, y: fy, width: fw, height: fh }
+                    }
+                }
+                let cls_opt = opt_nonempty_json_str(item, "class")
+                let cls: str = if cls_opt is .Some(c) {
+                    c
+                } else {
+                    opt_nonempty_json_str(item, "role") ?? ""
+                }
+                let text = opt_nonempty_json_str(item, "text")
+                let desc = opt_nonempty_json_str(item, "desc")
+                let res_opt = opt_nonempty_json_str(item, "res")
+                let res_id = if res_opt.is_some() { res_opt } else { opt_nonempty_json_str(item, "id") }
+                let value = opt_nonempty_json_str(item, "value")
+                let checked: Option<bool> = if item.get_view("checked") is .Some(cv) { cv.as_bool() } else { .None }
+                let selected: Option<bool> = if item.get_view("selected") is .Some(sv) { sv.as_bool() } else { .None }
+                let disabled: Option<bool> = if item.get_view("disabled") is .Some(dv) { dv.as_bool() } else { .None }
+                let focused: bool = if item.get_view("focused") is .Some(fv) { fv.as_bool() ?? false } else { false }
+                let explicit_interactive: bool = if item.get_view("interactive") is .Some(iv) { iv.as_bool() ?? false } else { false }
+                elements.push(InteractElement {
+                    ref_id: .None,
+                    frame,
+                    text,
+                    desc,
+                    id: res_id,
+                    class_name: cls,
+                    value,
+                    range: .None,
+                    interactive: explicit_interactive || focused,
+                    checked,
+                    selected,
+                    disabled,
+                })
+            }
+            i += 1
+        }
+    }
+
+    RawScreen {
+        size,
+        app,
+        elements,
+        formatted: .None,
+    }
+}
+
+/// Parses `<helper> screenshot --base64 --json`, decodes PNG in memory, and validates PNG magic.
+pub fn parse_ios_native_screenshot_json(raw: str) -> Vec<u8> fails { TransportError } {
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail TransportError { message: "iOS native helper returned invalid JSON for screenshot" },
+    }
+    if root.get_view("ok") is .Some(okv) {
+        if okv.as_bool() == .Some(false) {
+            let msg = extract_json_error_message(root) ?? "iOS native screenshot failed"
+            fail TransportError { message: msg }
+        }
+    }
+    let .Some(b64) = opt_nonempty_json_str(root, "base64") else {
+        fail TransportError { message: "iOS native screenshot response missing base64 payload" }
+    }
+    let bytes = decode_base64(b64)?
+    if !is_valid_png(bytes.view_of()) {
+        fail TransportError { message: "iOS native screenshot returned non-PNG payload (${bytes.len()} bytes)" }
+    }
+    bytes
+}
+
+/// Validates a generic action JSON response from `<helper> <verb> --json`.
+pub fn parse_ios_native_action_json(raw: str, label: str) fails { TransportError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let root = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => fail TransportError { message: "iOS native helper ($label) returned invalid JSON" },
+    }
+    if root.get_view("ok") is .Some(okv) {
+        if okv.as_bool() == .Some(false) {
+            let msg = extract_json_error_message(root) ?? "iOS native helper ($label) failed"
+            fail TransportError { message: msg }
+        }
+    }
+}
+
+priv fn helper_exit_is_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn helper_first_diag_line(stdout: str, stderr: str, exit: std.sys.Exit) -> str {
+    for line in stderr.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    for line in stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    match exit {
+        std.sys.Exit.Code { code } => "exit $code",
+        std.sys.Exit.Signal { number } => "killed by signal $number",
+        std.sys.Exit.Unknown => "unknown exit status",
+    }
+}
+
+/// Invokes the companion iOS helper binary with fixed argv and bounded timeout (zero shell interpolation).
+priv fn ios_native_run_raw(helper_bin: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { TransportError } {
+    let cmd = std.sys.command(helper_bin)
+    std.sys.timeout(mut cmd, IOS_NATIVE_TIMEOUT_NS)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail TransportError { message: "iOS native helper binary not found: $helper_bin" }
+            }
+            fail TransportError { message: "iOS native helper process error ($path): ${kind.message()}" }
+        }
+    }
+}
+
+priv fn ios_native_run_checked(helper_bin: str, args: Vec<str>, label: str) -> str needs { std.sys.Process } fails { TransportError } {
+    let out = ios_native_run_raw(helper_bin, args)?
+    if out.timed_out {
+        fail TransportError { message: "iOS native helper ($label) timed out after 30s" }
+    }
+    if !helper_exit_is_ok(out.status) {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(out.stdout)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed_opt is .Some(val) {
+            if extract_json_error_message(val) is .Some(msg) {
+                fail TransportError { message: msg }
+            }
+        }
+        let detail = helper_first_diag_line(out.stdout, out.stderr, out.status)
+        fail TransportError { message: "iOS native helper ($label) failed: $detail" }
+    }
+    out.stdout
+}
+
+/// Lists attached native iOS 27+ devices via `<helper> devices --json`.
+pub fn ios_native_list_devices(helper_bin: str) -> Vec<IosNativeDevice> needs { std.sys.Process } fails { TransportError } {
+    let stdout = ios_native_run_checked(helper_bin, build_ios_native_devices_args(), "devices")?
+    parse_ios_native_devices_json(stdout)?
+}
+
+/// Runs `<helper> doctor ios --json` and maps the native iOS check status.
+pub fn ios_native_doctor(helper_bin: str) -> IosNativeDoctor needs { std.sys.Process } fails { TransportError } {
+    let out = ios_native_run_raw(helper_bin, build_ios_native_doctor_args())?
+    if out.timed_out {
+        fail TransportError { message: "iOS native helper (doctor) timed out after 30s" }
+    }
+    if !out.stdout.trim().is_empty() {
+        let parsed_res: Result<IosNativeDoctor, TransportError> = try parse_ios_native_doctor_json(out.stdout)
+        if parsed_res is .Ok(doc) {
+            return doc
+        }
+    }
+    let detail = helper_first_diag_line(out.stdout, out.stderr, out.status)
+    fail TransportError { message: "iOS native helper (doctor) failed: $detail" }
+}
+
+/// Captures the iOS 27+ accessibility tree via `<helper> snapshot --device <udid> --session <session> --json`.
+pub fn ios_native_capture_screen(
+    helper_bin: str,
+    udid: str,
+    helper_session: str,
+) -> RawScreen needs { std.sys.Process } fails { TransportError } {
+    let stdout = ios_native_run_checked(
+        helper_bin,
+        build_ios_native_snapshot_args(udid, helper_session),
+        "snapshot",
+    )?
+    parse_ios_native_snapshot_json(stdout)?
+}
+
+/// Taps a screen coordinate on a native iOS 27+ device.
+pub fn ios_native_tap(helper_bin: str, udid: str, point: Point) needs { std.sys.Process } fails { TransportError } {
+    let stdout = ios_native_run_checked(helper_bin, build_ios_native_tap_args(udid, point), "tap")?
+    parse_ios_native_action_json(stdout, "tap")?
+}
+
+/// Long-taps a screen coordinate on a native iOS 27+ device.
+pub fn ios_native_long_tap(helper_bin: str, udid: str, point: Point, duration_ms: u32) needs { std.sys.Process } fails { TransportError } {
+    let stdout = ios_native_run_checked(helper_bin, build_ios_native_long_tap_args(udid, point, duration_ms), "long-tap")?
+    parse_ios_native_action_json(stdout, "long-tap")?
+}
+
+/// Types text into the focused field on a native iOS 27+ device.
+pub fn ios_native_type_text(
+    helper_bin: str,
+    udid: str,
+    text: str,
+    opts: IosTypeOptions,
+) needs { std.sys.Process } fails { TransportError } {
+    if text.is_empty() {
+        fail TransportError { message: "text must not be empty" }
+    }
+    if contains_nul_byte(text) {
+        fail TransportError { message: "text must not contain NUL bytes" }
+    }
+    let stdout = ios_native_run_checked(
+        helper_bin,
+        build_ios_native_type_args(udid, text, opts),
+        "type",
+    )?
+    parse_ios_native_action_json(stdout, "type")?
+}
+
+/// Swipes between two coordinates on a native iOS 27+ device.
+pub fn ios_native_swipe(
+    helper_bin: str,
+    udid: str,
+    start: Point,
+    end: Point,
+    duration_ms: u32,
+) needs { std.sys.Process } fails { TransportError } {
+    let stdout = ios_native_run_checked(
+        helper_bin,
+        build_ios_native_swipe_args(udid, start, end, duration_ms),
+        "swipe",
+    )?
+    parse_ios_native_action_json(stdout, "swipe")?
+}
+
+/// Presses a named key on a native iOS 27+ device.
+pub fn ios_native_press_key(helper_bin: str, udid: str, key: str) needs { std.sys.Process } fails { TransportError } {
+    let stdout = ios_native_run_checked(helper_bin, build_ios_native_press_args(udid, key), "press")?
+    parse_ios_native_action_json(stdout, "press")?
+}
+
+/// Opens an app alias, bundle ID, or URL on a native iOS 27+ device.
+pub fn ios_native_open(helper_bin: str, udid: str, target: str) needs { std.sys.Process } fails { TransportError } {
+    let stdout = ios_native_run_checked(helper_bin, build_ios_native_open_args(udid, target), "open")?
+    parse_ios_native_action_json(stdout, "open")?
+}
+
+/// Captures a PNG screenshot in memory via `<helper> screenshot --base64 --json --device <udid>`.
+pub fn ios_native_screenshot(helper_bin: str, udid: str) -> Vec<u8> needs { std.sys.Process } fails { TransportError } {
+    let stdout = ios_native_run_checked(
+        helper_bin,
+        build_ios_native_screenshot_args(udid),
+        "screenshot",
+    )?
+    parse_ios_native_screenshot_json(stdout)?
+}
+
+/// Blood effect layer binding DeviceTransport to a native iOS 27+ device through the companion phone helper.
+pub layer IosNativeTransport(
+    move helper_bin: str,
+    move udid: str,
+    move helper_session: str,
+): DeviceTransport needs { std.sys.Process } {
+    fn platform() -> Platform {
+        Platform.Ios
+    }
+    fn read_screen() -> RawScreen fails { TransportError } {
+        ios_native_capture_screen(helper_bin, udid, helper_session)?
+    }
+    fn tap(point: Point) fails { TransportError } {
+        ios_native_tap(helper_bin, udid, point)?
+    }
+    fn long_tap(point: Point, duration_ms: u32) fails { TransportError } {
+        ios_native_long_tap(helper_bin, udid, point, duration_ms)?
+    }
+    fn check_untargeted_type() fails { TransportError } {
+    }
+    fn type_text(text: str, clear: bool) fails { TransportError } {
+        ios_native_type_text(helper_bin, udid, text, IosTypeOptions { clear, submit: false })?
+    }
+    fn set_value(_frame: Frame, _value: str) fails { TransportError } {
+        fail TransportError { message: "set_value is not supported by native iOS 27+ driver; pass --wda-url for PickerWheel set_value" }
+    }
+    fn swipe(start: Point, end: Point, duration_ms: u32) fails { TransportError } {
+        ios_native_swipe(helper_bin, udid, start, end, duration_ms)?
+    }
+    fn key(key_name: Option<str>, key_code: Option<u32>) fails { TransportError } {
+        if key_code.is_some() {
+            fail TransportError { message: "numeric keyCode is not supported on native iOS" }
+        }
+        let .Some(name) = key_name else {
+            fail TransportError { message: "key requires a key name on native iOS" }
+        }
+        ios_native_press_key(helper_bin, udid, name)?
+    }
+    fn back() fails { TransportError } {
+        ios_native_press_key(helper_bin, udid, "back")?
+    }
+    fn home() fails { TransportError } {
+        ios_native_press_key(helper_bin, udid, "home")?
+    }
+    fn recent() fails { TransportError } {
+        ios_native_press_key(helper_bin, udid, "recent")?
+    }
+    fn open_app(app: str, activity: Option<str>) fails { TransportError } {
+        if activity.is_some() {
+            fail TransportError { message: "activity is not supported on iOS; pass only the bundle id or URL" }
+        }
+        ios_native_open(helper_bin, udid, app)?
+    }
+}

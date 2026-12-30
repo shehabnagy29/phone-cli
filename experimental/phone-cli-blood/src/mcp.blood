@@ -1,0 +1,1044 @@
+namespace phone_cli_blood
+
+/// MCP protocol version advertised by initialize.
+pub const MCP_PROTOCOL_VERSION: str = "2025-03-26"
+
+/// MCP server name advertised by initialize.
+pub const MCP_SERVER_NAME: str = "blood-phone"
+
+/// JSON-RPC 2.0 standard error codes.
+pub const JSONRPC_PARSE_ERROR: i64 = -32700
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602
+
+/// Typed effect for executing parsed MCP tool calls (live device backend or pure test fake).
+pub service McpExecutor {
+    fn execute(global: GlobalOptions, cmd: CliCommand) -> CommandResult fails { CliError }
+}
+
+/// Live McpExecutor layer delegating directly to the local ADB / loopback WDA CLI engine.
+pub layer LiveMcpExecutor: McpExecutor needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    fn execute(global: GlobalOptions, cmd: CliCommand) -> CommandResult fails { CliError } {
+        execute_device_command(global, cmd)?
+    }
+}
+
+/// Invalid-parameter failure mapped to JSON-RPC -32602.
+@derive(Eq, Show)
+pub struct McpParamError {
+    pub message: str,
+}
+
+priv fn param_err(message: str) -> McpParamError {
+    McpParamError { message: message.clone() }
+}
+
+priv enum JsonRpcId {
+    Null,
+    Str { value: str },
+    Num { raw: str },
+}
+
+priv fn write_jsonrpc_id(mut w: std.json.Writer, id: JsonRpcId) {
+    match id {
+        JsonRpcId.Null => w.field_null("id"),
+        JsonRpcId.Str { value } => w.field_str("id", value),
+        JsonRpcId.Num { raw } => {
+            let ok = try {
+                w.field_raw("id", raw)?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ok {
+                w.field_null("id")
+            }
+        }
+    }
+}
+
+priv fn encode_jsonrpc_ok(id: JsonRpcId, result_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_jsonrpc_id(mut w, id)
+    let raw_ok = try {
+        w.field_raw("result", result_json)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !raw_ok {
+        w.field_null("result")
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_jsonrpc_error(id: JsonRpcId, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_jsonrpc_id(mut w, id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_str_prop(mut w: std.json.Writer, name: str, description: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", description)
+    w.end_object()
+}
+
+priv fn write_enum_prop(mut w: std.json.Writer, name: str, description: str, values: Vec<str>) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", description)
+    w.key("enum")
+    w.begin_array()
+    for v in values {
+        w.str(v)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_bool_prop(mut w: std.json.Writer, name: str, description: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "boolean")
+    w.field_str("description", description)
+    w.end_object()
+}
+
+priv fn write_int_prop(mut w: std.json.Writer, name: str, description: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "integer")
+    w.field_str("description", description)
+    w.end_object()
+}
+
+priv fn write_num_prop(mut w: std.json.Writer, name: str, description: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "number")
+    w.field_str("description", description)
+    w.end_object()
+}
+
+priv fn write_device_target_props(mut w: std.json.Writer) {
+    write_str_prop(mut w, "device", "Optional Android serial, iOS 27+ UDID or device name, vphone VM id, or loopback WDA URL.")
+    write_str_prop(mut w, "vphoneSock", "Optional local vphone 3.x or vphone-blood Unix domain socket path (vphone.sock).")
+    write_str_prop(mut w, "wdaUrl", "Optional loopback iPhone WebDriverAgent http:// URL.")
+    write_str_prop(mut w, "session", "Optional session name for cross-turn snapshot refs.")
+}
+
+priv fn write_required_array(mut w: std.json.Writer, required: Vec<str>) {
+    if required.is_empty() {
+        return
+    }
+    w.key("required")
+    w.begin_array()
+    for r in required {
+        w.str(r)
+    }
+    w.end_array()
+}
+
+/// Encodes the MCP `tools/list` result JSON exposing all 12 flat zero-LLM-key phone tools.
+pub fn encode_mcp_tools_list_result() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+
+    w.begin_object()
+    w.field_str("name", "phone_devices")
+    w.field_str("description", "List connected local Android (adb), zero-Xcode iOS 27+ (native helper), local vphone.sock, and loopback iPhone (WDA) devices with formFactor and deviceOs metadata.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_str_prop(mut w, "vphoneSock", "Optional local vphone 3.x or vphone-blood Unix domain socket path to probe.")
+    write_str_prop(mut w, "wdaUrl", "Optional loopback iPhone WebDriverAgent http:// URL to probe.")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_doctor")
+    w.field_str("description", "Check Blood runtime, local Android adb, zero-Xcode iOS 27+ helper, local vphone.sock, and loopback iPhone WDA readiness.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_str_prop(mut w, "vphoneSock", "Optional local vphone 3.x or vphone-blood Unix domain socket path to check.")
+    write_str_prop(mut w, "wdaUrl", "Optional loopback iPhone WebDriverAgent http:// URL to check.")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_snapshot")
+    w.field_str("description", "Read the current phone UI tree stamped with generational seq and e0..eN refs.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_bool_prop(mut w, "interactive", "Return only interactive elements while preserving stamped ref IDs.")
+    write_enum_prop(mut w, "format", "Output text format: compact, markdown, or json.", ["compact", "markdown", "json"])
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_read")
+    w.field_str("description", "Read the current phone screen as clean Markdown with generational seq and e0..eN refs.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_bool_prop(mut w, "interactive", "Return only interactive elements while preserving stamped ref IDs.")
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_tap")
+    w.field_str("description", "Tap an element by generational ref (e0), coordinates (x, y), or 0-based selector (text, desc, res).")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_str_prop(mut w, "ref", "Snapshot element ref (for example e0 or s1:e0).")
+    write_int_prop(mut w, "seq", "Expected snapshot sequence number for stale-ref protection.")
+    write_int_prop(mut w, "x", "Non-negative X coordinate in device pixels/points.")
+    write_int_prop(mut w, "y", "Non-negative Y coordinate in device pixels/points.")
+    write_str_prop(mut w, "text", "Exact visible text selector resolved live on screen.")
+    write_str_prop(mut w, "desc", "Accessibility label / content description selector resolved live on screen.")
+    write_str_prop(mut w, "res", "Resource ID / test identifier selector resolved live on screen.")
+    write_int_prop(mut w, "index", "0-based match index when using text, desc, or res.")
+    write_bool_prop(mut w, "long", "Press and hold instead of a quick tap (default false).")
+    write_int_prop(mut w, "ms", "Hold duration in milliseconds for long tap (50..10000, implies long: true, default 600).")
+    write_int_prop(mut w, "durationMs", "Alias for ms: hold duration in milliseconds for long tap (50..10000).")
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_type")
+    w.field_str("description", "Type text into the focused field or a target element by ref or selector.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    write_required_array(mut w, ["text"])
+    w.key("properties")
+    w.begin_object()
+    write_str_prop(mut w, "text", "Non-empty text to type.")
+    write_str_prop(mut w, "ref", "Optional target snapshot ref to focus before typing.")
+    write_int_prop(mut w, "seq", "Optional snapshot sequence guard when targeting by ref.")
+    write_str_prop(mut w, "targetText", "Optional live text selector to focus before typing.")
+    write_str_prop(mut w, "desc", "Optional live accessibility description selector to focus before typing.")
+    write_str_prop(mut w, "res", "Optional live resource ID selector to focus before typing.")
+    write_int_prop(mut w, "index", "Optional 0-based selector match index.")
+    write_bool_prop(mut w, "clear", "Clear existing field content before typing.")
+    write_bool_prop(mut w, "submit", "Press Enter after typing.")
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_swipe")
+    w.field_str("description", "Swipe by cardinal direction or explicit start and end coordinates.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_enum_prop(mut w, "direction", "Swipe direction.", ["up", "down", "left", "right"])
+    write_int_prop(mut w, "x1", "Start X coordinate.")
+    write_int_prop(mut w, "y1", "Start Y coordinate.")
+    write_int_prop(mut w, "x2", "End X coordinate.")
+    write_int_prop(mut w, "y2", "End Y coordinate.")
+    write_int_prop(mut w, "ms", "Swipe duration in milliseconds (1..60000, default 300).")
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_scroll")
+    w.field_str("description", "Scroll the current screen in a cardinal direction.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    write_required_array(mut w, ["direction"])
+    w.key("properties")
+    w.begin_object()
+    write_enum_prop(mut w, "direction", "Content scroll direction.", ["up", "down", "left", "right"])
+    write_num_prop(mut w, "amount", "Scroll fraction of screen size in [0.05, 0.95] (default 0.6).")
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_press")
+    w.field_str("description", "Press a mobile, TV, or Watch remote key (home, back, enter, backspace, tab, space, escape, up, down, left, right, dpad-center, menu, recent, search, volume-up, volume-down, mute, power, play-pause, media-play, media-pause, media-next, media-prev, rewind, fast-forward, channel-up, channel-down, captions, guide, info, stem-primary, stem-1, stem-2, stem-3, sleep, wakeup).")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    write_required_array(mut w, ["key"])
+    w.key("properties")
+    w.begin_object()
+    write_str_prop(mut w, "key", "Key name to press.")
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_open")
+    w.field_str("description", "Open an app alias, Android package or iOS bundle ID, or URL.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    write_required_array(mut w, ["target"])
+    w.key("properties")
+    w.begin_object()
+    write_str_prop(mut w, "target", "App alias, package/bundle ID, or URL to open.")
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_screenshot")
+    w.field_str("description", "Capture a PNG screenshot of the phone screen and return it as an inline PNG image.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("name", "phone_long_tap")
+    w.field_str("description", "Press and hold an element by generational ref (e0), coordinates (x, y), or 0-based selector (text, desc, res).")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_str_prop(mut w, "ref", "Snapshot element ref (for example e0 or s1:e0).")
+    write_int_prop(mut w, "seq", "Expected snapshot sequence number for stale-ref protection.")
+    write_int_prop(mut w, "x", "Non-negative X coordinate in device pixels/points.")
+    write_int_prop(mut w, "y", "Non-negative Y coordinate in device pixels/points.")
+    write_str_prop(mut w, "text", "Exact visible text selector resolved live on screen.")
+    write_str_prop(mut w, "desc", "Accessibility label / content description selector resolved live on screen.")
+    write_str_prop(mut w, "res", "Resource ID / test identifier selector resolved live on screen.")
+    write_int_prop(mut w, "index", "0-based match index when using text, desc, or res.")
+    write_int_prop(mut w, "ms", "Hold duration in milliseconds (50..10000, default 600).")
+    write_int_prop(mut w, "durationMs", "Alias for ms: hold duration in milliseconds (50..10000, default 600).")
+    write_device_target_props(mut w)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_initialize_result() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", MCP_PROTOCOL_VERSION)
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", MCP_SERVER_NAME)
+    w.field_str("version", VERSION)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn opt_str_param(args: std.json.Value, key: str) -> Option<str> fails { McpParamError } {
+    let .Some(v) = args.get_view(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    let .Some(s) = v.as_str() else {
+        fail param_err("Invalid params: \"$key\" must be a string")
+    }
+    .Some(s)
+}
+
+priv fn opt_nonempty_str_param(args: std.json.Value, key: str) -> Option<str> fails { McpParamError } {
+    let .Some(s) = opt_str_param(args, key)? else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail param_err("Invalid params: \"$key\" must not be empty")
+    }
+    .Some(trimmed)
+}
+
+priv fn opt_nonblank_exact_str_param(args: std.json.Value, key: str) -> Option<str> fails { McpParamError } {
+    let .Some(s) = opt_str_param(args, key)? else { return .None }
+    if s.trim().is_empty() {
+        fail param_err("Invalid params: \"$key\" must not be empty")
+    }
+    .Some(s)
+}
+
+priv fn opt_bool_param(args: std.json.Value, key: str) -> Option<bool> fails { McpParamError } {
+    let .Some(v) = args.get_view(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    let .Some(b) = v.as_bool() else {
+        fail param_err("Invalid params: \"$key\" must be a boolean")
+    }
+    .Some(b)
+}
+
+priv fn opt_u64_param(args: std.json.Value, key: str) -> Option<u64> fails { McpParamError } {
+    let .Some(v) = args.get_view(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    let .Some(n) = v.as_u64() else {
+        fail param_err("Invalid params: \"$key\" must be a non-negative integer")
+    }
+    .Some(n)
+}
+
+priv fn opt_nonneg_i64_param(args: std.json.Value, key: str) -> Option<i64> fails { McpParamError } {
+    let .Some(v) = args.get_view(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    let .Some(n) = v.as_i64() else {
+        fail param_err("Invalid params: \"$key\" must be an integer")
+    }
+    if n < 0 {
+        fail param_err("Invalid params: \"$key\" must be non-negative")
+    }
+    .Some(n)
+}
+
+priv fn opt_f64_param(args: std.json.Value, key: str) -> Option<f64> fails { McpParamError } {
+    let .Some(v) = args.get_view(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    let .Some(n) = v.as_f64() else {
+        fail param_err("Invalid params: \"$key\" must be a number")
+    }
+    if !std.f64.is_finite(n) {
+        fail param_err("Invalid params: \"$key\" must be a finite number")
+    }
+    .Some(n)
+}
+
+priv fn parse_mcp_tap_args(args: std.json.Value) -> TapSpec fails { McpParamError } {
+    let ref_opt = opt_nonempty_str_param(args, "ref")?
+    let seq_opt = opt_u64_param(args, "seq")?
+    let x_opt = opt_nonneg_i64_param(args, "x")?
+    let y_opt = opt_nonneg_i64_param(args, "y")?
+    let text_opt = opt_nonblank_exact_str_param(args, "text")?
+    let desc_opt = opt_nonblank_exact_str_param(args, "desc")?
+    let res_opt = opt_nonblank_exact_str_param(args, "res")?
+    let index_opt = opt_u64_param(args, "index")?
+
+    let has_xy = x_opt.is_some() || y_opt.is_some()
+    let sel_count: u64 = (if text_opt.is_some() { 1 } else { 0 })
+        + (if desc_opt.is_some() { 1 } else { 0 })
+        + (if res_opt.is_some() { 1 } else { 0 })
+
+    let mode_count: u64 = (if ref_opt.is_some() { 1 } else { 0 })
+        + (if has_xy { 1 } else { 0 })
+        + (if sel_count > 0 { 1 } else { 0 })
+
+    if mode_count == 0 {
+        fail param_err("Invalid params: phone_tap requires ref, x and y, or one of text, desc, or res")
+    }
+    if mode_count > 1 || sel_count > 1 {
+        fail param_err("Invalid params: phone_tap accepts only one target form (ref, x+y, text, desc, or res)")
+    }
+
+    if ref_opt is .Some(r) {
+        if index_opt.is_some() {
+            fail param_err("Invalid params: index cannot be combined with ref")
+        }
+        validate_ref_syntax(r, seq_opt) catch {
+            CliError { detail, .. } => fail param_err("Invalid params: $detail"),
+        }
+        return TapSpec { target: Target.Ref { ref_id: r, seq: seq_opt } }
+    }
+
+    if has_xy {
+        if seq_opt.is_some() || index_opt.is_some() {
+            fail param_err("Invalid params: seq and index cannot be combined with x and y coordinates")
+        }
+        let .Some(x) = x_opt else { fail param_err("Invalid params: phone_tap requires both x and y") }
+        let .Some(y) = y_opt else { fail param_err("Invalid params: phone_tap requires both x and y") }
+        return TapSpec { target: Target.Coords { point: Point { x, y } } }
+    }
+
+    if seq_opt.is_some() {
+        fail param_err("Invalid params: seq cannot be combined with text, desc, or res selectors")
+    }
+    let sel = if text_opt is .Some(v) {
+        Selector.text(v)
+    } else if desc_opt is .Some(v) {
+        Selector.desc(v)
+    } else if res_opt is .Some(v) {
+        Selector.res(v)
+    } else {
+        Selector.text("")
+    }
+    if index_opt is .Some(i) {
+        sel = sel.with_index(i)
+    }
+    TapSpec { target: Target.Selector { selector: sel } }
+}
+
+priv fn parse_mcp_type_args(args: std.json.Value) -> TypeSpec fails { McpParamError } {
+    let .Some(text) = opt_str_param(args, "text")? else {
+        fail param_err("Invalid params: phone_type requires \"text\"")
+    }
+    if text.is_empty() {
+        fail param_err("Invalid params: phone_type \"text\" must not be empty")
+    }
+    if contains_nul_byte(text) {
+        fail param_err("Invalid params: phone_type \"text\" must not contain NUL bytes")
+    }
+
+    let ref_opt = opt_nonempty_str_param(args, "ref")?
+    let seq_opt = opt_u64_param(args, "seq")?
+    let target_text_opt = opt_nonblank_exact_str_param(args, "targetText")?
+    let desc_opt = opt_nonblank_exact_str_param(args, "desc")?
+    let res_opt = opt_nonblank_exact_str_param(args, "res")?
+    let index_opt = opt_u64_param(args, "index")?
+    let clear = opt_bool_param(args, "clear")? ?? false
+    let submit = opt_bool_param(args, "submit")? ?? false
+
+    let sel_count: u64 = (if target_text_opt.is_some() { 1 } else { 0 })
+        + (if desc_opt.is_some() { 1 } else { 0 })
+        + (if res_opt.is_some() { 1 } else { 0 })
+
+    if sel_count > 1 || (sel_count > 0 && ref_opt.is_some()) {
+        fail param_err("Invalid params: phone_type accepts at most one target (ref, targetText, desc, or res)")
+    }
+
+    let target: Option<Target> = if ref_opt is .Some(r) {
+        if index_opt.is_some() {
+            fail param_err("Invalid params: index cannot be combined with ref")
+        }
+        validate_ref_syntax(r, seq_opt) catch {
+            CliError { detail, .. } => fail param_err("Invalid params: $detail"),
+        }
+        .Some(Target.Ref { ref_id: r, seq: seq_opt })
+    } else if sel_count == 1 {
+        if seq_opt.is_some() {
+            fail param_err("Invalid params: seq cannot be combined with targetText, desc, or res")
+        }
+        let sel = if target_text_opt is .Some(v) {
+            Selector.text(v)
+        } else if desc_opt is .Some(v) {
+            Selector.desc(v)
+        } else if res_opt is .Some(v) {
+            Selector.res(v)
+        } else {
+            Selector.text("")
+        }
+        if index_opt is .Some(i) {
+            sel = sel.with_index(i)
+        }
+        .Some(Target.Selector { selector: sel })
+    } else {
+        if seq_opt.is_some() || index_opt.is_some() {
+            fail param_err("Invalid params: seq requires ref and index requires targetText, desc, or res")
+        }
+        .None
+    }
+
+    TypeSpec { text, target, clear, submit }
+}
+
+priv fn parse_mcp_swipe_args(args: std.json.Value) -> SwipeSpec fails { McpParamError } {
+    let ms_opt = opt_u64_param(args, "ms")?
+    let duration_ms: u32 = if ms_opt is .Some(m) {
+        if m < 1 || m > 60_000 {
+            fail param_err("Invalid params: ms must be between 1 and 60000")
+        }
+        m.to_u32()
+    } else {
+        300u32
+    }
+
+    let dir_opt = opt_nonempty_str_param(args, "direction")?
+    let x1_opt = opt_nonneg_i64_param(args, "x1")?
+    let y1_opt = opt_nonneg_i64_param(args, "y1")?
+    let x2_opt = opt_nonneg_i64_param(args, "x2")?
+    let y2_opt = opt_nonneg_i64_param(args, "y2")?
+    let has_coords = x1_opt.is_some() || y1_opt.is_some() || x2_opt.is_some() || y2_opt.is_some()
+
+    if dir_opt.is_some() && has_coords {
+        fail param_err("Invalid params: pass either direction or x1, y1, x2, y2, not both")
+    }
+    if dir_opt is .Some(d) {
+        let direction = parse_direction(d) catch {
+            CliError { detail, .. } => fail param_err("Invalid params: $detail"),
+        }
+        return SwipeSpec.Directed { direction, duration_ms }
+    }
+    if has_coords {
+        let .Some(x1) = x1_opt else { fail param_err("Invalid params: phone_swipe requires x1, y1, x2, and y2") }
+        let .Some(y1) = y1_opt else { fail param_err("Invalid params: phone_swipe requires x1, y1, x2, and y2") }
+        let .Some(x2) = x2_opt else { fail param_err("Invalid params: phone_swipe requires x1, y1, x2, and y2") }
+        let .Some(y2) = y2_opt else { fail param_err("Invalid params: phone_swipe requires x1, y1, x2, and y2") }
+        return SwipeSpec.Coords {
+            start: Point { x: x1, y: y1 },
+            end: Point { x: x2, y: y2 },
+            duration_ms,
+        }
+    }
+    fail param_err("Invalid params: phone_swipe requires direction or x1, y1, x2, y2")
+}
+
+priv fn parse_mcp_long_tap_duration(args: std.json.Value) -> Option<u32> fails { McpParamError } {
+    let ms_opt = opt_u64_param(args, "ms")?
+    let dur_opt = opt_u64_param(args, "durationMs")?
+    if ms_opt.is_some() && dur_opt.is_some() {
+        fail param_err("Invalid params: pass ms or durationMs, not both")
+    }
+    let raw_opt = if ms_opt.is_some() { ms_opt } else { dur_opt }
+    if raw_opt is .Some(n) {
+        if n < MIN_LONG_TAP_MS.to_u64() || n > MAX_LONG_TAP_MS.to_u64() {
+            fail param_err("Invalid params: duration must be between $MIN_LONG_TAP_MS and $MAX_LONG_TAP_MS ms")
+        }
+        return .Some(n.to_u32())
+    }
+    .None
+}
+
+/// Parses an MCP `tools/call` name and arguments object into `(GlobalOptions, CliCommand)`.
+pub fn parse_mcp_tool_call(
+    tool_name: str,
+    args: std.json.Value,
+    defaults: GlobalOptions,
+) -> (GlobalOptions, CliCommand) fails { McpParamError } {
+    if !args.is_object() {
+        fail param_err("Invalid params: arguments must be a JSON object")
+    }
+    let global = GlobalOptions {
+        device: defaults.device.clone(),
+        wda_url: defaults.wda_url.clone(),
+        vphone_sock: defaults.vphone_sock.clone(),
+        session: defaults.session.clone(),
+        format: defaults.format,
+        json: false,
+    }
+
+    let arg_device = opt_nonempty_str_param(args, "device")?
+    let arg_wda = opt_nonempty_str_param(args, "wdaUrl")?
+    let arg_vphone = opt_nonempty_str_param(args, "vphoneSock")?
+    let target_count: u64 = (if arg_device.is_some() { 1 } else { 0 })
+        + (if arg_wda.is_some() { 1 } else { 0 })
+        + (if arg_vphone.is_some() { 1 } else { 0 })
+    if target_count > 1 {
+        fail param_err("Invalid params: pass only one of device, wdaUrl, or vphoneSock")
+    }
+    if arg_device is .Some(d) {
+        global.device = .Some(d)
+        global.wda_url = .None
+        global.vphone_sock = .None
+    }
+    if arg_wda is .Some(u) {
+        global.wda_url = .Some(u)
+        global.device = .None
+        global.vphone_sock = .None
+    }
+    if arg_vphone is .Some(vs) {
+        global.vphone_sock = .Some(vs)
+        global.device = .None
+        global.wda_url = .None
+    }
+    if opt_nonempty_str_param(args, "session")? is .Some(s) {
+        global.session = .Some(s)
+    }
+
+    let cmd: CliCommand = if tool_name == "phone_devices" {
+        CliCommand.Devices
+    } else if tool_name == "phone_doctor" {
+        CliCommand.Doctor
+    } else if tool_name == "phone_snapshot" {
+        let interactive = opt_bool_param(args, "interactive")? ?? false
+        if opt_nonempty_str_param(args, "format")? is .Some(raw_fmt) {
+            let fmt = parse_output_format(raw_fmt) catch {
+                CliError { detail, .. } => fail param_err("Invalid params: $detail"),
+            }
+            global.format = .Some(fmt)
+            if fmt == OutputFormat.Json {
+                global.json = true
+            }
+        } else {
+            global.format = .Some(OutputFormat.Compact)
+        }
+        CliCommand.Snapshot { interactive }
+    } else if tool_name == "phone_read" {
+        let interactive = opt_bool_param(args, "interactive")? ?? false
+        global.format = .Some(OutputFormat.Markdown)
+        CliCommand.Read { interactive }
+    } else if tool_name == "phone_tap" {
+        let spec = parse_mcp_tap_args(args)?
+        let long_flag = opt_bool_param(args, "long")? ?? false
+        let dur_opt = parse_mcp_long_tap_duration(args)?
+        if long_flag || dur_opt.is_some() {
+            CliCommand.LongTap {
+                spec: LongTapSpec {
+                    target: spec.target,
+                    duration_ms: dur_opt ?? DEFAULT_LONG_TAP_MS,
+                },
+            }
+        } else {
+            CliCommand.Tap { spec }
+        }
+    } else if tool_name == "phone_long_tap" {
+        let spec = parse_mcp_tap_args(args)?
+        let dur_opt = parse_mcp_long_tap_duration(args)?
+        CliCommand.LongTap {
+            spec: LongTapSpec {
+                target: spec.target,
+                duration_ms: dur_opt ?? DEFAULT_LONG_TAP_MS,
+            },
+        }
+    } else if tool_name == "phone_type" {
+        CliCommand.Type { spec: parse_mcp_type_args(args)? }
+    } else if tool_name == "phone_swipe" {
+        CliCommand.Swipe { spec: parse_mcp_swipe_args(args)? }
+    } else if tool_name == "phone_scroll" {
+        let .Some(dir_raw) = opt_nonempty_str_param(args, "direction")? else {
+            fail param_err("Invalid params: phone_scroll requires \"direction\"")
+        }
+        let direction = parse_direction(dir_raw) catch {
+            CliError { detail, .. } => fail param_err("Invalid params: $detail"),
+        }
+        let amount = opt_f64_param(args, "amount")? ?? 0.6
+        if amount < 0.05 || amount > 0.95 {
+            fail param_err("Invalid params: amount must be in [0.05, 0.95]")
+        }
+        CliCommand.Scroll { direction, amount }
+    } else if tool_name == "phone_press" {
+        let .Some(key_raw) = opt_nonempty_str_param(args, "key")? else {
+            fail param_err("Invalid params: phone_press requires \"key\"")
+        }
+        let key = normalize_press_key_name(key_raw) catch {
+            CliError { detail, .. } => fail param_err("Invalid params: $detail"),
+        }
+        CliCommand.Press { key }
+    } else if tool_name == "phone_open" {
+        let target_opt = opt_nonempty_str_param(args, "target")?
+        let resolved_target = if target_opt is .Some(t) {
+            t
+        } else if opt_nonempty_str_param(args, "app")? is .Some(a) {
+            a
+        } else if opt_nonempty_str_param(args, "url")? is .Some(u) {
+            u
+        } else {
+            fail param_err("Invalid params: phone_open requires \"target\"")
+        }
+        CliCommand.Open { target: resolved_target }
+    } else if tool_name == "phone_screenshot" {
+        if args.get_view("path") is .Some(pv) {
+            if !pv.is_null() {
+                fail param_err("Invalid params: phone_screenshot over MCP returns an inline PNG image and does not write host files")
+            }
+        }
+        if opt_bool_param(args, "base64")? is .Some(false) {
+            fail param_err("Invalid params: phone_screenshot over MCP returns an inline PNG image and does not write host files")
+        }
+        CliCommand.Screenshot { path: .None, base64: true }
+    } else {
+        fail param_err("Unknown tool: $tool_name")
+    }
+
+    (global, cmd)
+}
+
+priv fn encode_tool_success_result(res: CommandResult, prefer_json_text: bool) -> str {
+    let display_text = if prefer_json_text {
+        std.json.format_pretty(res.json) catch { std.json.Bad { .. } => res.json.clone() }
+    } else {
+        res.text.clone()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", display_text)
+    w.end_object()
+    if res.image_base64 is .Some(b64) {
+        w.begin_object()
+        w.field_str("type", "image")
+        w.field_str("data", b64)
+        w.field_str("mimeType", res.image_mime ?? "image/png")
+        w.end_object()
+    }
+    w.end_array()
+    let _ = try {
+        w.field_raw("structuredContent", res.json)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if res.exit_code != EXIT_OK {
+        w.field_bool("isError", true)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_tool_error_result(err: CliError) -> str {
+    let err_w = std.json.Writer.new()
+    write_cli_error_json(mut err_w, err)
+    let err_json = err_w.finish()
+    let err_text = format_cli_error_text(err)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", err_text)
+    w.end_object()
+    w.end_array()
+    let _ = try {
+        w.field_raw("structuredContent", err_json)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    w.field_bool("isError", true)
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_mcp_tools_call(
+    req_id: JsonRpcId,
+    params_opt: Option<std.json.Value>,
+    defaults: GlobalOptions,
+) -> str needs { McpExecutor } {
+    let .Some(params) = params_opt else {
+        return encode_jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params: tools/call requires a params object")
+    }
+    if !params.is_object() {
+        return encode_jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params: params must be a JSON object")
+    }
+
+    let tool_name = match params.get_view("name") {
+        .Some(nv) => match nv.as_str() {
+            .Some(s) => {
+                if s.trim().is_empty() {
+                    return encode_jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params: tool name must not be empty")
+                }
+                s
+            }
+            .None => return encode_jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params: tool name must be a string"),
+        },
+        .None => return encode_jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params: missing tool name"),
+    }
+
+    let args_val: std.json.Value = match params.get_view("arguments") {
+        .None => std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null },
+        .Some(av) => {
+            if av.is_null() {
+                std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null }
+            } else if av.is_object() {
+                av.to_owned()
+            } else {
+                return encode_jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params: arguments must be a JSON object")
+            }
+        }
+    }
+
+    let (global, cmd) = parse_mcp_tool_call(tool_name, args_val, defaults) catch {
+        McpParamError { message } => return encode_jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, message),
+    }
+
+    let exec_res: Result<CommandResult, CliError> = try McpExecutor.execute(global, cmd)
+    match exec_res {
+        .Ok(res) => encode_jsonrpc_ok(req_id, encode_tool_success_result(res, global.json)),
+        .Err(err) => encode_jsonrpc_ok(req_id, encode_tool_error_result(err)),
+    }
+}
+
+/// Dispatches a single newline-delimited JSON-RPC 2.0 MCP request line.
+/// Returns None for JSON-RPC 2.0 notifications (valid requests without an id).
+pub fn handle_mcp_line(line: str, defaults: GlobalOptions) -> Option<str> needs { McpExecutor } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return .Some(encode_jsonrpc_error(JsonRpcId.Null, JSONRPC_PARSE_ERROR, "Parse error: invalid JSON")),
+    }
+    if !parsed.is_object() {
+        return .Some(encode_jsonrpc_error(JsonRpcId.Null, JSONRPC_INVALID_REQUEST, "Invalid Request: expected JSON object"))
+    }
+
+    let has_id = false
+    let req_id = JsonRpcId.Null
+    if parsed.get_view("id") is .Some(iv) {
+        has_id = true
+        let owned_id = iv.to_owned()
+        match owned_id {
+            std.json.Value.Null => { req_id = JsonRpcId.Null }
+            std.json.Value.Str { value } => { req_id = JsonRpcId.Str { value } }
+            std.json.Value.Number { value } => { req_id = JsonRpcId.Num { raw: value.text } }
+            _ => return .Some(encode_jsonrpc_error(JsonRpcId.Null, JSONRPC_INVALID_REQUEST, "Invalid Request: id must be a string, number, or null")),
+        }
+    }
+
+    let valid_jsonrpc = match parsed.get_view("jsonrpc") {
+        .Some(jv) => jv.as_str() == .Some("2.0"),
+        .None => false,
+    }
+    if !valid_jsonrpc {
+        return .Some(encode_jsonrpc_error(req_id, JSONRPC_INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\""))
+    }
+
+    let method_name: str = match parsed.get_view("method") {
+        .Some(mv) => match mv.as_str() {
+            .Some(s) => s,
+            .None => return .Some(encode_jsonrpc_error(req_id, JSONRPC_INVALID_REQUEST, "Invalid Request: method must be a string")),
+        },
+        .None => return .Some(encode_jsonrpc_error(req_id, JSONRPC_INVALID_REQUEST, "Invalid Request: missing method")),
+    }
+
+    if !has_id {
+        return .None
+    }
+    if method_name.starts_with("notifications/") {
+        return .Some(encode_jsonrpc_error(req_id, JSONRPC_METHOD_NOT_FOUND, "Method not found: $method_name"))
+    }
+
+    let params_opt: Option<std.json.Value> = if parsed.get_view("params") is .Some(pv) {
+        if pv.is_null() {
+            .None
+        } else if pv.is_object() {
+            .Some(pv.to_owned())
+        } else {
+            return .Some(encode_jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "Invalid params: params must be a JSON object"))
+        }
+    } else {
+        .None
+    }
+
+    if method_name == "initialize" {
+        return .Some(encode_jsonrpc_ok(req_id, encode_initialize_result()))
+    }
+    if method_name == "ping" {
+        return .Some(encode_jsonrpc_ok(req_id, "{}"))
+    }
+    if method_name == "tools/list" {
+        return .Some(encode_jsonrpc_ok(req_id, encode_mcp_tools_list_result()))
+    }
+    if method_name == "tools/call" {
+        return .Some(handle_mcp_tools_call(req_id, params_opt, defaults))
+    }
+
+    .Some(encode_jsonrpc_error(req_id, JSONRPC_METHOD_NOT_FOUND, "Method not found: $method_name"))
+}
+
+priv enum McpReadStep {
+    Eof,
+    Line { text: str },
+    ParseErr { message: str },
+    FatalIo,
+}
+
+priv fn write_mcp_line_flushed(mut writer: std.io.StdoutWriter, line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        writer.write_str(line)?
+        writer.write_byte('\n')?
+        writer.flush()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Runs the newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout until EOF.
+pub fn run_mcp_stdio(defaults: GlobalOptions) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    provide { LiveMcpExecutor } {
+        let reader = std.io.StdinLineReader.new(std.io.Options.default())
+        let writer = std.io.StdoutWriter.new()
+
+        while true {
+            let step: McpReadStep = try {
+                match reader.next_line()? {
+                    .Some(line) => McpReadStep.Line { text: line },
+                    .None => McpReadStep.Eof,
+                }
+            } catch {
+                std.sys.IoError { .. } => McpReadStep.FatalIo,
+                std.Malformed { .. } => McpReadStep.ParseErr { message: "Parse error: invalid UTF-8 input" },
+                std.io.TooLong { max } => McpReadStep.ParseErr { message: "Parse error: request exceeds $max byte limit" },
+            }
+
+            match step {
+                McpReadStep.Eof => return EXIT_OK,
+                McpReadStep.FatalIo => return EXIT_OK,
+                McpReadStep.ParseErr { message } => {
+                    let reply = encode_jsonrpc_error(JsonRpcId.Null, JSONRPC_PARSE_ERROR, message)
+                    if !write_mcp_line_flushed(mut writer, reply) {
+                        return EXIT_RUNTIME_ERROR
+                    }
+                }
+                McpReadStep.Line { text } => {
+                    if handle_mcp_line(text, defaults) is .Some(reply) {
+                        if !write_mcp_line_flushed(mut writer, reply) {
+                            return EXIT_RUNTIME_ERROR
+                        }
+                    }
+                }
+            }
+        }
+        EXIT_OK
+    }
+}

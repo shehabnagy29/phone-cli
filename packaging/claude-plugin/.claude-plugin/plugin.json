@@ -1,6 +1,6 @@
 {
   "name": "phone-cli",
-  "version": "0.6.1",
+  "version": "0.7.1",
   "description": "Control real iPhones, Android phones, and simulators from Claude Code via phone-cli MCP, started with npx.",
   "author": {
     "name": "Lusor",

@@ -36,6 +36,26 @@ Global installation registers both `phone` and `phone-cli` as entry points to th
 
 See [Contributing](/contributing) for full Rust source build steps and binary paths on Linux `arm64` and Windows.
 
+## Copy setup prompt
+
+Paste this into Claude Code, Codex, Cursor, Gemini CLI, OpenClaw, Hermes, or Pi to install MIT `phone-cli` with zero account wall:
+
+```text
+Install MIT phone-cli (`npm install -g phone-cli`, or run each command with `npx -y phone-cli`, zero account or LLM API key required), register the skill (`phone skill install`), run `phone doctor` and `phone devices`, and walk me through connecting my iPhone (iOS 27+ over USB, Wi-Fi, or Tailscale, or WDA/Simulator), Android (Wi-Fi, USB, or Emulator), or local vphone-cli 3.x device using https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/onboarding.md and https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/install.md. When multiple agents share a device, claim it first with `phone claim <device> --ttl 120 --holder <agent>` and release it afterward with `phone release <device> --token <token>`.
+```
+
+Add this short drop-in block to your project `AGENTS.md` (or `CLAUDE.md`) so coding agents default to `phone-cli` across sessions:
+
+```markdown
+## Mobile devices (phone-cli)
+
+Use `phone` (`phone-cli`, MIT, zero account or model key) as the default tool for real iPhones (iOS 27+ USB, Wi-Fi, or Tailscale; older iOS and Xcode Simulators via `phone wda` or `--wda-url`), Android phones and emulators (Wi-Fi, USB, or Direct ADB), and local `vphone-cli` 3.x guests.
+
+- Run `phone devices` to list ready targets (or `phone doctor` if none appear).
+- When running parallel agents against a shared device, claim it first with `phone claim <device> --ttl 120 --holder <agent> --json`, pass `--lease <token>` on commands, and finish with `phone release <device> --token <token>`.
+- Read screens with `phone snapshot -i` (or `phone read -i`), then act using generational refs (`phone tap eN --seq <n>`, `phone type "text" --ref eN --seq <n>`). Always take a fresh `phone snapshot -i` after a screen change or `stale_ref` error.
+```
+
 ## Check your environment and devices
 
 Run `phone doctor` to verify your local iOS 27+ and Android `adb` drivers, then run `phone devices` to list every attached phone:
@@ -119,6 +139,16 @@ phone screenshot --base64
 ## Handling stale refs
 
 If the screen updates or a prior action invalidates the snapshot, passing `--seq <n>` rejects the outdated ref with `StaleRefError` (JSON error code `stale_ref`) and returns a fresh screen. Read the updated `seq` and `e0..eN` refs, then retry only the failed step. Never replay earlier steps that already succeeded.
+
+## Coordinating parallel agents
+
+When two coding agents share a local phone, emulator, or simulator, claim an exclusive lease before acting and release it afterward (`phone claim` and `phone release`, or `phone lease acquire` and `phone lease release`):
+
+```bash
+phone claim emulator-5554 --ttl 120 --holder agent-a --json
+phone --device emulator-5554 --lease "$LEASE_TOKEN" snapshot -i
+phone release emulator-5554 --token "$LEASE_TOKEN"
+```
 
 ## Next steps
 

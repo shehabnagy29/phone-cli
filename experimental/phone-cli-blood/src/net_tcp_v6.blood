@@ -1,0 +1,1230 @@
+namespace phone_cli_blood
+
+pub const IP_PROTO_TCP: u8 = 6u8
+pub const IPV6_DEFAULT_HOP_LIMIT: u8 = 64u8
+
+pub const TCP_MIN_HEADER_LEN: u64 = 20
+pub const TCP_MAX_HEADER_LEN: u64 = 60
+pub const TCP_MIN_MSS: u16 = 536u16
+pub const TCP_DEFAULT_MSS: u16 = 1220u16
+pub const TCP_MAX_MSS: u16 = 15940u16
+
+pub const TCP_FLAG_FIN: u8 = 0x01u8
+pub const TCP_FLAG_SYN: u8 = 0x02u8
+pub const TCP_FLAG_RST: u8 = 0x04u8
+pub const TCP_FLAG_PSH: u8 = 0x08u8
+pub const TCP_FLAG_ACK: u8 = 0x10u8
+pub const TCP_FLAG_URG: u8 = 0x20u8
+
+pub const TCP_OPT_EOL: u8 = 0u8
+pub const TCP_OPT_NOP: u8 = 1u8
+pub const TCP_OPT_MSS: u8 = 2u8
+pub const TCP_OPT_WSCALE: u8 = 3u8
+
+pub const TCP_DEFAULT_RECV_BUF_BYTES: u64 = 262_144
+pub const TCP_MAX_RECV_BUF_BYTES: u64 = 4_194_304
+pub const TCP_MAX_SEND_BUF_BYTES: u64 = 1_048_576
+pub const TCP_MAX_OOO_SEGMENTS: u64 = 64
+pub const TCP_MAX_OOO_BYTES: u64 = 262_144
+
+/// Parses a textual IPv6 address into 16 network-byte-order octets.
+pub fn parse_ipv6_octets(text: str) -> [u8; 16] fails { TransportError } {
+    let ip = std.sys.Ipv6Addr.parse(text.trim()) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid IPv6 address '$text'" },
+    }
+    ip.octets()
+}
+
+/// Formats 16 IPv6 address octets into canonical compressed text.
+pub fn format_ipv6_octets(octets: [u8; 16]) -> str {
+    std.sys.Ipv6Addr.from_octets(octets).text()
+}
+
+/// RFC 8200 40-byte IPv6 fixed header.
+@derive(Copy, Eq)
+pub struct Ipv6Header {
+    pub traffic_class: u8 = 0u8,
+    pub flow_label: u32 = 0u32,
+    pub payload_length: u16 = 0u16,
+    pub next_header: u8 = IP_PROTO_TCP,
+    pub hop_limit: u8 = IPV6_DEFAULT_HOP_LIMIT,
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
+}
+
+/// Decoded RFC 8200 IPv6 packet carried inside a CoreDevice CDTunnel frame.
+@derive(Eq)
+pub struct Ipv6Packet {
+    pub header: Ipv6Header,
+    pub payload: Vec<u8>,
+}
+
+/// Encodes an RFC 8200 IPv6 packet (40-byte header + payload).
+pub fn encode_ipv6_packet(
+    src: [u8; 16],
+    dst: [u8; 16],
+    next_header: u8,
+    hop_limit: u8,
+    payload: [u8],
+) -> Vec<u8> fails { TransportError } {
+    if payload.len() > 65_535 {
+        fail TransportError { message: "IPv6 payload length ${payload.len()} exceeds 65535 bytes" }
+    }
+    let out = std.bytes.Bytes.with_capacity(IPV6_HEADER_LEN + payload.len())
+    out.push_byte(0x60u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u16_be(payload.len().to_u16())
+    out.push_byte(next_header)
+    out.push_byte(hop_limit)
+    out.push_bytes(src)
+    out.push_bytes(dst)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Decodes one RFC 8200 IPv6 packet layered on CDTunnel's L3 packet framing, returning `(packet, bytes_consumed)`.
+pub fn decode_ipv6_packet(raw: [u8]) -> (Ipv6Packet, u64) fails { TransportError } {
+    let (payload_length, total) = parse_ipv6_packet_frame(raw)?
+    let traffic_class = ((raw[0] & 0x0Fu8) << 4) | (raw[1] >> 4)
+    let flow_label = ((raw[1].to_u32() & 0x0Fu32) << 16) | (raw[2].to_u32() << 8) | raw[3].to_u32()
+    let next_header = raw[6]
+    let hop_limit = raw[7]
+    let src: [u8; 16] = [
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+    ]
+    let dst: [u8; 16] = [
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
+    ]
+    let header = Ipv6Header {
+        traffic_class,
+        flow_label,
+        payload_length,
+        next_header,
+        hop_limit,
+        src,
+        dst,
+    }
+    let payload = raw[IPV6_HEADER_LEN..total].to_vec()
+    (Ipv6Packet { header, payload }, total)
+}
+
+/// RFC 9293 TCP control flags.
+@derive(Copy, Eq, Show)
+pub struct TcpFlags {
+    pub fin: bool = false,
+    pub syn: bool = false,
+    pub rst: bool = false,
+    pub psh: bool = false,
+    pub ack: bool = false,
+    pub urg: bool = false,
+}
+
+/// Converts TcpFlags to the TCP header flags byte.
+pub fn TcpFlags.to_u8(f: TcpFlags) -> u8 {
+    let bits: u8 = 0u8
+    if f.fin { bits |= TCP_FLAG_FIN }
+    if f.syn { bits |= TCP_FLAG_SYN }
+    if f.rst { bits |= TCP_FLAG_RST }
+    if f.psh { bits |= TCP_FLAG_PSH }
+    if f.ack { bits |= TCP_FLAG_ACK }
+    if f.urg { bits |= TCP_FLAG_URG }
+    bits
+}
+
+/// Decodes a TCP header flags byte into TcpFlags.
+pub fn TcpFlags.from_u8(bits: u8) -> TcpFlags {
+    TcpFlags {
+        fin: (bits & TCP_FLAG_FIN) != 0u8,
+        syn: (bits & TCP_FLAG_SYN) != 0u8,
+        rst: (bits & TCP_FLAG_RST) != 0u8,
+        psh: (bits & TCP_FLAG_PSH) != 0u8,
+        ack: (bits & TCP_FLAG_ACK) != 0u8,
+        urg: (bits & TCP_FLAG_URG) != 0u8,
+    }
+}
+
+/// RFC 9293 TCP segment.
+@derive(Eq)
+pub struct TcpSegment {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub data_offset_bytes: u8 = 20u8,
+    pub flags: TcpFlags = TcpFlags {},
+    pub window: u16 = 65_535u16,
+    pub checksum: u16 = 0u16,
+    pub urgent_ptr: u16 = 0u16,
+    pub options: Vec<u8> = [],
+    pub payload: Vec<u8> = [],
+}
+
+/// Computes the RFC 8200 / RFC 9293 16-bit one's-complement TCP checksum over the IPv6 pseudo-header
+/// and the TCP segment bytes (ignoring bytes 16..18 of `tcp_bytes`).
+pub fn ipv6_tcp_checksum(src: [u8; 16], dst: [u8; 16], tcp_bytes: [u8]) -> u16 {
+    let sum: u64 = 0u64
+
+    let i: u64 = 0
+    while i < 16 {
+        let w = (src[i].to_u64() << 8) | src[i + 1].to_u64()
+        sum += w
+        i += 2
+    }
+    let j: u64 = 0
+    while j < 16 {
+        let w = (dst[j].to_u64() << 8) | dst[j + 1].to_u64()
+        sum += w
+        j += 2
+    }
+
+    let tcp_len = tcp_bytes.len()
+    sum += (tcp_len >> 16) & 0xFFFFu64
+    sum += tcp_len & 0xFFFFu64
+    sum += IP_PROTO_TCP.to_u64()
+
+    let n = tcp_bytes.len()
+    let k: u64 = 0
+    while k < n {
+        let b0: u8 = if k == 16 || k == 17 { 0u8 } else { tcp_bytes[k] }
+        let b1: u8 = if k + 1 < n {
+            if k + 1 == 16 || k + 1 == 17 { 0u8 } else { tcp_bytes[k + 1] }
+        } else {
+            0u8
+        }
+        sum += (b0.to_u64() << 8) | b1.to_u64()
+        k += 2
+    }
+
+    while (sum >> 16) != 0u64 {
+        sum = (sum & 0xFFFFu64) + (sum >> 16)
+    }
+    ((sum & 0xFFFFu64) ^ 0xFFFFu64).to_u16()
+}
+
+/// Encodes an RFC 9293 TCP segment with IPv6 pseudo-header checksum and 4-byte NOP option padding.
+pub fn encode_tcp_segment(
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    seg: TcpSegment,
+) -> Vec<u8> fails { TransportError } {
+    let opt_pad = (4 - (seg.options.len() % 4)) % 4
+    let opt_total = seg.options.len() + opt_pad
+    let header_len = TCP_MIN_HEADER_LEN + opt_total
+    if header_len > TCP_MAX_HEADER_LEN {
+        fail TransportError { message: "TCP options length $opt_total exceeds 40-byte maximum" }
+    }
+    let total_len = header_len + seg.payload.len()
+    if total_len > 65_535 {
+        fail TransportError { message: "TCP segment length $total_len exceeds IPv6 payload limit" }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u16_be(seg.src_port)
+    out.push_u16_be(seg.dst_port)
+    out.push_u32_be(seg.seq)
+    out.push_u32_be(seg.ack)
+    let data_offset_words = (header_len / 4).to_u8()
+    out.push_byte(data_offset_words << 4)
+    out.push_byte(seg.flags.to_u8())
+    out.push_u16_be(seg.window)
+    out.push_u16_be(0u16)
+    out.push_u16_be(seg.urgent_ptr)
+    out.push_bytes(seg.options.view_of())
+    let p: u64 = 0
+    while p < opt_pad {
+        out.push_byte(TCP_OPT_NOP)
+        p += 1
+    }
+    out.push_bytes(seg.payload.view_of())
+
+    let csum = ipv6_tcp_checksum(src_ip, dst_ip, out.view_of())
+    out.put_u16_be(16, csum)
+    out.into_vec()
+}
+
+/// Decodes an RFC 9293 TCP segment and optionally verifies its IPv6 pseudo-header checksum.
+pub fn decode_tcp_segment(
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    raw: [u8],
+    verify_checksum: bool,
+) -> TcpSegment fails { TransportError } {
+    if raw.len() < TCP_MIN_HEADER_LEN {
+        fail TransportError { message: "TCP segment shorter than 20-byte minimum header (${raw.len()} bytes)" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let src_port = r.u16_be() ?? 0u16
+    let dst_port = r.u16_be() ?? 0u16
+    let seq = r.u32_be() ?? 0u32
+    let ack = r.u32_be() ?? 0u32
+    let off_byte = r.u8() ?? 0u8
+    let flags_byte = r.u8() ?? 0u8
+    let window = r.u16_be() ?? 0u16
+    let checksum = r.u16_be() ?? 0u16
+    let urgent_ptr = r.u16_be() ?? 0u16
+
+    let data_offset_bytes = (off_byte >> 4) * 4u8
+    if data_offset_bytes < 20u8 || data_offset_bytes.to_u64() > raw.len() {
+        fail TransportError { message: "invalid TCP data offset ($data_offset_bytes bytes for ${raw.len()}-byte segment)" }
+    }
+    if verify_checksum {
+        let expected = ipv6_tcp_checksum(src_ip, dst_ip, raw)
+        if expected != checksum {
+            fail TransportError { message: "TCP IPv6 checksum mismatch (got $checksum, expected $expected)" }
+        }
+    }
+
+    let hdr_len = data_offset_bytes.to_u64()
+    let options = if hdr_len > TCP_MIN_HEADER_LEN {
+        raw[TCP_MIN_HEADER_LEN..hdr_len].to_vec()
+    } else {
+        []
+    }
+    let payload = if raw.len() > hdr_len {
+        raw[hdr_len..raw.len()].to_vec()
+    } else {
+        []
+    }
+
+    TcpSegment {
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        data_offset_bytes,
+        flags: TcpFlags.from_u8(flags_byte),
+        window,
+        checksum,
+        urgent_ptr,
+        options,
+        payload,
+    }
+}
+
+/// Encodes a complete IPv6/TCP packet with valid RFC 8200 header and RFC 9293 TCP checksum.
+pub fn encode_ipv6_tcp_packet(
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    seg: TcpSegment,
+) -> Vec<u8> fails { TransportError } {
+    let tcp_bytes = encode_tcp_segment(src_ip, dst_ip, seg)?
+    encode_ipv6_packet(src_ip, dst_ip, IP_PROTO_TCP, IPV6_DEFAULT_HOP_LIMIT, tcp_bytes.view_of())?
+}
+
+/// Decodes and checksum-verifies an IPv6/TCP packet, returning `(ip6, tcp, bytes_consumed)`.
+pub fn decode_ipv6_tcp_packet(raw: [u8]) -> (Ipv6Packet, TcpSegment, u64) fails { TransportError } {
+    let (ip6, consumed) = decode_ipv6_packet(raw)?
+    if ip6.header.next_header != IP_PROTO_TCP {
+        fail TransportError { message: "expected IPv6 next_header TCP (6), got ${ip6.header.next_header}" }
+    }
+    let tcp = decode_tcp_segment(ip6.header.src, ip6.header.dst, ip6.payload.view_of(), true)?
+    (ip6, tcp, consumed)
+}
+
+/// Parses TCP MSS and Window Scale options from a SYN/SYN-ACK options blob.
+pub fn parse_tcp_syn_options(opts: [u8]) -> (Option<u16>, Option<u8>) {
+    let mss: Option<u16> = .None
+    let wscale: Option<u8> = .None
+    let i: u64 = 0
+    let n = opts.len()
+    while i < n {
+        let kind = opts[i]
+        if kind == TCP_OPT_EOL {
+            break
+        }
+        if kind == TCP_OPT_NOP {
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            break
+        }
+        let len = opts[i + 1].to_u64()
+        if len < 2 || i + len > n {
+            break
+        }
+        if kind == TCP_OPT_MSS && len == 4 {
+            let v = (opts[i + 2].to_u16() << 8) | opts[i + 3].to_u16()
+            if v > 0u16 {
+                mss = .Some(v)
+            }
+        } else if kind == TCP_OPT_WSCALE && len == 3 {
+            wscale = .Some(std.num.min(opts[i + 2], 14u8))
+        }
+        i += len
+    }
+    (mss, wscale)
+}
+
+/// Wrapping 32-bit TCP sequence addition `(seq + delta) mod 2^32`.
+pub fn tcp_seq_add(seq: u32, delta: u32) -> u32 {
+    ((seq.to_u64() + delta.to_u64()) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Wrapping 32-bit TCP sequence subtraction `(a - b) mod 2^32`.
+pub fn tcp_seq_sub(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + 0x1_0000_0000u64 - b.to_u64()) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Returns true when `a` precedes `b` in RFC 9293 modular 32-bit sequence space.
+pub fn tcp_seq_lt(a: u32, b: u32) -> bool {
+    let d = tcp_seq_sub(b, a)
+    d > 0u32 && d < 0x8000_0000u32
+}
+
+/// Returns true when `a <= b` in modular 32-bit sequence space.
+pub fn tcp_seq_le(a: u32, b: u32) -> bool {
+    a == b || tcp_seq_lt(a, b)
+}
+
+/// Returns true when `a > b` in modular 32-bit sequence space.
+pub fn tcp_seq_gt(a: u32, b: u32) -> bool {
+    tcp_seq_lt(b, a)
+}
+
+/// Returns true when `a >= b` in modular 32-bit sequence space.
+pub fn tcp_seq_ge(a: u32, b: u32) -> bool {
+    a == b || tcp_seq_gt(a, b)
+}
+
+/// Client connection states for the single-connection userspace IPv6/TCP state machine.
+@derive(Copy, Eq, Show)
+pub enum TcpState {
+    Closed,
+    SynSent,
+    Established,
+    FinWait1,
+    FinWait2,
+    Closing,
+    CloseWait,
+    LastAck,
+    TimeWait,
+    Reset,
+}
+
+/// Buffered out-of-order segment waiting for an earlier sequence gap to close.
+priv struct OooSegment {
+    pub seq: u32,
+    pub data: Vec<u8>,
+}
+
+/// Minimal single-connection userspace IPv6/TCP client state machine layered over CDTunnel L3 packets.
+///
+/// Supports SYN/SYN-ACK/ACK handshake, MSS/window-scale negotiation, segmented DATA transmission
+/// respecting peer receive window, bounded out-of-order reassembly, 32-bit sequence wrap safety,
+/// and graceful FIN/ACK or RST teardown.
+pub struct TcpV6Conn {
+    pub local_ip: [u8; 16],
+    pub remote_ip: [u8; 16],
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub state: TcpState = TcpState.Closed,
+    pub iss: u32 = 0u32,
+    pub snd_una: u32 = 0u32,
+    pub snd_nxt: u32 = 0u32,
+    pub snd_wnd: u32 = 65_535u32,
+    pub snd_wscale: u8 = 0u8,
+    priv wscale_offered: bool = false,
+    pub irs: u32 = 0u32,
+    pub rcv_nxt: u32 = 0u32,
+    pub local_mss: u16 = TCP_DEFAULT_MSS,
+    pub peer_mss: u16 = TCP_DEFAULT_MSS,
+    pub max_recv_buf: u64 = TCP_DEFAULT_RECV_BUF_BYTES,
+    pub peer_closed: bool = false,
+    pub rst_received: bool = false,
+    priv rx_buf: Vec<u8> = [],
+    priv rx_head: u64 = 0,
+    priv ooo: Vec<OooSegment> = [],
+    priv ooo_bytes: u64 = 0,
+    priv rx_fin_seq: Option<u32> = .None,
+    priv tx_pending: Vec<u8> = [],
+    priv tx_head: u64 = 0,
+    priv fin_pending: bool = false,
+    priv fin_sent: bool = false,
+    priv fin_seq: u32 = 0u32,
+}
+
+/// Creates a new closed client IPv6/TCP connection sized to the negotiated CDTunnel MTU.
+pub fn TcpV6Conn.new(
+    local_ip: [u8; 16],
+    remote_ip: [u8; 16],
+    local_port: u16,
+    remote_port: u16,
+    iss: u32,
+    tunnel_mtu: u16,
+) -> TcpV6Conn {
+    let raw_mss = if tunnel_mtu > 60u16 { tunnel_mtu - 60u16 } else { TCP_MIN_MSS }
+    let local_mss = std.num.clamp(raw_mss, TCP_MIN_MSS, TCP_MAX_MSS)
+    TcpV6Conn {
+        local_ip,
+        remote_ip,
+        local_port,
+        remote_port,
+        state: TcpState.Closed,
+        iss,
+        snd_una: iss,
+        snd_nxt: iss,
+        snd_wnd: 65_535u32,
+        snd_wscale: 0u8,
+        irs: 0u32,
+        rcv_nxt: 0u32,
+        local_mss,
+        peer_mss: TCP_DEFAULT_MSS,
+        max_recv_buf: TCP_DEFAULT_RECV_BUF_BYTES,
+        peer_closed: false,
+        rst_received: false,
+    }
+}
+
+/// Configures a custom bounded receive buffer size (clamped to 1024..TCP_MAX_RECV_BUF_BYTES).
+pub fn TcpV6Conn.set_max_recv_buf(mut conn: TcpV6Conn, max_bytes: u64) {
+    conn.max_recv_buf = std.num.clamp(max_bytes, 1024u64, TCP_MAX_RECV_BUF_BYTES)
+}
+
+/// Returns the number of in-order unread application bytes ready to read.
+pub fn TcpV6Conn.available_rx(conn: TcpV6Conn) -> u64 {
+    if conn.rx_buf.len() >= conn.rx_head {
+        conn.rx_buf.len() - conn.rx_head
+    } else {
+        0u64
+    }
+}
+
+/// Returns the number of queued outbound bytes waiting on peer receive window space.
+pub fn TcpV6Conn.pending_tx(conn: TcpV6Conn) -> u64 {
+    if conn.tx_pending.len() >= conn.tx_head {
+        conn.tx_pending.len() - conn.tx_head
+    } else {
+        0u64
+    }
+}
+
+/// Returns the number of out-of-order reassembly bytes currently buffered.
+pub fn TcpV6Conn.buffered_ooo_bytes(conn: TcpV6Conn) -> u64 {
+    conn.ooo_bytes
+}
+
+/// Returns the effective maximum TCP payload size for outbound segments.
+pub fn TcpV6Conn.effective_mss(conn: TcpV6Conn) -> u64 {
+    std.num.min(conn.local_mss, conn.peer_mss).to_u64()
+}
+
+priv fn conn_free_rx_space(conn: TcpV6Conn) -> u64 {
+    let used = conn.available_rx()
+    if conn.max_recv_buf > used { conn.max_recv_buf - used } else { 0u64 }
+}
+
+priv fn conn_advertised_window(conn: TcpV6Conn) -> u16 {
+    std.num.min(conn_free_rx_space(conn), 65_535u64).to_u16()
+}
+
+priv fn conn_make_packet(
+    conn: TcpV6Conn,
+    seq: u32,
+    ack: u32,
+    flags: TcpFlags,
+    options: Vec<u8>,
+    payload: Vec<u8>,
+) -> Vec<u8> fails { TransportError } {
+    let seg = TcpSegment {
+        src_port: conn.local_port,
+        dst_port: conn.remote_port,
+        seq,
+        ack,
+        flags,
+        window: conn_advertised_window(conn),
+        options: options.clone(),
+        payload: payload.clone(),
+    }
+    encode_ipv6_tcp_packet(conn.local_ip, conn.remote_ip, seg)?
+}
+
+/// Initiates the TCP 3-way handshake by emitting an IPv6 SYN packet and entering SynSent.
+pub fn TcpV6Conn.connect(mut conn: TcpV6Conn) -> Vec<u8> fails { TransportError } {
+    if conn.state != TcpState.Closed {
+        fail TransportError { message: "TCP connect requires Closed state" }
+    }
+    let mss = conn.local_mss
+    let opts: Vec<u8> = [
+        TCP_OPT_MSS,
+        4u8,
+        ((mss >> 8) & 0xFFu16).to_u8(),
+        (mss & 0xFFu16).to_u8(),
+    ]
+    let pkt = conn_make_packet(
+        conn,
+        conn.iss,
+        0u32,
+        TcpFlags { syn: true },
+        opts,
+        [],
+    )?
+    conn.snd_una = conn.iss
+    conn.snd_nxt = tcp_seq_add(conn.iss, 1u32)
+    conn.wscale_offered = false
+    conn.state = TcpState.SynSent
+    pkt
+}
+
+priv fn conn_compact_tx(mut conn: TcpV6Conn) {
+    if conn.tx_head == 0 {
+        return
+    }
+    if conn.tx_head >= conn.tx_pending.len() {
+        conn.tx_pending.clear()
+        conn.tx_head = 0
+        return
+    }
+    if conn.tx_head >= 4096 {
+        let rem = conn.tx_pending[conn.tx_head..conn.tx_pending.len()].to_vec()
+        conn.tx_pending = move rem
+        conn.tx_head = 0
+    }
+}
+
+priv fn conn_compact_rx(mut conn: TcpV6Conn) {
+    if conn.rx_head == 0 {
+        return
+    }
+    if conn.rx_head >= conn.rx_buf.len() {
+        conn.rx_buf.clear()
+        conn.rx_head = 0
+        return
+    }
+    if conn.rx_head >= 4096 {
+        let rem = conn.rx_buf[conn.rx_head..conn.rx_buf.len()].to_vec()
+        conn.rx_buf = move rem
+        conn.rx_head = 0
+    }
+}
+
+/// Flushes queued outbound application bytes and any deferred FIN within the peer's advertised send window.
+priv fn conn_flush_tx(mut conn: TcpV6Conn, mut out: Vec<Vec<u8>>) fails { TransportError } {
+    if conn.state != TcpState.Established && conn.state != TcpState.CloseWait {
+        return
+    }
+    let mss = std.num.max(conn.effective_mss(), 1u64)
+    while conn.tx_head < conn.tx_pending.len() {
+        let in_flight = tcp_seq_sub(conn.snd_nxt, conn.snd_una).to_u64()
+        let peer_wnd = conn.snd_wnd.to_u64()
+        if in_flight >= peer_wnd {
+            break
+        }
+        let avail_wnd = peer_wnd - in_flight
+        let rem = conn.tx_pending.len() - conn.tx_head
+        let chunk_len = std.num.min(std.num.min(rem, mss), avail_wnd)
+        if chunk_len == 0 {
+            break
+        }
+        let chunk = conn.tx_pending[conn.tx_head..conn.tx_head + chunk_len].to_vec()
+        let is_last = (conn.tx_head + chunk_len == conn.tx_pending.len()) || chunk_len == avail_wnd
+        let pkt = conn_make_packet(
+            conn,
+            conn.snd_nxt,
+            conn.rcv_nxt,
+            TcpFlags { ack: true, psh: is_last },
+            [],
+            chunk,
+        )?
+        conn.snd_nxt = tcp_seq_add(conn.snd_nxt, chunk_len.to_u32())
+        conn.tx_head += chunk_len
+        out.push(move pkt)
+    }
+    conn_compact_tx(mut conn)
+
+    if conn.fin_pending && !conn.fin_sent && conn.tx_head >= conn.tx_pending.len() {
+        let in_flight = tcp_seq_sub(conn.snd_nxt, conn.snd_una).to_u64()
+        let peer_wnd = conn.snd_wnd.to_u64()
+        if in_flight < peer_wnd {
+            let fin_pkt = conn_make_packet(
+                conn,
+                conn.snd_nxt,
+                conn.rcv_nxt,
+                TcpFlags { fin: true, ack: true },
+                [],
+                [],
+            )?
+            conn.fin_seq = conn.snd_nxt
+            conn.snd_nxt = tcp_seq_add(conn.snd_nxt, 1u32)
+            conn.fin_sent = true
+            conn.fin_pending = false
+            if conn.state == TcpState.Established {
+                conn.state = TcpState.FinWait1
+            } else if conn.state == TcpState.CloseWait {
+                conn.state = TcpState.LastAck
+            }
+            out.push(move fin_pkt)
+        }
+    }
+}
+
+/// Queues application data and returns IPv6/TCP segments emitted immediately within the peer's send window.
+pub fn TcpV6Conn.send_data(mut conn: TcpV6Conn, data: [u8]) -> Vec<Vec<u8>> fails { TransportError } {
+    if conn.state != TcpState.Established && conn.state != TcpState.CloseWait {
+        fail TransportError { message: "cannot send TCP data in current connection state" }
+    }
+    if conn.fin_pending || conn.fin_sent {
+        fail TransportError { message: "cannot send TCP data after close initiated" }
+    }
+    if data.is_empty() {
+        return []
+    }
+    if conn.pending_tx() + data.len() > TCP_MAX_SEND_BUF_BYTES {
+        fail TransportError { message: "TCP outbound buffer limit exceeded ($TCP_MAX_SEND_BUF_BYTES bytes)" }
+    }
+    let i: u64 = 0
+    while i < data.len() {
+        conn.tx_pending.push(data[i])
+        i += 1
+    }
+    let out: Vec<Vec<u8>> = []
+    conn_flush_tx(mut conn, mut out)?
+    out
+}
+
+/// Initiates graceful FIN teardown (transmitting FIN immediately when tx_pending is empty).
+pub fn TcpV6Conn.close(mut conn: TcpV6Conn) -> Vec<Vec<u8>> fails { TransportError } {
+    if conn.state == TcpState.Closed || conn.state == TcpState.TimeWait || conn.state == TcpState.Reset {
+        return []
+    }
+    if conn.fin_sent || conn.fin_pending {
+        return []
+    }
+    if conn.state != TcpState.Established && conn.state != TcpState.CloseWait {
+        return []
+    }
+    conn.fin_pending = true
+    let out: Vec<Vec<u8>> = []
+    conn_flush_tx(mut conn, mut out)?
+    out
+}
+
+/// Aborts the connection immediately by emitting an IPv6 RST+ACK packet and entering Reset.
+pub fn TcpV6Conn.abort_rst(mut conn: TcpV6Conn) -> Vec<u8> fails { TransportError } {
+    let pkt = conn_make_packet(
+        conn,
+        conn.snd_nxt,
+        conn.rcv_nxt,
+        TcpFlags { rst: true, ack: true },
+        [],
+        [],
+    )?
+    conn.state = TcpState.Reset
+    conn.tx_pending.clear()
+    conn.tx_head = 0
+    conn.ooo.clear()
+    conn.ooo_bytes = 0
+    conn.fin_pending = false
+    pkt
+}
+
+/// Reads and removes up to `max_bytes` of in-order received application bytes.
+pub fn TcpV6Conn.take_rx(mut conn: TcpV6Conn, max_bytes: u64) -> Vec<u8> {
+    let avail = conn.available_rx()
+    if avail == 0 || max_bytes == 0 {
+        return []
+    }
+    let n = std.num.min(avail, max_bytes)
+    let out = conn.rx_buf[conn.rx_head..conn.rx_head + n].to_vec()
+    conn.rx_head += n
+    conn_compact_rx(mut conn)
+    out
+}
+
+priv fn conn_drain_ooo(mut conn: TcpV6Conn) {
+    loop {
+        let progressed = false
+        let kept: Vec<OooSegment> = []
+        let kept_bytes: u64 = 0
+        for seg in conn.ooo {
+            let seg_len = seg.data.len().to_u32()
+            let seg_end = tcp_seq_add(seg.seq, seg_len)
+            if tcp_seq_le(seg_end, conn.rcv_nxt) {
+                progressed = true
+                continue
+            }
+            if tcp_seq_le(seg.seq, conn.rcv_nxt) && tcp_seq_gt(seg_end, conn.rcv_nxt) {
+                let skip = tcp_seq_sub(conn.rcv_nxt, seg.seq).to_u64()
+                let free_space = conn_free_rx_space(conn)
+                let avail_seg = seg.data.len() - skip
+                let take = std.num.min(avail_seg, free_space)
+                if take > 0 {
+                    let i: u64 = 0
+                    while i < take {
+                        conn.rx_buf.push(seg.data[skip + i])
+                        i += 1
+                    }
+                    conn.rcv_nxt = tcp_seq_add(conn.rcv_nxt, take.to_u32())
+                    progressed = true
+                }
+                if take < avail_seg {
+                    let rem = seg.data[skip + take..seg.data.len()].to_vec()
+                    kept_bytes += rem.len()
+                    kept.push(OooSegment { seq: conn.rcv_nxt, data: move rem })
+                }
+                continue
+            }
+            kept_bytes += seg.data.len()
+            kept.push(OooSegment { seq: seg.seq, data: seg.data.clone() })
+        }
+        conn.ooo = move kept
+        conn.ooo_bytes = kept_bytes
+        if !progressed {
+            break
+        }
+    }
+}
+
+priv fn conn_apply_pending_fin(mut conn: TcpV6Conn) -> bool {
+    let .Some(fseq) = conn.rx_fin_seq else { return false }
+    if fseq != conn.rcv_nxt {
+        return false
+    }
+    conn.rx_fin_seq = .None
+    conn.rcv_nxt = tcp_seq_add(conn.rcv_nxt, 1u32)
+    conn.peer_closed = true
+    if conn.state == TcpState.Established {
+        conn.state = TcpState.CloseWait
+    } else if conn.state == TcpState.FinWait1 {
+        conn.state = TcpState.Closing
+    } else if conn.state == TcpState.FinWait2 {
+        conn.state = TcpState.TimeWait
+    }
+    true
+}
+
+priv fn conn_seq_acceptable(rcv_nxt: u32, rcv_wnd: u64, seg_seq: u32, seg_len: u64) -> bool {
+    if seg_len == 0 {
+        if rcv_wnd == 0 {
+            return seg_seq == rcv_nxt
+        }
+        let rcv_end = tcp_seq_add(rcv_nxt, rcv_wnd.to_u32())
+        return tcp_seq_ge(seg_seq, rcv_nxt) && tcp_seq_lt(seg_seq, rcv_end)
+    }
+    if rcv_wnd == 0 {
+        return false
+    }
+    let rcv_end = tcp_seq_add(rcv_nxt, rcv_wnd.to_u32())
+    let seg_end = tcp_seq_add(seg_seq, seg_len.to_u32())
+    tcp_seq_lt(seg_seq, rcv_end) && tcp_seq_gt(seg_end, rcv_nxt)
+}
+
+/// Processes one incoming raw IPv6 packet from CDTunnel and returns zero or more outbound IPv6 packets.
+pub fn TcpV6Conn.on_ipv6_packet(mut conn: TcpV6Conn, raw: [u8]) -> Vec<Vec<u8>> fails { TransportError } {
+    let (ip6, _) = decode_ipv6_packet(raw)?
+    if ip6.header.next_header != IP_PROTO_TCP {
+        return []
+    }
+    if ip6.header.src != conn.remote_ip || ip6.header.dst != conn.local_ip {
+        return []
+    }
+    let seg = decode_tcp_segment(ip6.header.src, ip6.header.dst, ip6.payload.view_of(), true)?
+    if seg.src_port != conn.remote_port || seg.dst_port != conn.local_port {
+        return []
+    }
+
+    if conn.state == TcpState.Closed || conn.state == TcpState.Reset {
+        return []
+    }
+
+    if conn.state == TcpState.SynSent {
+        if seg.flags.rst {
+            if seg.flags.ack && seg.ack == conn.snd_nxt {
+                conn.state = TcpState.Reset
+                conn.rst_received = true
+            }
+            return []
+        }
+        if seg.flags.syn && seg.flags.ack {
+            if seg.ack != conn.snd_nxt {
+                return []
+            }
+            conn.irs = seg.seq
+            conn.rcv_nxt = tcp_seq_add(seg.seq, 1u32)
+            conn.snd_una = seg.ack
+            let (opt_mss, opt_wscale) = parse_tcp_syn_options(seg.options.view_of())
+            if opt_mss is .Some(m) {
+                conn.peer_mss = std.num.clamp(m, TCP_MIN_MSS, TCP_MAX_MSS)
+            }
+            conn.snd_wscale = if conn.wscale_offered { opt_wscale ?? 0u8 } else { 0u8 }
+            // INVARIANT: RFC 7323 leaves the SYN-ACK window field unscaled.
+            conn.snd_wnd = seg.window.to_u32()
+            conn.state = TcpState.Established
+            let ack_pkt = conn_make_packet(
+                conn,
+                conn.snd_nxt,
+                conn.rcv_nxt,
+                TcpFlags { ack: true },
+                [],
+                [],
+            )?
+            return [move ack_pkt]
+        }
+        return []
+    }
+
+    let orig_rcv_nxt = conn.rcv_nxt
+    let rcv_wnd = conn_advertised_window(conn).to_u64()
+    let seg_len = seg.payload.len()
+        + (if seg.flags.fin { 1u64 } else { 0u64 })
+        + (if seg.flags.syn { 1u64 } else { 0u64 })
+    if !conn_seq_acceptable(orig_rcv_nxt, rcv_wnd, seg.seq, seg_len) {
+        if seg.flags.rst {
+            return []
+        }
+        let ack_pkt = conn_make_packet(
+            conn,
+            conn.snd_nxt,
+            conn.rcv_nxt,
+            TcpFlags { ack: true },
+            [],
+            [],
+        )?
+        return [move ack_pkt]
+    }
+
+    if seg.flags.rst {
+        conn.state = TcpState.Reset
+        conn.rst_received = true
+        conn.tx_pending.clear()
+        conn.tx_head = 0
+        conn.ooo.clear()
+        conn.ooo_bytes = 0
+        conn.fin_pending = false
+        return []
+    }
+
+    if seg.flags.syn {
+        let ack_pkt = conn_make_packet(
+            conn,
+            conn.snd_nxt,
+            conn.rcv_nxt,
+            TcpFlags { ack: true },
+            [],
+            [],
+        )?
+        return [move ack_pkt]
+    }
+
+    if seg.flags.ack {
+        if tcp_seq_ge(seg.ack, conn.snd_una) && tcp_seq_le(seg.ack, conn.snd_nxt) {
+            if tcp_seq_gt(seg.ack, conn.snd_una) {
+                conn.snd_una = seg.ack
+            }
+            conn.snd_wnd = seg.window.to_u32() << conn.snd_wscale.to_u32()
+            if conn.fin_sent && tcp_seq_ge(conn.snd_una, tcp_seq_add(conn.fin_seq, 1u32)) {
+                if conn.state == TcpState.FinWait1 {
+                    conn.state = TcpState.FinWait2
+                } else if conn.state == TcpState.Closing {
+                    conn.state = TcpState.TimeWait
+                } else if conn.state == TcpState.LastAck {
+                    conn.state = TcpState.Closed
+                }
+            }
+        }
+    }
+
+    let need_ack = false
+    let payload_fully_in_window = true
+
+    if !seg.payload.is_empty() {
+        let seg_len = seg.payload.len().to_u32()
+        let seg_end = tcp_seq_add(seg.seq, seg_len)
+        if tcp_seq_le(seg_end, conn.rcv_nxt) {
+            need_ack = true
+        } else {
+            let trim_start: u64 = if tcp_seq_lt(seg.seq, conn.rcv_nxt) {
+                tcp_seq_sub(conn.rcv_nxt, seg.seq).to_u64()
+            } else {
+                0u64
+            }
+            let eff_seq = tcp_seq_add(seg.seq, trim_start.to_u32())
+            let eff_len = seg.payload.len() - trim_start
+            let offset_from_nxt = tcp_seq_sub(eff_seq, conn.rcv_nxt).to_u64()
+
+            if offset_from_nxt >= rcv_wnd {
+                payload_fully_in_window = false
+                need_ack = true
+            } else {
+                let max_accept = rcv_wnd - offset_from_nxt
+                let take = std.num.min(eff_len, max_accept)
+                if take < eff_len {
+                    payload_fully_in_window = false
+                }
+                if offset_from_nxt == 0 {
+                    let i: u64 = 0
+                    while i < take {
+                        conn.rx_buf.push(seg.payload[trim_start + i])
+                        i += 1
+                    }
+                    conn.rcv_nxt = tcp_seq_add(conn.rcv_nxt, take.to_u32())
+                    conn_drain_ooo(mut conn)
+                    need_ack = true
+                } else {
+                    let already_queued = for existing in conn.ooo {
+                        if existing.seq == eff_seq && existing.data.len() >= take {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !already_queued {
+                        if conn.ooo.len() < TCP_MAX_OOO_SEGMENTS && conn.ooo_bytes + take <= TCP_MAX_OOO_BYTES {
+                            let slice = seg.payload[trim_start..trim_start + take].to_vec()
+                            conn.ooo_bytes += slice.len()
+                            conn.ooo.push(OooSegment { seq: eff_seq, data: move slice })
+                        } else {
+                            payload_fully_in_window = false
+                        }
+                    }
+                    need_ack = true
+                }
+            }
+        }
+    }
+
+    if seg.flags.fin && payload_fully_in_window && !conn.peer_closed {
+        let fin_seq = tcp_seq_add(seg.seq, seg.payload.len().to_u32())
+        let fin_offset = tcp_seq_sub(fin_seq, orig_rcv_nxt).to_u64()
+        if tcp_seq_ge(fin_seq, orig_rcv_nxt) && fin_offset < rcv_wnd {
+            conn.rx_fin_seq = .Some(fin_seq)
+            let _ = conn_apply_pending_fin(mut conn)
+            need_ack = true
+        }
+    } else if !conn.peer_closed {
+        if conn_apply_pending_fin(mut conn) {
+            need_ack = true
+        }
+    }
+
+    let out: Vec<Vec<u8>> = []
+    let prev_out_len = out.len()
+    conn_flush_tx(mut conn, mut out)?
+    if need_ack && out.len() == prev_out_len {
+        let ack_pkt = conn_make_packet(
+            conn,
+            conn.snd_nxt,
+            conn.rcv_nxt,
+            TcpFlags { ack: true },
+            [],
+            [],
+        )?
+        out.push(move ack_pkt)
+    }
+    out
+}
+
+/// Builds the complete HTTP/2 + RemoteXPC client handshake wire sequence sent over a CDTunnel TCP
+/// stream to Apple's `remoted` RSD port (`serverRSDPort`).
+pub fn build_rsd_client_h2_stream(host_uuid: [u8; 16]) -> Vec<u8> fails { TransportError } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(HTTP2_CLIENT_PREFACE)
+
+    let settings = encode_h2_frame(H2Frame.Settings {
+        stream_id: 0,
+        flags: 0,
+        settings: [
+            H2Setting.MaxConcurrentStreams { value: 100u32 },
+            H2Setting.InitialWindowSize { value: 1_048_576u32 },
+        ],
+    })?
+    out.push_bytes(settings.view_of())
+
+    let win = encode_h2_frame(H2Frame.WindowUpdate { stream_id: 0, increment: 983_041u32 })?
+    out.push_bytes(win.view_of())
+
+    let hdr1 = encode_h2_frame(H2Frame.Headers { stream_id: 1, flags: 0x04u8 })?
+    out.push_bytes(hdr1.view_of())
+    let empty_dict_xpc = encode_xpc_message(XpcMessage {
+        flags: XPC_FLAG_ALWAYS_SET,
+        message_id: 0,
+        body: .Some(XpcValue.Dict { entries: [] }),
+    })?
+    let data1 = encode_h2_frame(H2Frame.Data { stream_id: 1, payload: empty_dict_xpc, end_stream: false })?
+    out.push_bytes(data1.view_of())
+
+    let hdr3 = encode_h2_frame(H2Frame.Headers { stream_id: 3, flags: 0x04u8 })?
+    out.push_bytes(hdr3.view_of())
+    let reply_init = encode_xpc_message(XpcMessage {
+        flags: XPC_FLAG_INIT_HANDSHAKE | XPC_FLAG_ALWAYS_SET,
+        message_id: 0,
+        body: .None,
+    })?
+    let data3 = encode_h2_frame(H2Frame.Data { stream_id: 3, payload: reply_init, end_stream: false })?
+    out.push_bytes(data3.view_of())
+
+    let sync_msg = encode_xpc_message(XpcMessage {
+        flags: 0x0000_0201u32,
+        message_id: 0,
+        body: .None,
+    })?
+    let data_sync = encode_h2_frame(H2Frame.Data { stream_id: 1, payload: sync_msg, end_stream: false })?
+    out.push_bytes(data_sync.view_of())
+
+    let hs_xpc = encode_xpc_message(XpcMessage {
+        flags: XPC_FLAG_DATA | XPC_FLAG_ALWAYS_SET,
+        message_id: 1,
+        body: .Some(build_rsd_handshake_xpc(host_uuid)),
+    })?
+    let data_hs = encode_h2_frame(H2Frame.Data { stream_id: 1, payload: hs_xpc, end_stream: false })?
+    out.push_bytes(data_hs.view_of())
+    out.into_vec()
+}
+
+/// Parses server HTTP/2 frames on a RemoteXPC TCP receive buffer and extracts the RSD handshake
+/// response once complete (returning `.None` if more TCP bytes are needed).
+pub fn try_parse_rsd_server_h2_stream(raw: [u8]) -> Option<RsdHandshakeInfo> fails { TransportError } {
+    let pos: u64 = 0
+    let root_xpc_buf = std.bytes.Bytes.with_capacity(256)
+
+    while pos < raw.len() {
+        let .Some((frame, used)) = parse_h2_frame(raw[pos..raw.len()])? else {
+            break
+        }
+        pos += used
+        match frame {
+            H2Frame.Data { stream_id, payload, .. } => {
+                if stream_id == 1u32 {
+                    root_xpc_buf.push_bytes(payload.view_of())
+                }
+            }
+            H2Frame.GoAway { error_code, .. } => {
+                fail TransportError { message: "RSD HTTP/2 server sent GOAWAY (code $error_code)" }
+            }
+            H2Frame.RstStream { stream_id, error_code } => {
+                if stream_id == 1u32 {
+                    fail TransportError { message: "RSD HTTP/2 root stream reset (code $error_code)" }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let xpc_view = root_xpc_buf.view_of()
+    let xpos: u64 = 0
+    while xpos < xpc_view.len() {
+        let .Some((msg, used)) = decode_xpc_message(xpc_view[xpos..xpc_view.len()])? else {
+            return .None
+        }
+        xpos += used
+        if msg.body is .Some(obj) {
+            if obj is XpcValue.Dict { entries } {
+                if entries.is_empty() {
+                    continue
+                }
+            }
+            return .Some(parse_rsd_handshake_xpc(obj)?)
+        }
+    }
+    .None
+}
+
+/// Deterministic in-memory self-check for userspace IPv6/TCP over CDTunnel + HTTP/2 + RSD handshake,
+/// linked into `blood-phone doctor`.
+pub fn net_tcp_v6_self_check() -> bool {
+    let res: Result<bool, TransportError> = try {
+        let cd_resp_json = "{\"clientParameters\":{\"address\":\"fd12:3456:789a::1\",\"netmask\":\"ffff:ffff:ffff:ffff::\",\"mtu\":16000},\"serverAddress\":\"fd12:3456:789a::2\",\"serverRSDPort\":58783}"
+        let cd_resp_wire = std.bytes.Bytes.with_capacity(10 + cd_resp_json.len())
+        cd_resp_wire.push_str(CDTUNNEL_MAGIC)
+        cd_resp_wire.push_u16_be(cd_resp_json.len().to_u16())
+        cd_resp_wire.push_str(cd_resp_json)
+        let info = decode_cdtunnel_handshake_resp(cd_resp_wire.view_of())?
+
+        let client_ip = parse_ipv6_octets(info.client_address)?
+        let server_ip = parse_ipv6_octets(info.server_address)?
+        if format_ipv6_octets(client_ip) != info.client_address {
+            return false
+        }
+        let conn = TcpV6Conn.new(client_ip, server_ip, 50_001u16, info.server_rsd_port, 0xFFFF_FFFCu32, info.mtu)
+        conn.set_max_recv_buf(65_536u64)
+
+        let syn_pkt = conn.connect()?
+        let (_, syn_seg, _) = decode_ipv6_tcp_packet(syn_pkt.view_of())?
+        if !syn_seg.flags.syn || syn_seg.dst_port != info.server_rsd_port {
+            return false
+        }
+
+        let srv_iss: u32 = 0x1000_0000u32
+        let syn_ack = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+            src_port: info.server_rsd_port,
+            dst_port: 50_001u16,
+            seq: srv_iss,
+            ack: tcp_seq_add(syn_seg.seq, 1u32),
+            flags: TcpFlags { syn: true, ack: true },
+            window: 65_535u16,
+            options: [TCP_OPT_MSS, 4u8, 0x05u8, 0xA0u8],
+        })?
+        let hs_acks = conn.on_ipv6_packet(syn_ack.view_of())?
+        if conn.state != TcpState.Established || hs_acks.len() != 1 {
+            return false
+        }
+
+        let uuid_b: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        let req_stream = build_rsd_client_h2_stream(uuid_b)?
+        let tx_pkts = conn.send_data(req_stream.view_of())?
+        if tx_pkts.is_empty() || conn.pending_tx() != 0 || conn.buffered_ooo_bytes() != 0 {
+            return false
+        }
+
+        let rsd_resp = XpcValue.Dict {
+            entries: [
+                XpcEntry { key: "MessagingProtocolVersion", value: XpcValue.UInt64 { value: 7u64 } },
+                XpcEntry { key: "UUID", value: XpcValue.String { value: "selfcheck-device" } },
+                XpcEntry {
+                    key: "Services",
+                    value: XpcValue.Dict {
+                        entries: [
+                            XpcEntry {
+                                key: AX_AUDIT_RSD_SERVICE,
+                                value: XpcValue.Dict {
+                                    entries: [
+                                        XpcEntry { key: "Entitlement", value: XpcValue.String { value: "com.apple.private.ax" } },
+                                        XpcEntry { key: "Port", value: XpcValue.String { value: "59001" } },
+                                    ],
+                                },
+                            },
+                        ],
+                    },
+                },
+            ],
+        }
+        let resp_xpc = encode_xpc_message(XpcMessage {
+            flags: XPC_FLAG_DATA | XPC_FLAG_ALWAYS_SET,
+            message_id: 1,
+            body: .Some(rsd_resp),
+        })?
+        let resp_h2 = encode_h2_frame(H2Frame.Data { stream_id: 1, payload: resp_xpc, end_stream: false })?
+        let srv_data = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+            src_port: info.server_rsd_port,
+            dst_port: 50_001u16,
+            seq: tcp_seq_add(srv_iss, 1u32),
+            ack: conn.snd_nxt,
+            flags: TcpFlags { ack: true, psh: true },
+            window: 65_535u16,
+            payload: resp_h2,
+        })?
+        let _ = conn.on_ipv6_packet(srv_data.view_of())?
+        let rx = conn.take_rx(65_535)
+        let .Some(rsd) = try_parse_rsd_server_h2_stream(rx.view_of())? else {
+            return false
+        }
+        if rsd.services.len() != 1 || rsd.services[0].port != 59001u16 {
+            return false
+        }
+
+        let fin_pkts = conn.close()?
+        if fin_pkts.is_empty() || conn.state != TcpState.FinWait1 {
+            return false
+        }
+        let rst_pkt = conn.abort_rst()?
+        !rst_pkt.is_empty() && conn.state == TcpState.Reset
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}

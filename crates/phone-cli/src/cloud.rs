@@ -5,7 +5,7 @@
 //! or `phone doctor cloud` is explicitly invoked.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,15 +18,20 @@ use url::Url;
 
 use crate::backend::{
     attach_device_aliases, attach_snapshot_screenshot, finalize_screenshot_output,
-    format_devices_compact, format_devices_markdown, is_url_target, scroll_points_for_direction,
-    swipe_points_for_direction, UnifiedDevice,
+    format_devices_compact, format_devices_markdown, is_url_target, resolve_app_target,
+    scroll_points_for_direction, swipe_points_for_direction, UnifiedDevice,
 };
 use crate::cli::{
-    CdpAction, Direction, GlobalOptions, OutputFormat, SnapshotScreenshotSpec, SwipeSpec, TapSpec,
-    TypeSpec,
+    CdpAction, Direction, GlobalOptions, LongTapSpec, OutputFormat, SnapshotReadMode,
+    SnapshotScreenshotSpec, SnapshotSomSpec, SwipeSpec, TapSpec, TargetPlatform, TypeSpec,
 };
 use crate::device_aliases::{
-    load_default_device_registry_best_effort, resolve_device_query, DeviceLookup, ResolvableDevice,
+    canonical_device_key, load_default_device_registry_best_effort, resolve_device_query,
+    DeviceLookup, ResolvableDevice,
+};
+use crate::lease::{
+    default_leases_file, enforce_default_device_lease, enforce_device_lease_at,
+    precheck_explicit_device_lease, resolve_device_for_lease_token_at,
 };
 use crate::output::{
     decode_base64, format_snapshot_compact, format_snapshot_markdown, snapshot_to_json, CliError,
@@ -169,14 +174,22 @@ struct CloudDevicesEnvelope {
 #[serde(rename_all = "camelCase")]
 struct CloudInteractStartResponse {
     id: String,
+    #[serde(default, alias = "device_id")]
+    device_id: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CloudInteractStatus {
+pub(crate) struct CloudInteractStatus {
     #[serde(default)]
     success: bool,
     status: String,
+    #[serde(default, alias = "device_id")]
+    device_id: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
     #[serde(default)]
     output: Option<String>,
     #[serde(default)]
@@ -265,19 +278,30 @@ pub fn fetch_cloud_devices(cfg: &CloudConfig) -> Result<Vec<UnifiedDevice>, CliE
     Ok(devices)
 }
 
+fn reject_macos_cloud_target(global: &GlobalOptions) -> Result<(), CliError> {
+    if global.platform == Some(TargetPlatform::MacOs)
+        || (global.platform.is_none()
+            && crate::backend::device_resolves_to_macos(global.device.as_deref()))
+    {
+        return Err(CliError::bad_request(
+            "unsupported_cloud_platform",
+            "--platform macos / -d macos targets a local macOS host and cannot be combined with --cloud; use --platform ios or --platform android for Lusor Cloud phones",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `phone --cloud devices`.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] if auth or `/v1/devices` fails.
 pub fn run_cloud_devices(global: &GlobalOptions) -> Result<CommandOutput, CliError> {
+    reject_macos_cloud_target(global)?;
     let cfg = resolve_cloud_config()?;
     let mut devices = fetch_cloud_devices(&cfg)?;
     if let Some(plat) = global.platform {
-        let want = match plat {
-            Platform::Ios => "ios",
-            Platform::Android => "android",
-        };
+        let want = plat.as_str();
         devices.retain(|d| d.platform == want);
     }
     let registry = load_default_device_registry_best_effort();
@@ -295,19 +319,54 @@ pub fn run_cloud_devices(global: &GlobalOptions) -> Result<CommandOutput, CliErr
     ))
 }
 
-fn resolve_cloud_device_target(cfg: &CloudConfig, query: &str) -> Result<String, CliError> {
+struct ResolvedCloudDevice {
+    id: String,
+    platform: Option<TargetPlatform>,
+}
+
+fn parse_cloud_platform(raw: &str) -> Option<TargetPlatform> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ios" | "iphone" => Some(TargetPlatform::Ios),
+        "android" => Some(TargetPlatform::Android),
+        _ => None,
+    }
+}
+
+fn resolve_cloud_device_and_platform(
+    cfg: &CloudConfig,
+    query: &str,
+) -> Result<ResolvedCloudDevice, CliError> {
     let registry = load_default_device_registry_best_effort();
     if let Ok(devices) = fetch_cloud_devices(cfg) {
         let resolvable: Vec<ResolvableDevice> =
             devices.iter().map(UnifiedDevice::to_resolvable).collect();
-        return match resolve_device_query(query, &resolvable, &registry)? {
-            DeviceLookup::MatchedLive(id) | DeviceLookup::MatchedStoredAlias { id, .. } => Ok(id),
-            DeviceLookup::NotFound => Ok(query.trim().to_string()),
+        let id = match resolve_device_query(query, &resolvable, &registry)? {
+            DeviceLookup::MatchedLive(id) | DeviceLookup::MatchedStoredAlias { id, .. } => id,
+            DeviceLookup::NotFound => query.trim().to_string(),
         };
+        let platform = devices
+            .iter()
+            .find(|d| canonical_device_key(&d.id) == canonical_device_key(&id))
+            .and_then(|d| parse_cloud_platform(d.platform));
+        return Ok(ResolvedCloudDevice { id, platform });
     }
-    Ok(registry
+    let id = registry
         .resolve_alias(query)
-        .map_or_else(|| query.trim().to_string(), |entry| entry.id.clone()))
+        .map_or_else(|| query.trim().to_string(), |entry| entry.id.clone());
+    Ok(ResolvedCloudDevice { id, platform: None })
+}
+
+fn resolve_cloud_device_target(cfg: &CloudConfig, query: &str) -> Result<String, CliError> {
+    resolve_cloud_device_and_platform(cfg, query).map(|resolved| resolved.id)
+}
+
+fn lookup_cloud_device_platform(cfg: &CloudConfig, device_id: &str) -> Option<TargetPlatform> {
+    let want = canonical_device_key(device_id);
+    let devices = fetch_cloud_devices(cfg).ok()?;
+    devices
+        .iter()
+        .find(|d| canonical_device_key(&d.id) == want)
+        .and_then(|d| parse_cloud_platform(d.platform))
 }
 
 /// Builds a `/v1/interact` `direct` action payload for a `tap` command.
@@ -334,6 +393,40 @@ pub fn build_cloud_tap_action(spec: &TapSpec) -> Value {
             Value::Object(obj)
         }
     }
+}
+
+/// Builds a `/v1/interact` `direct` action payload for a `long-tap` command.
+#[must_use]
+pub fn build_cloud_long_tap_action(spec: &LongTapSpec) -> Value {
+    let mut obj = match &spec.target {
+        Target::Ref { r#ref, seq } => {
+            let mut m = serde_json::Map::new();
+            m.insert("type".to_string(), json!("longTap"));
+            m.insert("ref".to_string(), json!(r#ref));
+            if let Some(s) = seq {
+                m.insert("seq".to_string(), json!(s));
+            }
+            m
+        }
+        Target::Coords(p) => {
+            let mut m = serde_json::Map::new();
+            m.insert("type".to_string(), json!("longTap"));
+            m.insert("x".to_string(), json!(p.x));
+            m.insert("y".to_string(), json!(p.y));
+            m
+        }
+        Target::Selector(sel) => {
+            let mut m = serde_json::Map::new();
+            m.insert("type".to_string(), json!("longTap"));
+            m.insert(sel.kind.as_str().to_string(), json!(sel.value));
+            if let Some(i) = sel.index {
+                m.insert("index".to_string(), json!(i));
+            }
+            m
+        }
+    };
+    obj.insert("durationMs".to_string(), json!(spec.duration_ms));
+    Value::Object(obj)
 }
 
 /// Builds one or more `/v1/interact` `direct` actions for a `type` command.
@@ -413,6 +506,18 @@ pub fn build_cloud_press_action(key: &str) -> Result<Value, CliError> {
     }
 }
 
+/// Resolves a cloud `open` target for `platform`, preserving URLs and explicit
+/// package/bundle IDs (targets containing `.`) unchanged while mapping friendly
+/// app names (such as `settings` or `safari`) via [`resolve_app_target`].
+#[must_use]
+pub fn resolve_cloud_open_target(target: &str, platform: Platform) -> String {
+    let trimmed = target.trim();
+    if is_url_target(trimmed) || trimmed.contains('.') {
+        return trimmed.to_string();
+    }
+    resolve_app_target(trimmed, platform)
+}
+
 /// Builds a `/v1/interact` `direct` action for an `open` command.
 #[must_use]
 pub fn build_cloud_open_action(target: &str) -> Value {
@@ -421,6 +526,44 @@ pub fn build_cloud_open_action(target: &str) -> Value {
     } else {
         json!({ "type": "openApp", "app": target })
     }
+}
+
+/// Builds a `/v1/interact` `direct` action for an `open` command on `platform`,
+/// resolving friendly app names while preserving URLs and explicit package/bundle IDs.
+#[must_use]
+pub fn build_cloud_open_action_for_platform(target: &str, platform: Platform) -> Value {
+    let resolved = resolve_cloud_open_target(target, platform);
+    build_cloud_open_action(&resolved)
+}
+
+/// Formats a non-2xx `POST /v1/interact` error, attaching an actionable hint when
+/// an `openApp` request is rejected with HTTP 400 (for example an unrecognized bare app name).
+#[must_use]
+pub fn format_cloud_interact_http_error(
+    http_status: u16,
+    resp_text: &str,
+    direct: &Value,
+) -> CliError {
+    let err_detail = extract_cloud_err(resp_text);
+    let mut err = CliError::runtime(
+        "cloud_error",
+        format!("POST /v1/interact returned HTTP {http_status}: {err_detail}"),
+    );
+    if http_status == 400 && direct.get("type").and_then(Value::as_str) == Some("openApp") {
+        let app = direct
+            .get("app")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let hint = if app.is_empty() {
+            "pass the full package or bundle ID (e.g. `com.android.settings` or `com.apple.Preferences`) or run `phone apps`".to_string()
+        } else {
+            format!(
+                "\"{app}\" was not recognized as a package or bundle ID; pass the full package/bundle ID (e.g. `com.android.settings` or `com.apple.Preferences`) or run `phone apps`"
+            )
+        };
+        err = err.with_hint(hint);
+    }
+    err
 }
 
 /// Builds the full `POST /v1/interact` or `POST /v1/interact/{id}` request body.
@@ -487,30 +630,145 @@ pub fn parse_cloud_snapshot_output(output: &str) -> Option<SnapshotScreen> {
     })
 }
 
+fn normalize_concrete_cloud_device_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        .map(ToString::to_string)
+}
+
+fn extract_cloud_assigned_device_id(
+    start_device: Option<&str>,
+    status: &CloudInteractStatus,
+) -> Option<String> {
+    if let Some(id) = normalize_concrete_cloud_device_id(status.device_id.as_deref())
+        .or_else(|| normalize_concrete_cloud_device_id(status.device.as_deref()))
+        .or_else(|| normalize_concrete_cloud_device_id(start_device))
+    {
+        return Some(id);
+    }
+    let out = status.output.as_deref()?;
+    let parsed: Value = serde_json::from_str(out).ok()?;
+    let candidate = parsed
+        .get("deviceId")
+        .or_else(|| parsed.get("device_id"))
+        .or_else(|| parsed.get("result").and_then(|r| r.get("deviceId")))
+        .or_else(|| parsed.get("result").and_then(|r| r.get("device_id")))
+        .and_then(Value::as_str);
+    normalize_concrete_cloud_device_id(candidate)
+}
+
+fn resolve_unique_ready_cloud_device(
+    cfg: &CloudConfig,
+    platform: Option<TargetPlatform>,
+) -> Option<(String, TargetPlatform)> {
+    let mut devices = fetch_cloud_devices(cfg).ok()?;
+    if let Some(plat) = platform {
+        let want = plat.as_str();
+        devices.retain(|d| d.platform == want);
+    }
+    devices.retain(|d| d.ready);
+    if devices.len() == 1 {
+        let id = normalize_concrete_cloud_device_id(Some(&devices[0].id))?;
+        let dev_platform =
+            parse_cloud_platform(devices[0].platform).unwrap_or(TargetPlatform::Android);
+        Some((id, dev_platform))
+    } else {
+        None
+    }
+}
+
 fn dispatch_cloud_direct(
     global: &GlobalOptions,
     direct: Value,
 ) -> Result<(CloudInteractStatus, PersistedSession), CliError> {
+    let prechecked_key = precheck_explicit_device_lease(global)?;
     let cfg = resolve_cloud_config()?;
-    let resolved_device = match global.device.as_deref() {
-        Some(raw) => Some(resolve_cloud_device_target(&cfg, raw)?),
-        None => None,
+    let sessions_dir = default_sessions_dir();
+    let leases_path = default_leases_file();
+    dispatch_cloud_direct_at(
+        &cfg,
+        global,
+        direct,
+        &sessions_dir,
+        &leases_path,
+        prechecked_key.as_deref(),
+    )
+}
+
+pub(crate) fn dispatch_cloud_direct_at(
+    cfg: &CloudConfig,
+    global: &GlobalOptions,
+    direct: Value,
+    sessions_dir: &Path,
+    leases_path: &Path,
+    prechecked_key: Option<&str>,
+) -> Result<(CloudInteractStatus, PersistedSession), CliError> {
+    dispatch_cloud_direct_with_at(
+        cfg,
+        global,
+        false,
+        |_| direct,
+        sessions_dir,
+        leases_path,
+        prechecked_key,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch_cloud_direct_with_at<F>(
+    cfg: &CloudConfig,
+    global: &GlobalOptions,
+    needs_platform: bool,
+    build_direct: F,
+    sessions_dir: &Path,
+    leases_path: &Path,
+    prechecked_key: Option<&str>,
+) -> Result<(CloudInteractStatus, PersistedSession), CliError>
+where
+    F: FnOnce(Platform) -> Value,
+{
+    let (resolved_device, device_platform) = match global.device.as_deref() {
+        Some(raw) => {
+            let resolved = resolve_cloud_device_and_platform(cfg, raw)?;
+            (Some(resolved.id), resolved.platform)
+        }
+        None => (None, None),
     };
-    let device_key = resolved_device.as_deref().unwrap_or("default");
-    let platform = global.platform.unwrap_or(Platform::Android);
+    if let Some(dev_id) = resolved_device.as_deref() {
+        let resolved_key = canonical_device_key(dev_id);
+        if prechecked_key != Some(resolved_key.as_str()) {
+            enforce_device_lease_at(
+                leases_path,
+                dev_id,
+                global.lease.as_deref(),
+                global.wait_secs.unwrap_or(0),
+            )?;
+        }
+    }
+    reject_macos_cloud_target(global)?;
+    let session_device_key = resolved_device.as_deref().unwrap_or("default");
+    let platform = global
+        .platform
+        .or(device_platform)
+        .unwrap_or(TargetPlatform::Android);
     let session_key = global
         .session
         .clone()
-        .unwrap_or_else(|| default_session_key(true, platform, device_key));
-    let sessions_dir = default_sessions_dir();
-    let _lock = SessionLockGuard::acquire(&sessions_dir, &session_key)?;
+        .unwrap_or_else(|| default_session_key(true, platform, session_device_key));
+    let _lock = SessionLockGuard::acquire(sessions_dir, &session_key)?;
 
-    let mut session = match load_session_optional(&sessions_dir, &session_key)? {
-        Some(existing) if existing.cloud && existing.device == device_key => existing,
+    let mut session = match load_session_optional(sessions_dir, &session_key)? {
+        Some(existing)
+            if existing.cloud
+                && (resolved_device.is_none() || existing.device == session_device_key) =>
+        {
+            existing
+        }
         _ => PersistedSession {
             key: session_key.clone(),
             platform,
-            device: device_key.to_string(),
+            device: session_device_key.to_string(),
+            endpoint: None,
             cloud: true,
             cloud_task_id: None,
             seq: 0,
@@ -519,7 +777,72 @@ fn dispatch_cloud_direct(
         },
     };
 
-    let status = send_and_poll_interact(&cfg, resolved_device.as_deref(), &mut session, direct)?;
+    let mut effective_device = resolved_device
+        .clone()
+        .or_else(|| normalize_concrete_cloud_device_id(Some(&session.device)));
+    let mut resolved_platform = global.platform.or(device_platform);
+
+    if effective_device.is_none() {
+        if let Some(tok) = global
+            .lease
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(leased_dev) = resolve_device_for_lease_token_at(leases_path, tok)? {
+                effective_device = Some(leased_dev);
+            } else {
+                return Err(CliError::runtime(
+                    "lease_not_found",
+                    "provided --lease token does not match any active cloud device lease (expired or released)",
+                )
+                .with_hint("re-acquire with `phone lease acquire -d <device>` before retrying"));
+            }
+        } else if let Some((dev_id, dev_platform)) =
+            resolve_unique_ready_cloud_device(cfg, global.platform)
+        {
+            effective_device = Some(dev_id);
+            if resolved_platform.is_none() {
+                resolved_platform = Some(dev_platform);
+            }
+        }
+    }
+
+    if needs_platform && resolved_platform.is_none() {
+        if let Some(dev_id) = effective_device.as_deref() {
+            resolved_platform = lookup_cloud_device_platform(cfg, dev_id);
+        }
+    }
+
+    if let Some(plat) = resolved_platform {
+        session.platform = plat;
+    }
+
+    if let Some(dev_id) = effective_device.as_deref() {
+        // INVARIANT: recheck lease against the concrete cloud device ID after acquiring the session lock.
+        enforce_device_lease_at(
+            leases_path,
+            dev_id,
+            global.lease.as_deref(),
+            global.wait_secs.unwrap_or(0),
+        )?;
+        session.device = dev_id.to_string();
+    }
+
+    let effective_platform = resolved_platform
+        .unwrap_or(session.platform)
+        .as_mobile_platform()
+        .unwrap_or(Platform::Android);
+    let direct = build_direct(effective_platform);
+
+    let status = send_and_poll_interact(
+        cfg,
+        effective_device.as_deref(),
+        &mut session,
+        direct,
+        global,
+        leases_path,
+    )?;
 
     if let Some(out) = &status.output {
         if let Some(screen) = parse_cloud_snapshot_output(out) {
@@ -527,7 +850,7 @@ fn dispatch_cloud_direct(
             session.snapshot = Some(screen);
         }
     }
-    save_session(&sessions_dir, &session)?;
+    save_session(sessions_dir, &session)?;
 
     if status.status == "failed" || status.status == "cancelled" || !status.success {
         let err_msg = status
@@ -559,11 +882,14 @@ fn dispatch_cloud_direct(
     Ok((status, session))
 }
 
+#[allow(clippy::too_many_lines)]
 fn send_and_poll_interact(
     cfg: &CloudConfig,
     device: Option<&str>,
     session: &mut PersistedSession,
     direct: Value,
+    global: &GlobalOptions,
+    leases_path: &Path,
 ) -> Result<CloudInteractStatus, CliError> {
     let agent = cloud_agent();
     let auth = format!("Bearer {}", cfg.api_key);
@@ -587,7 +913,25 @@ fn send_and_poll_interact(
 
     if is_continuation && (http_status == 404 || http_status == 410) {
         session.cloud_task_id = None;
-        return send_and_poll_interact(cfg, device, session, direct);
+        let retry_device = device
+            .map(ToString::to_string)
+            .or_else(|| normalize_concrete_cloud_device_id(Some(&session.device)));
+        if let Some(dev_id) = retry_device.as_deref() {
+            enforce_device_lease_at(
+                leases_path,
+                dev_id,
+                global.lease.as_deref(),
+                global.wait_secs.unwrap_or(0),
+            )?;
+        }
+        return send_and_poll_interact(
+            cfg,
+            retry_device.as_deref(),
+            session,
+            direct,
+            global,
+            leases_path,
+        );
     }
     if http_status == 401 || http_status == 403 {
         return Err(CliError::runtime(
@@ -596,12 +940,10 @@ fn send_and_poll_interact(
         ));
     }
     if !(200..300).contains(&http_status) {
-        return Err(CliError::runtime(
-            "cloud_error",
-            format!(
-                "POST /v1/interact returned HTTP {http_status}: {}",
-                extract_cloud_err(&resp_text)
-            ),
+        return Err(format_cloud_interact_http_error(
+            http_status,
+            &resp_text,
+            &direct,
         ));
     }
 
@@ -611,6 +953,21 @@ fn send_and_poll_interact(
             format!("invalid POST /v1/interact response: {err}"),
         )
     })?;
+    let start_device = normalize_concrete_cloud_device_id(started.device_id.as_deref())
+        .or_else(|| normalize_concrete_cloud_device_id(started.device.as_deref()));
+    if let Some(assigned) = start_device.as_deref() {
+        let already_checked =
+            device.is_some_and(|d| canonical_device_key(d) == canonical_device_key(assigned));
+        if !already_checked {
+            enforce_device_lease_at(
+                leases_path,
+                assigned,
+                global.lease.as_deref(),
+                global.wait_secs.unwrap_or(0),
+            )?;
+        }
+        session.device = assigned.to_string();
+    }
     session.cloud_task_id = Some(started.id.clone());
 
     let poll_url = format!("{}/v1/interact/{}", cfg.api_url, started.id);
@@ -639,6 +996,22 @@ fn send_and_poll_interact(
             CliError::runtime("cloud_error", format!("invalid /v1/interact status: {err}"))
         })?;
         if parsed.status != "processing" {
+            if let Some(assigned) =
+                extract_cloud_assigned_device_id(start_device.as_deref(), &parsed)
+            {
+                let checked_target = start_device.as_deref().or(device);
+                let already_checked = checked_target
+                    .is_some_and(|d| canonical_device_key(d) == canonical_device_key(&assigned));
+                if !already_checked {
+                    enforce_device_lease_at(
+                        leases_path,
+                        &assigned,
+                        global.lease.as_deref(),
+                        global.wait_secs.unwrap_or(0),
+                    )?;
+                }
+                session.device = assigned;
+            }
             return Ok(parsed);
         }
         if Instant::now() >= deadline {
@@ -651,69 +1024,123 @@ fn send_and_poll_interact(
     }
 }
 
-/// Runs `phone --cloud snapshot` honoring `--format` and optional `--screenshot`.
+/// Runs `phone --cloud snapshot` honoring `--format`, optional `--screenshot`, and optional `--som`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] on auth, Cloud API, or screenshot failure.
+/// Returns [`CliError`] on auth, Cloud API, screenshot, or `SoM` rendering failure.
 pub fn run_cloud_snapshot(
     global: &GlobalOptions,
     interactive: bool,
+    read: SnapshotReadMode,
     screenshot: Option<&SnapshotScreenshotSpec>,
+    som: Option<&SnapshotSomSpec>,
 ) -> Result<CommandOutput, CliError> {
     run_cloud_snapshot_with_format(
         global,
         interactive,
+        read,
         global.output_format(),
         false,
         screenshot,
+        som,
     )
 }
 
 /// Runs `phone --cloud read` (Markdown by default unless overridden by `--format`/`--json`),
-/// with optional simultaneous `--screenshot`.
+/// with optional simultaneous `--screenshot` and `--som`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] on auth, Cloud API, or screenshot failure.
+/// Returns [`CliError`] on auth, Cloud API, screenshot, or `SoM` rendering failure.
 pub fn run_cloud_read(
     global: &GlobalOptions,
     interactive: bool,
+    read: SnapshotReadMode,
     screenshot: Option<&SnapshotScreenshotSpec>,
+    som: Option<&SnapshotSomSpec>,
 ) -> Result<CommandOutput, CliError> {
     run_cloud_snapshot_with_format(
         global,
         interactive,
+        read,
         global.read_output_format(),
         true,
         screenshot,
+        som,
     )
+}
+
+fn extract_cloud_read_mode(output: Option<&str>) -> Option<String> {
+    let raw = output?;
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    parsed
+        .get("read")
+        .or_else(|| parsed.get("readMode"))
+        .or_else(|| parsed.get("screen").and_then(|s| s.get("read")))
+        .or_else(|| parsed.get("screen").and_then(|s| s.get("readMode")))
+        .or_else(|| parsed.get("result").and_then(|r| r.get("read")))
+        .or_else(|| parsed.get("result").and_then(|r| r.get("readMode")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn validate_cloud_snapshot_options(
+    read: SnapshotReadMode,
+    som: Option<&SnapshotSomSpec>,
+) -> Result<(), CliError> {
+    if som.is_some() {
+        return Err(CliError::bad_request(
+            "unsupported_cloud_option",
+            "--som is not supported with --cloud because Cloud state and screenshot requests are separate captures and cannot guarantee atomic frame alignment; use local `phone snapshot --som` or a single-frame capture",
+        ));
+    }
+    if read != SnapshotReadMode::Tree {
+        return Err(CliError::bad_request(
+            "unsupported_cloud_option",
+            format!(
+                "--read {} is a local vision option and is not supported with --cloud; omit --read on --cloud to use the server's configured read mode",
+                read.as_str()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn run_cloud_snapshot_with_format(
     global: &GlobalOptions,
     interactive: bool,
+    read: SnapshotReadMode,
     format: OutputFormat,
     include_markdown_field: bool,
     screenshot: Option<&SnapshotScreenshotSpec>,
+    som: Option<&SnapshotSomSpec>,
 ) -> Result<CommandOutput, CliError> {
+    validate_cloud_snapshot_options(read, som)?;
     let (status, session) = dispatch_cloud_direct(global, json!({ "type": "state" }))?;
-    let mut output = if let Some(screen) = session.snapshot {
+    let server_read = extract_cloud_read_mode(status.output.as_deref());
+    let screen_opt = session.snapshot;
+    let mut output = if let Some(screen) = &screen_opt {
         let text = match format {
-            OutputFormat::Markdown => format_snapshot_markdown(&screen, interactive),
+            OutputFormat::Markdown => format_snapshot_markdown(screen, interactive),
             OutputFormat::Compact | OutputFormat::Json => {
-                format_snapshot_compact(&screen, interactive)
+                format_snapshot_compact(screen, interactive)
             }
         };
-        let mut payload = snapshot_to_json(&screen, interactive);
+        let mut payload = snapshot_to_json(screen, interactive);
         if let Value::Object(map) = &mut payload {
             map.insert("mode".to_string(), json!("cloud"));
+            if let Some(read_mode) = server_read {
+                map.insert("read".to_string(), json!(read_mode));
+            }
             map.insert("interactive".to_string(), json!(interactive));
             map.insert("format".to_string(), json!(format.as_str()));
             if include_markdown_field || format == OutputFormat::Markdown {
                 map.insert(
                     "markdown".to_string(),
-                    json!(format_snapshot_markdown(&screen, interactive)),
+                    json!(format_snapshot_markdown(screen, interactive)),
                 );
             }
             if let Some(id) = session.cloud_task_id {
@@ -723,10 +1150,15 @@ fn run_cloud_snapshot_with_format(
         CommandOutput::ok(text, payload)
     } else {
         let raw_out = status.output.unwrap_or_default();
-        CommandOutput::ok(
-            raw_out.clone(),
-            json!({ "mode": "cloud", "output": raw_out, "taskId": session.cloud_task_id }),
-        )
+        let mut payload = json!({
+            "mode": "cloud",
+            "output": raw_out,
+            "taskId": session.cloud_task_id,
+        });
+        if let (Some(read_mode), Value::Object(map)) = (server_read, &mut payload) {
+            map.insert("read".to_string(), json!(read_mode));
+        }
+        CommandOutput::ok(raw_out, payload)
     };
 
     if let Some(shot_spec) = screenshot {
@@ -755,6 +1187,34 @@ pub fn run_cloud_tap(global: &GlobalOptions, spec: &TapSpec) -> Result<CommandOu
         json!({
             "mode": "cloud",
             "action": "tap",
+            "taskId": session.cloud_task_id,
+            "recordingUrl": status.recording_url,
+        }),
+    ))
+}
+
+/// Runs `phone --cloud long-tap`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] on stale ref, auth, or Cloud API failure.
+pub fn run_cloud_long_tap(
+    global: &GlobalOptions,
+    spec: &LongTapSpec,
+) -> Result<CommandOutput, CliError> {
+    let action = build_cloud_long_tap_action(spec);
+    let (status, session) = dispatch_cloud_direct(global, action)?;
+    let label = match &spec.target {
+        Target::Ref { r#ref, .. } => r#ref.clone(),
+        Target::Coords(p) => format!("({}, {})", p.x, p.y),
+        Target::Selector(sel) => format!("{} \"{}\"", sel.kind.as_str(), sel.value),
+    };
+    Ok(CommandOutput::ok(
+        format!("ok: long-tapped {label} ({}ms, cloud)", spec.duration_ms),
+        json!({
+            "mode": "cloud",
+            "action": "longTap",
+            "durationMs": spec.duration_ms,
             "taskId": session.cloud_task_id,
             "recordingUrl": status.recording_url,
         }),
@@ -889,20 +1349,56 @@ pub fn run_cloud_press(global: &GlobalOptions, key: &str) -> Result<CommandOutpu
 ///
 /// Returns [`CliError`] on auth or Cloud API failure.
 pub fn run_cloud_open(global: &GlobalOptions, target: &str) -> Result<CommandOutput, CliError> {
-    let action = build_cloud_open_action(target);
-    let (_, session) = dispatch_cloud_direct(global, action)?;
+    let prechecked_key = precheck_explicit_device_lease(global)?;
+    let cfg = resolve_cloud_config()?;
+    let sessions_dir = default_sessions_dir();
+    let leases_path = default_leases_file();
+    run_cloud_open_at(
+        &cfg,
+        global,
+        target,
+        &sessions_dir,
+        &leases_path,
+        prechecked_key.as_deref(),
+    )
+}
+
+pub(crate) fn run_cloud_open_at(
+    cfg: &CloudConfig,
+    global: &GlobalOptions,
+    target: &str,
+    sessions_dir: &Path,
+    leases_path: &Path,
+    prechecked_key: Option<&str>,
+) -> Result<CommandOutput, CliError> {
+    let trimmed = target.trim();
+    let needs_platform = !is_url_target(trimmed) && !trimmed.contains('.');
+    let mut resolved_target = trimmed.to_string();
+    let (_, session) = dispatch_cloud_direct_with_at(
+        cfg,
+        global,
+        needs_platform,
+        |platform| {
+            resolved_target = resolve_cloud_open_target(trimmed, platform);
+            build_cloud_open_action(&resolved_target)
+        },
+        sessions_dir,
+        leases_path,
+        prechecked_key,
+    )?;
     Ok(CommandOutput::ok(
-        format!("ok: opened {target} (cloud)"),
+        format!("ok: opened {resolved_target} (cloud)"),
         json!({
             "mode": "cloud",
             "action": "open",
-            "target": target,
+            "target": resolved_target,
             "taskId": session.cloud_task_id,
         }),
     ))
 }
 
 fn fetch_cloud_screenshot_png(global: &GlobalOptions) -> Result<Vec<u8>, CliError> {
+    reject_macos_cloud_target(global)?;
     let (status, _) = dispatch_cloud_direct(global, json!({ "type": "screenshot" }))?;
     let raw_out = status.output.unwrap_or_default();
     let parsed: Value = serde_json::from_str(&raw_out).unwrap_or(Value::String(raw_out));
@@ -972,6 +1468,8 @@ pub fn run_cloud_cdp(
     global: &GlobalOptions,
     action: &CdpAction,
 ) -> Result<CommandOutput, CliError> {
+    reject_macos_cloud_target(global)?;
+    let prechecked_key = precheck_explicit_device_lease(global)?;
     let cfg = resolve_cloud_config()?;
     let raw_device = global.device.as_deref().ok_or_else(|| {
         CliError::bad_request(
@@ -980,6 +1478,9 @@ pub fn run_cloud_cdp(
         )
     })?;
     let device_id = resolve_cloud_device_target(&cfg, raw_device)?;
+    if prechecked_key.as_deref() != Some(canonical_device_key(&device_id).as_str()) {
+        enforce_default_device_lease(&device_id, global)?;
+    }
     let explicit_env = std::env::var("LUSOR_API_URL")
         .ok()
         .map(|s| s.trim().to_string())

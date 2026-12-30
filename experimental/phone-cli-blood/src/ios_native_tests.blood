@@ -1,0 +1,388 @@
+namespace phone_cli_blood
+
+test "ios_native filters devices json strictly to platform ios and driver native" {
+    let raw = "{\"ok\":true,\"mode\":\"local\",\"devices\":[{\"id\":\"emulator-5554\",\"platform\":\"android\",\"state\":\"device\",\"transport\":\"emulator\",\"model\":\"Pixel_9\",\"driver\":\"adb\",\"ready\":true},{\"id\":\"http://127.0.0.1:8100\",\"platform\":\"ios\",\"state\":\"ready\",\"transport\":\"wda\",\"model\":\"iPhone 15\",\"driver\":\"wda\",\"ready\":true},{\"id\":\"00008130-001A2B3C4D5E001E\",\"platform\":\"ios\",\"state\":\"ready\",\"transport\":\"wifi\",\"name\":\"Alex iPhone\",\"model\":\"iPhone16,2\",\"iosVersion\":\"27.2.1\",\"driver\":\"native\",\"ready\":true},{\"id\":\"00008120-000102030405001E\",\"platform\":\"ios\",\"state\":\"unpaired\",\"transport\":\"usb\",\"name\":\"Old iPhone\",\"model\":\"iPhone15,2\",\"iosVersion\":\"26.6.2\",\"driver\":\"native\",\"ready\":false,\"recoveryHint\":\"Run phone wda start\"}]}"
+    let devs = parse_ios_native_devices_json(raw)?
+    assert devs.len() == 2
+
+    assert devs[0].id == "00008130-001A2B3C4D5E001E"
+    assert devs[0].name == .Some("Alex iPhone")
+    assert devs[0].model == .Some("iPhone16,2")
+    assert devs[0].state == "ready"
+    assert devs[0].transport == .Some("wifi")
+    assert devs[0].ios_version == .Some("27.2.1")
+    assert devs[0].ready
+    assert devs[0].recovery_hint == .None
+
+    assert devs[1].id == "00008120-000102030405001E"
+    assert !devs[1].ready
+    assert devs[1].recovery_hint == .Some("Run phone wda start")
+
+    assert same_ios_udid("00008130-001a2b3c4d5e001e", "00008130001A2B3C4D5E001E")
+    assert !same_ios_udid("", "-")
+    assert ios_native_device_matches_name(devs[0], "alex iphone")
+    assert ios_native_device_matches_name(devs[0], "IPHONE16,2")
+    assert !ios_native_device_matches_name(devs[0], "Other Phone")
+}
+
+test "ios_native parses doctor ios json and selects ios.native check" {
+    let warn_json = "{\"ok\":false,\"version\":\"0.7.0\",\"ready\":{\"android\":false,\"ios\":false,\"cloud\":false},\"summary\":\"No ready phone\",\"checks\":[{\"id\":\"ios.native\",\"status\":\"warn\",\"detail\":\"usbmuxd not reachable\",\"fix\":\"Start usbmuxd\"},{\"id\":\"ios.wda\",\"status\":\"ok\",\"detail\":\"WDA ready\"}]}"
+    let doc_warn = parse_ios_native_doctor_json(warn_json)?
+    assert !doc_warn.ok
+    assert doc_warn.status == "warn"
+    assert doc_warn.detail == "usbmuxd not reachable"
+    assert doc_warn.fix == .Some("Start usbmuxd")
+    assert doc_warn.helper_version == .Some("0.7.0")
+
+    let ok_json = "{\"ok\":true,\"version\":\"0.7.0\",\"ready\":{\"ios\":true},\"checks\":[{\"id\":\"ios.native\",\"status\":\"ok\",\"detail\":\"1 iOS 27+ device ready\"}]}"
+    let doc_ok = parse_ios_native_doctor_json(ok_json)?
+    assert doc_ok.ok
+    assert doc_ok.status == "ok"
+    assert doc_ok.detail == "1 iOS 27+ device ready"
+}
+
+test "ios_native parses snapshot json into unstamped RawScreen elements" {
+    let raw = "{\"ok\":true,\"seq\":7,\"app\":\"com.apple.Preferences\",\"screen\":{\"width\":390,\"height\":844},\"elements\":[{\"ref\":\"e0\",\"role\":\"button\",\"class\":\"XCUIElementTypeButton\",\"frame\":[16,120,358,44],\"text\":\"Wi-Fi\",\"desc\":\"Wi-Fi\",\"res\":\"WIFI\",\"value\":\"On\",\"checked\":true,\"disabled\":false},{\"ref\":\"e1\",\"role\":\"text\",\"class\":\"XCUIElementTypeStaticText\",\"frame\":[16,60,200,28],\"text\":\"Settings\"}]}"
+    let screen = parse_ios_native_snapshot_json(raw)?
+    assert screen.app == .Some("com.apple.Preferences")
+    assert screen.size == .Some(ScreenSize { width: 390, height: 844 })
+    assert screen.elements.len() == 2
+
+    assert screen.elements[0].ref_id == .None
+    assert screen.elements[0].class_name == "XCUIElementTypeButton"
+    assert screen.elements[0].frame == Frame { x: 16, y: 120, width: 358, height: 44 }
+    assert screen.elements[0].text == .Some("Wi-Fi")
+    assert screen.elements[0].desc == .Some("Wi-Fi")
+    assert screen.elements[0].id == .Some("WIFI")
+    assert screen.elements[0].value == .Some("On")
+    assert screen.elements[0].checked == .Some(true)
+    assert screen.elements[0].disabled == .Some(false)
+    assert is_element_interactive(screen.elements[0])
+
+    assert screen.elements[1].text == .Some("Settings")
+    assert !is_element_interactive(screen.elements[1])
+}
+
+test "ios_native decodes base64 png screenshot and rejects non-png payloads" {
+    let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0x00u8]
+    let b64 = encode_base64(png_bytes.view_of())
+    let raw = "{\"ok\":true,\"bytes\":10,\"mimeType\":\"image/png\",\"base64\":\"$b64\"}"
+    let decoded = parse_ios_native_screenshot_json(raw)?
+    assert decoded.len() == 10
+    assert is_valid_png(decoded.view_of())
+
+    let bad_b64 = encode_base64([0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, 0x00u8, 0x00u8])
+    let bad_raw = "{\"ok\":true,\"base64\":\"$bad_b64\"}"
+    let rejected = false
+    try {
+        let _ = parse_ios_native_screenshot_json(bad_raw)?
+    } catch {
+        TransportError { .. } => { rejected = true }
+    }
+    assert rejected
+}
+
+test "ios_native argument builders preserve fixed argv and double-dash before leading-dash text" {
+    let snap = build_ios_native_snapshot_args("UDID-1", ios_native_helper_session_id("demo"))
+    assert snap == ["snapshot", "--device", "UDID-1", "--session", "blood-demo", "--json"]
+
+    let tap = build_ios_native_tap_args("UDID-1", Point { x: 120, y: 340 })
+    assert tap == ["tap", "120", "340", "--device", "UDID-1", "--json"]
+
+    let typ = build_ios_native_type_args("UDID-1", "--leading-dash", IosTypeOptions { clear: true, submit: true })
+    assert typ == ["type", "--device", "UDID-1", "--json", "--clear", "--submit", "--", "--leading-dash"]
+
+    let sw = build_ios_native_swipe_args("UDID-1", Point { x: 10, y: 500 }, Point { x: 10, y: 100 }, 250)
+    assert sw == ["swipe", "10", "500", "10", "100", "--ms", "250", "--device", "UDID-1", "--json"]
+
+    let pr = build_ios_native_press_args("UDID-1", "ArrowUp")
+    assert pr == ["press", "up", "--device", "UDID-1", "--json"]
+
+    let op = build_ios_native_open_args("UDID-1", "com.apple.Preferences")
+    assert op == ["open", "com.apple.Preferences", "--device", "UDID-1", "--json"]
+
+    let ss = build_ios_native_screenshot_args("UDID-1")
+    assert ss == ["screenshot", "--base64", "--json", "--device", "UDID-1"]
+}
+
+priv fn write_test_file_mode(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let af = std.sys.AtomicFile.create(path, mode)?
+    let err_opt: Option<std.sys.IoError> = try {
+        af.write_all(body)?
+        .None
+    } catch {
+        e => .Some(move e),
+    }
+    if err_opt is .Some(err) {
+        af.abort()
+        fail err
+    }
+    af.commit()?
+}
+
+test "discover_ios_native_helper fails closed on missing explicit BLOOD_PHONE_IOS_HELPER and discovers ~/.blood-phone/bin/phone" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let (pid, seq) = std.sys.Fs.temp_seed("blood-ios-helper-test")
+        let base = "/tmp/blood-phone-helper-test-$pid-$seq"
+        std.sys.Fs.create_dir_mode(base, 0o700)?
+        let bin_dir = std.path.join(std.path.join(base, ".blood-phone"), "bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let managed = std.path.join(bin_dir, "phone")
+        write_test_file_mode(managed, "#!/bin/sh\necho ok\n", 0o755)?
+
+        std.sys.Env.Test.set("HOME", base)
+        std.sys.Env.Test.set("PATH", "")
+
+        let found_managed = discover_ios_native_helper()?
+        assert found_managed == HelperDiscovery.Found { path: managed.clone(), explicit: false }
+
+        let custom_dir = std.path.join(base, "custom-helper-dir")
+        std.sys.Fs.make_dir_all(custom_dir)?
+        let custom_helper = std.path.join(custom_dir, "phone")
+        write_test_file_mode(custom_helper, "#!/bin/sh\necho custom\n", 0o755)?
+
+        std.sys.Env.Test.set("BLOOD_PHONE_HELPER_DIR", custom_dir)
+        let found_custom_dir = discover_ios_native_helper()?
+        assert found_custom_dir == HelperDiscovery.Found { path: custom_helper.clone(), explicit: false }
+
+        let empty_dir = std.path.join(base, "empty-helper-dir")
+        std.sys.Fs.make_dir_all(empty_dir)?
+        std.sys.Env.Test.set("BLOOD_PHONE_HELPER_DIR", empty_dir)
+        let fallback_managed = discover_ios_native_helper()?
+        assert fallback_managed == HelperDiscovery.Found { path: managed.clone(), explicit: false }
+
+        std.sys.Env.Test.set("BLOOD_PHONE_HELPER_DIR", custom_dir)
+        std.sys.Env.Test.set("BLOOD_PHONE_IOS_HELPER", std.path.join(base, "does-not-exist"))
+        let explicit_failed = false
+        try {
+            let _ = discover_ios_native_helper()?
+        } catch {
+            TransportError { message } => {
+                explicit_failed = message.contains("BLOOD_PHONE_IOS_HELPER")
+            }
+        }
+        assert explicit_failed
+
+        let non_exec = std.path.join(base, "not-exec")
+        write_test_file_mode(non_exec, "not executable", 0o644)?
+        std.sys.Env.Test.set("BLOOD_PHONE_IOS_HELPER", non_exec)
+        let non_exec_failed = false
+        try {
+            let _ = discover_ios_native_helper()?
+        } catch {
+            TransportError { message } => {
+                non_exec_failed = message.contains("BLOOD_PHONE_IOS_HELPER")
+            }
+        }
+        assert non_exec_failed
+
+        std.sys.Env.Test.set("BLOOD_PHONE_IOS_HELPER", managed)
+        let found_explicit = discover_ios_native_helper()?
+        assert found_explicit == HelperDiscovery.Found { path: managed.clone(), explicit: true }
+
+        let link_dir = std.path.join(base, "symlink-helper-dir")
+        std.sys.Fs.make_dir_all(link_dir)?
+        let link_helper = std.path.join(link_dir, "phone")
+        std.sys.Fs.symlink(managed, link_helper)?
+        std.sys.Env.Test.set("BLOOD_PHONE_IOS_HELPER", link_helper)
+        let found_symlink = discover_ios_native_helper()?
+        assert found_symlink == HelperDiscovery.Found { path: link_helper, explicit: true }
+
+        let broken_link = std.path.join(base, "broken-link")
+        std.sys.Fs.symlink(std.path.join(base, "missing-target"), broken_link)?
+        std.sys.Env.Test.set("BLOOD_PHONE_IOS_HELPER", broken_link)
+        let broken_failed = false
+        try {
+            let _ = discover_ios_native_helper()?
+        } catch {
+            TransportError { message } => {
+                broken_failed = message.contains("BLOOD_PHONE_IOS_HELPER")
+            }
+        }
+        assert broken_failed
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "smart default device selection handles mixed ready and non-ready Android iOS27 and WDA" {
+    let and_ok = AdbDevice {
+        serial: "emulator-5554",
+        state: AdbDeviceState.Device,
+        connection: AdbConnection.Emulator,
+    }
+    let and_unauth = AdbDevice {
+        serial: "R3CT123",
+        state: AdbDeviceState.Unauthorized,
+        connection: AdbConnection.Usb,
+    }
+    let ios_ready = IosNativeDevice {
+        id: "00008130-001A2B3C4D5E001E",
+        name: .Some("Alex iPhone"),
+        state: "ready",
+        transport: .Some("wifi"),
+        ios_version: .Some("27.2.1"),
+        ready: true,
+    }
+    let ios_old = IosNativeDevice {
+        id: "00008120-000102030405001E",
+        name: .Some("Old iPhone"),
+        state: "ios 26.6.2",
+        transport: .Some("usb"),
+        ios_version: .Some("26.6.2"),
+        ready: false,
+        recovery_hint: .Some("Run phone wda start"),
+    }
+    let wda = parse_loopback_wda_url("http://127.0.0.1:8100")?
+
+    let pick_ios = select_default_resolved_device(
+        [and_unauth.clone()],
+        .Some("/usr/local/bin/phone"),
+        [ios_ready.clone(), ios_old.clone()],
+        [],
+        .None,
+        .None,
+        .None,
+    )?
+    assert pick_ios == ResolvedDevice.IosNative { udid: "00008130-001A2B3C4D5E001E", helper_bin: "/usr/local/bin/phone" }
+
+    let pick_and = select_default_resolved_device(
+        [and_ok.clone()],
+        .Some("/usr/local/bin/phone"),
+        [ios_old.clone()],
+        [],
+        .None,
+        .None,
+        .None,
+    )?
+    assert pick_and == ResolvedDevice.Android { serial: "emulator-5554" }
+
+    let pick_wda = select_default_resolved_device(
+        [],
+        .Some("/usr/local/bin/phone"),
+        [ios_old.clone()],
+        [],
+        .Some(wda.clone()),
+        .Some("00008120-000102030405001E"),
+        .None,
+    )?
+    assert pick_wda == ResolvedDevice.IosWda { url: wda.clone() }
+
+    let dedup_native = select_default_resolved_device(
+        [],
+        .Some("/usr/local/bin/phone"),
+        [ios_ready.clone()],
+        [],
+        .Some(wda.clone()),
+        .Some("00008130001a2b3c4d5e001e"),
+        .None,
+    )?
+    assert dedup_native == ResolvedDevice.IosNative { udid: "00008130-001A2B3C4D5E001E", helper_bin: "/usr/local/bin/phone" }
+
+    let got_ambig = false
+    try {
+        let _ = select_default_resolved_device(
+            [and_ok.clone()],
+            .Some("/usr/local/bin/phone"),
+            [ios_ready],
+            [],
+            .None,
+            .None,
+            .None,
+        )?
+    } catch {
+        CliError { code, exit_code, .. } => {
+            got_ambig = code == "device_ambiguous" && exit_code == EXIT_BAD_REQUEST
+        }
+    }
+    assert got_ambig
+
+    let got_unavail_hint = false
+    try {
+        let _ = select_default_resolved_device(
+            [and_unauth],
+            .Some("/usr/local/bin/phone"),
+            [ios_old],
+            [],
+            .None,
+            .None,
+            .None,
+        )?
+    } catch {
+        CliError { code, detail, exit_code, .. } => {
+            got_unavail_hint = code == "device_unavailable" && exit_code == EXIT_RUNTIME_ERROR && detail.contains("Run phone wda start")
+        }
+    }
+    assert got_unavail_hint
+
+    let stale_err = "BLOOD_PHONE_IOS_HELPER points to \"/missing/phone\", which does not exist or is not an executable file"
+    let pick_and_with_stale_helper = select_default_resolved_device(
+        [and_ok],
+        .None,
+        [],
+        [],
+        .None,
+        .None,
+        .Some(stale_err.clone()),
+    )?
+    assert pick_and_with_stale_helper == ResolvedDevice.Android { serial: "emulator-5554" }
+
+    let pick_wda_with_stale_helper = select_default_resolved_device(
+        [],
+        .None,
+        [],
+        [],
+        .Some(wda.clone()),
+        .None,
+        .Some(stale_err.clone()),
+    )?
+    assert pick_wda_with_stale_helper == ResolvedDevice.IosWda { url: wda }
+
+    let got_stale_helper_err = false
+    try {
+        let _ = select_default_resolved_device(
+            [],
+            .None,
+            [],
+            [],
+            .None,
+            .None,
+            .Some(stale_err),
+        )?
+    } catch {
+        CliError { code, detail, exit_code, .. } => {
+            got_stale_helper_err = code == "ios_helper_error" && exit_code == EXIT_RUNTIME_ERROR && detail.contains("BLOOD_PHONE_IOS_HELPER")
+        }
+    }
+    assert got_stale_helper_err
+}
+
+test "session resume validates native iOS UDID case-insensitively and rejects WDA or Android mismatch" {
+    let native_sess = PersistedSession {
+        id: "s-ios-native",
+        platform: Platform.Ios,
+        device: "00008130-001A2B3C4D5E001E",
+        wda_url: .None,
+    }
+    validate_resume_target(native_sess, .Some("00008130001a2b3c4d5e001e"), .None, .None)?
+
+    let wda_mismatch = false
+    try {
+        validate_resume_target(native_sess, .None, .Some("http://127.0.0.1:8100"), .None)?
+    } catch {
+        SessionError { code, exit_code, .. } => {
+            wda_mismatch = code == "device_mismatch" && exit_code == 2
+        }
+    }
+    assert wda_mismatch
+
+    let other_udid = false
+    try {
+        validate_resume_target(native_sess, .Some("00008120-000102030405001E"), .None, .None)?
+    } catch {
+        SessionError { code, exit_code, .. } => {
+            other_udid = code == "device_mismatch" && exit_code == 2
+        }
+    }
+    assert other_udid
+}

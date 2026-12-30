@@ -23,6 +23,7 @@ use lusor_format::{app_id_for, Platform};
 use lusor_ios_native::webinspector::{parse_target_frame, wrap_target_message, TargetFrame};
 use lusor_ios_native::{
     same_udid, Button, ConnectOptions, DeviceConnection, DeviceEntry, DeviceSummary, DoctorReport,
+    RemoteDoctorReport, RemoteIosHost, RemotePairOutcome, RemotePairingRecord, RemotePairingStore,
     Session, SwipeOpts, WebInspectorClient, WebTarget, WifiEnableReport,
 };
 use serde::{Deserialize, Serialize};
@@ -35,9 +36,21 @@ use crate::device_aliases::{
 };
 use crate::output::decode_base64;
 
+/// Environment variable naming an explicit paired iOS 27+ `RemotePairing` host (`<ip-or-host>[:port]`).
+pub const IOS_HOST_ENV: &str = "PHONE_CLI_IOS_HOST";
+
 const DEFAULT_WDA_URL: &str = "http://127.0.0.1:8100";
 const WDA_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const WDA_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Screenshot routes tried in order on a `WebDriverAgent` base URL.
+///
+/// The Lusor iOS runner serves screenshots on `/vision/screenshot` and answers
+/// every route outside its allowlist with HTTP 403, while a stock
+/// `WebDriverAgent` reached through `--wda-url` serves `/screenshot`.
+const WDA_SCREENSHOT_PATHS: [&str; 2] = ["/vision/screenshot", "/screenshot"];
+const WDA_OPEN_URL_PRIMARY_PATH: &str = "/inputs/open_url";
+const WDA_OPEN_URL_FALLBACK_PATH: &str = "/url";
+const WDA_ALLOWLIST_ERROR_MARKER: &str = "outside the Lusor endpoint allowlist";
 const WEBINSPECTOR_TARGET_WAIT: Duration = Duration::from_secs(3);
 const WEBINSPECTOR_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const SAFARI_LAUNCH_SETTLE: Duration = Duration::from_millis(400);
@@ -283,6 +296,73 @@ pub fn map_ios_press_action(key: &str) -> Result<IosPressAction, String> {
     }
 }
 
+/// Parses and validates an `--ios-host` / `PHONE_CLI_IOS_HOST` target (`<ip-or-host>[:port]`).
+///
+/// Defaults the port to `49152` when omitted.
+///
+/// # Errors
+///
+/// Returns an error description when `raw` is malformed or contains invalid characters.
+pub fn parse_ios_host(raw: &str) -> Result<RemoteIosHost, String> {
+    lusor_ios_native::parse_remote_ios_host(raw).map_err(|e| e.message)
+}
+
+/// Resolves an iOS `RemotePairing` host from an explicit CLI/MCP value or `PHONE_CLI_IOS_HOST`.
+///
+/// # Errors
+///
+/// Returns an error description when the configured host value is invalid.
+pub fn resolve_ios_host(explicit: Option<&str>) -> Result<Option<RemoteIosHost>, String> {
+    if let Some(raw) = explicit {
+        return parse_ios_host(raw).map(Some);
+    }
+    if let Ok(env_val) = std::env::var(IOS_HOST_ENV) {
+        if !env_val.trim().is_empty() {
+            return parse_ios_host(&env_val).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Converts a saved [`RemotePairingRecord`] into [`IosDeviceInfo`].
+///
+/// When `active_endpoint` is `Some`, the record is marked ready for the targeted `--ios-host`.
+/// When `None`, the record is listed passively with an explicit `--ios-host` connect hint so it
+/// does not hijack implicit local device auto-selection.
+#[must_use]
+pub fn ios_device_from_remote_record(
+    record: &RemotePairingRecord,
+    active_endpoint: Option<&RemoteIosHost>,
+) -> IosDeviceInfo {
+    let ep_display = active_endpoint
+        .map(RemoteIosHost::normalized)
+        .or_else(|| record.endpoint().map(|ep| ep.normalized()));
+    let state = match &ep_display {
+        Some(ep) => format!("remote ({ep})"),
+        None => "remote (paired)".to_string(),
+    };
+    let (ready, recovery_hint) = if active_endpoint.is_some() {
+        (Some(true), None)
+    } else {
+        let hint = record.cli_host().map_or_else(
+            || format!("Connect with --device {} --ios-host <ip>", record.udid),
+            |host| format!("Connect with --ios-host {host}"),
+        );
+        (Some(false), Some(hint))
+    };
+    IosDeviceInfo {
+        id: record.udid.clone(),
+        name: record.name.clone().or_else(|| record.model.clone()),
+        model: record.model.clone(),
+        state,
+        transport: Some("remote-pairing".to_string()),
+        ios_version: None,
+        driver: "native".to_string(),
+        ready,
+        recovery_hint,
+    }
+}
+
 /// Converts a single [`lusor_ios_native::DeviceEntry`] into [`IosDeviceInfo`].
 #[must_use]
 pub fn ios_device_from_entry(entry: &DeviceEntry) -> IosDeviceInfo {
@@ -402,7 +482,7 @@ pub fn ios_doctor_from_report_for_os(report: &DoctorReport, is_macos: bool) -> I
             driver: "native".to_string(),
             detail: format!("built-in iOS 27+ driver active; {}", report.summary),
             fix: Some(
-                "Start usbmuxd (built-in on macOS; `usbmuxd` service on Linux; Apple Mobile Device Service on Windows), or pass --wda-url <url>."
+                "Start usbmuxd (built-in on macOS; `usbmuxd` service on Linux; Apple Mobile Device Service on Windows), pair over Wi-Fi or Tailscale with `phone devices pair-remote <host>` and `--ios-host <host>`, or pass --wda-url <url>."
                     .to_string(),
             ),
         };
@@ -414,10 +494,10 @@ pub fn ios_doctor_from_report_for_os(report: &DoctorReport, is_macos: bool) -> I
             driver: "native".to_string(),
             detail: format!("built-in iOS 27+ driver active; {}", report.summary),
             fix: Some(if is_macos {
-                "Connect an iOS 27+ iPhone over USB, Wi-Fi, or Tailscale, run `phone wda start` (iOS 26) or `phone wda start --simulator` (booted iOS Simulator), or pass --wda-url <url>."
+                "Connect an iOS 27+ iPhone over USB or Wi-Fi, pair over Wi-Fi/Tailscale with `phone devices pair-remote <host>` and `--ios-host <host>`, run `phone wda start` (iOS 26) or `phone wda start --simulator`, or pass --wda-url <url>."
                     .to_string()
             } else {
-                "Connect an iOS 27+ iPhone over USB, Wi-Fi, or Tailscale, or pass --wda-url <url>."
+                "Connect an iOS 27+ iPhone over USB or Wi-Fi, pair over Wi-Fi/Tailscale with `phone devices pair-remote <host>` and `--ios-host <host>`, or pass --wda-url <url>."
                     .to_string()
             }),
         };
@@ -610,6 +690,7 @@ pub fn extract_webinspector_eval_value(message: &Value) -> Result<Value, String>
 
 struct ActiveNativeSession {
     requested_udid: Option<String>,
+    remote_host: Option<RemoteIosHost>,
     session: Session,
     webinspector: Option<WebInspectorClient>,
 }
@@ -675,9 +756,74 @@ impl InProcessIosNativeDriver {
         point: Point,
         duration_ms: u32,
     ) -> Result<(), String> {
-        let session = ensure_native_session(&self.rt, &mut self.session, device)?;
+        self.long_press_on(device, None, point, duration_ms)
+    }
+
+    /// Long-presses a screen coordinate in points, optionally targeting an explicit `RemotePairing` host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description on connect or HID failure.
+    pub fn long_press_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        point: Point,
+        duration_ms: u32,
+    ) -> Result<(), String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
         self.rt
             .block_on(session.long_press(f64::from(point.x), f64::from(point.y), duration_ms))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Lists installed apps (bundle identifiers and display names) on the connected iOS 27+ device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description on connect or service query failure.
+    pub fn list_installed_apps_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+    ) -> Result<Vec<lusor_ios_native::InstalledApp>, String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        self.rt
+            .block_on(session.list_installed_apps())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Returns `true` when `bundle_id` is installed on the connected iOS 27+ device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description on connect or service query failure.
+    pub fn is_app_installed_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        bundle_id: &str,
+    ) -> Result<bool, String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        self.rt
+            .block_on(session.is_app_installed(bundle_id))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Uninstalls `bundle_id` on the connected iOS 27+ device via `installation_proxy` / `CoreDevice`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description on connect or uninstall failure.
+    pub fn uninstall_app_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        bundle_id: &str,
+    ) -> Result<(), String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        self.rt
+            .block_on(session.uninstall_app(bundle_id))
             .map_err(|e| e.to_string())
     }
 
@@ -691,7 +837,20 @@ impl InProcessIosNativeDriver {
         &mut self,
         device: Option<&str>,
     ) -> Result<Arc<LiveWebInspectorTransport>, String> {
-        let active = ensure_active_session(&self.rt, &mut self.session, device)?;
+        self.open_webinspector_transport_on(device, None)
+    }
+
+    /// Opens or reuses the live `WebInspector` RSD client, optionally over `RemotePairing`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if connecting to the iPhone or `WebInspector` fails.
+    pub fn open_webinspector_transport_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+    ) -> Result<Arc<LiveWebInspectorTransport>, String> {
+        let active = ensure_active_session(&self.rt, &mut self.session, device, ios_host)?;
         let udid = active.session.phone.udid.clone();
         let client = self
             .rt
@@ -702,6 +861,74 @@ impl InProcessIosNativeDriver {
             client,
             udid,
         )))
+    }
+
+    /// Runs explicit user-approved `RemotePairing` setup over Wi-Fi or Tailscale.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`lusor_ios_native::Error`] when pairing fails.
+    pub fn pair_remote<F>(
+        &self,
+        endpoint: &RemoteIosHost,
+        expected_udid: Option<&str>,
+        store: &RemotePairingStore,
+        on_wait_user: impl Fn(&str) + Send + Sync + 'static,
+        on_pin_prompt: F,
+    ) -> Result<RemotePairOutcome, lusor_ios_native::Error>
+    where
+        F: Fn() -> Result<String, lusor_ios_native::Error> + Send + Sync + 'static,
+    {
+        self.rt.block_on(lusor_ios_native::pair_remote(
+            endpoint,
+            expected_udid,
+            store,
+            on_wait_user,
+            move || {
+                let res = on_pin_prompt();
+                async move { res }
+            },
+        ))
+    }
+
+    /// Runs explicit user-approved USB-seeded `RemotePairing` setup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`lusor_ios_native::Error`] when USB seeding fails.
+    pub fn seed_remote_pairing_usb<F>(
+        &self,
+        udid: Option<&str>,
+        host_hint: Option<&RemoteIosHost>,
+        store: &RemotePairingStore,
+        on_wait_user: impl Fn(&str) + Send + Sync + 'static,
+        on_pin_prompt: F,
+    ) -> Result<RemotePairOutcome, lusor_ios_native::Error>
+    where
+        F: Fn() -> Result<String, lusor_ios_native::Error> + Send + Sync + 'static,
+    {
+        self.rt.block_on(lusor_ios_native::seed_remote_pairing_usb(
+            udid,
+            host_hint,
+            store,
+            on_wait_user,
+            move || {
+                let res = on_pin_prompt();
+                async move { res }
+            },
+        ))
+    }
+
+    /// Probes readiness of an explicitly targeted `RemotePairing` iOS host without auto-pairing.
+    #[must_use]
+    pub fn doctor_remote(
+        &self,
+        endpoint: &RemoteIosHost,
+        udid: Option<&str>,
+        store: &RemotePairingStore,
+    ) -> RemoteDoctorReport {
+        self.rt
+            .block_on(lusor_ios_native::doctor_remote(endpoint, udid, store))
     }
 }
 
@@ -1097,9 +1324,10 @@ fn ensure_active_session<'a>(
     rt: &tokio::runtime::Runtime,
     slot: &'a mut Option<ActiveNativeSession>,
     device: Option<&str>,
+    ios_host: Option<&RemoteIosHost>,
 ) -> Result<&'a mut ActiveNativeSession, String> {
     let reuse = slot.as_ref().is_some_and(|active| {
-        if !active.session.tunnel_alive() {
+        if !active.session.tunnel_alive() || active.remote_host.as_ref() != ios_host {
             return false;
         }
         match device {
@@ -1119,13 +1347,28 @@ fn ensure_active_session<'a>(
             rt.block_on(old.close_all());
         }
         let mut opts = ConnectOptions::system();
-        opts.udid = device.map(ToString::to_string);
+        if let Some(host) = ios_host {
+            let store = RemotePairingStore::from_env();
+            let record = store
+                .resolve_for_endpoint(host, device)
+                .map_err(|e| e.to_string())?;
+            let opener =
+                lusor_ios_native::remote_net_opener(host.clone(), Some(record.udid.clone()), store)
+                    .map_err(|e| e.to_string())?;
+            opts.udid = Some(record.udid);
+            opts.network = Some(opener);
+        } else {
+            opts.udid = device.map(ToString::to_string);
+        }
         let session = rt
             .block_on(lusor_ios_native::connect(opts))
             .map_err(|e| e.to_string())?;
-        maybe_auto_enable_ios_wifi(rt, &session.phone.udid);
+        if ios_host.is_none() {
+            maybe_auto_enable_ios_wifi(rt, &session.phone.udid);
+        }
         *slot = Some(ActiveNativeSession {
             requested_udid: device.map(ToString::to_string),
+            remote_host: ios_host.cloned(),
             session,
             webinspector: None,
         });
@@ -1139,8 +1382,9 @@ fn ensure_native_session<'a>(
     rt: &tokio::runtime::Runtime,
     slot: &'a mut Option<ActiveNativeSession>,
     device: Option<&str>,
+    ios_host: Option<&RemoteIosHost>,
 ) -> Result<&'a mut Session, String> {
-    ensure_active_session(rt, slot, device).map(|active| &mut active.session)
+    ensure_active_session(rt, slot, device, ios_host).map(|active| &mut active.session)
 }
 
 impl InProcessIosNativeDriver {
@@ -1167,6 +1411,139 @@ impl InProcessIosNativeDriver {
         self.rt
             .block_on(lusor_ios_native::enable_wifi_connections(udid))
     }
+
+    fn snapshot_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+    ) -> Result<RawScreen, String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        let raw = self
+            .rt
+            .block_on(session.snapshot(false, None))
+            .map_err(|e| e.to_string())?;
+        let (w, h) = session.active_screen_points();
+        let fallback_size = points_to_screen_size(w, h);
+        let _guard = self.rt.enter();
+        let front_bundle = session
+            .front_reader()
+            .front_app()
+            .ok()
+            .flatten()
+            .map(|app| app.bundle_id);
+        parse_native_snapshot_json(&raw, fallback_size, front_bundle.as_deref())
+    }
+
+    fn tap_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        point: Point,
+    ) -> Result<(), String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        self.rt
+            .block_on(session.tap(f64::from(point.x), f64::from(point.y)))
+            .map_err(|e| e.to_string())
+    }
+
+    fn type_text_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        text: &str,
+        clear: bool,
+    ) -> Result<(), String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        self.rt
+            .block_on(session.type_text(text, clear, None))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn swipe_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        start: Point,
+        end: Point,
+        duration_ms: u32,
+    ) -> Result<(), String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        let opts = SwipeOpts {
+            duration_ms: Some(f64::from(duration_ms)),
+            ..SwipeOpts::default()
+        };
+        self.rt
+            .block_on(session.swipe(
+                f64::from(start.x),
+                f64::from(start.y),
+                f64::from(end.x),
+                f64::from(end.y),
+                opts,
+            ))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn press_key_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        key: &str,
+    ) -> Result<(), String> {
+        let action = map_ios_press_action(key)?;
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        match action {
+            IosPressAction::Button(button) => self
+                .rt
+                .block_on(session.press_button(button))
+                .map_err(|e| e.to_string()),
+            IosPressAction::Key(name) => self
+                .rt
+                .block_on(session.press_key(name))
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn open_app_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        app_or_url: &str,
+    ) -> Result<(), String> {
+        let resolved = resolve_ios_app_target(app_or_url);
+        let active = ensure_active_session(&self.rt, &mut self.session, device, ios_host)?;
+        if is_url_target(&resolved) {
+            return self.rt.block_on(open_ios_url(active, &resolved));
+        }
+        self.rt
+            .block_on(active.session.open_app(&resolved))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn screenshot_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+    ) -> Result<Vec<u8>, String> {
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        self.rt
+            .block_on(session.screenshot())
+            .map_err(|e| e.to_string())
+    }
+
+    fn cdp_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        request: &IosCdpRequest,
+    ) -> Result<Value, String> {
+        let active = ensure_active_session(&self.rt, &mut self.session, device, ios_host)?;
+        self.rt
+            .block_on(run_native_webinspector_cdp(active, request))
+    }
 }
 
 impl IosNativeBackend for InProcessIosNativeDriver {
@@ -1188,36 +1565,15 @@ impl IosNativeBackend for InProcessIosNativeDriver {
     }
 
     fn snapshot(&mut self, device: Option<&str>) -> Result<RawScreen, String> {
-        let session = ensure_native_session(&self.rt, &mut self.session, device)?;
-        let raw = self
-            .rt
-            .block_on(session.snapshot(false, None))
-            .map_err(|e| e.to_string())?;
-        let (w, h) = session.phone.points();
-        let fallback_size = points_to_screen_size(w, h);
-        let _guard = self.rt.enter();
-        let front_bundle = session
-            .front_reader()
-            .front_app()
-            .ok()
-            .flatten()
-            .map(|app| app.bundle_id);
-        parse_native_snapshot_json(&raw, fallback_size, front_bundle.as_deref())
+        self.snapshot_on(device, None)
     }
 
     fn tap(&mut self, device: Option<&str>, point: Point) -> Result<(), String> {
-        let session = ensure_native_session(&self.rt, &mut self.session, device)?;
-        self.rt
-            .block_on(session.tap(f64::from(point.x), f64::from(point.y)))
-            .map_err(|e| e.to_string())
+        self.tap_on(device, None, point)
     }
 
     fn type_text(&mut self, device: Option<&str>, text: &str, clear: bool) -> Result<(), String> {
-        let session = ensure_native_session(&self.rt, &mut self.session, device)?;
-        self.rt
-            .block_on(session.type_text(text, clear, None))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.type_text_on(device, None, text, clear)
     }
 
     fn swipe(
@@ -1227,62 +1583,23 @@ impl IosNativeBackend for InProcessIosNativeDriver {
         end: Point,
         duration_ms: u32,
     ) -> Result<(), String> {
-        let session = ensure_native_session(&self.rt, &mut self.session, device)?;
-        let opts = SwipeOpts {
-            duration_ms: Some(f64::from(duration_ms)),
-            ..SwipeOpts::default()
-        };
-        self.rt
-            .block_on(session.swipe(
-                f64::from(start.x),
-                f64::from(start.y),
-                f64::from(end.x),
-                f64::from(end.y),
-                opts,
-            ))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.swipe_on(device, None, start, end, duration_ms)
     }
 
     fn press_key(&mut self, device: Option<&str>, key: &str) -> Result<(), String> {
-        let action = map_ios_press_action(key)?;
-        let session = ensure_native_session(&self.rt, &mut self.session, device)?;
-        match action {
-            IosPressAction::Button(button) => self
-                .rt
-                .block_on(session.press_button(button))
-                .map_err(|e| e.to_string()),
-            IosPressAction::Key(name) => self
-                .rt
-                .block_on(session.press_key(name))
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-        }
+        self.press_key_on(device, None, key)
     }
 
     fn open_app(&mut self, device: Option<&str>, app_or_url: &str) -> Result<(), String> {
-        let resolved = resolve_ios_app_target(app_or_url);
-        let active = ensure_active_session(&self.rt, &mut self.session, device)?;
-        if is_url_target(&resolved) {
-            return self.rt.block_on(open_ios_url(active, &resolved));
-        }
-        self.rt
-            .block_on(active.session.open_app(&resolved))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.open_app_on(device, None, app_or_url)
     }
 
     fn screenshot(&mut self, device: Option<&str>) -> Result<Vec<u8>, String> {
-        let session = ensure_native_session(&self.rt, &mut self.session, device)?;
-        self.rt
-            .block_on(session.screenshot())
-            .map_err(|e| e.to_string())
+        self.screenshot_on(device, None)
     }
 
     fn cdp(&mut self, device: Option<&str>, request: &IosCdpRequest) -> Result<Value, String> {
-        let active = ensure_active_session(&self.rt, &mut self.session, device)?;
-        self.rt
-            .block_on(run_native_webinspector_cdp(active, request))
+        self.cdp_on(device, None, request)
     }
 }
 
@@ -1622,15 +1939,25 @@ impl Drop for IosNativeSessionScope {
 #[derive(Debug)]
 pub enum NativeIosDriver {
     /// Built-in in-process `lusor-ios-native` driver (owned by a single CLI invocation).
-    InProcess(Box<InProcessIosNativeDriver>),
+    InProcess {
+        /// Underlying Tokio-backed native iOS driver.
+        driver: Box<InProcessIosNativeDriver>,
+        /// Optional explicit `RemotePairing` network host (`--ios-host`).
+        ios_host: Option<RemoteIosHost>,
+    },
     /// Scoped shared in-process `lusor-ios-native` driver (reused across `phone mcp` calls).
-    SharedInProcess(Rc<RefCell<InProcessIosNativeDriver>>),
+    SharedInProcess {
+        /// Shared scoped native iOS driver.
+        driver: Rc<RefCell<InProcessIosNativeDriver>>,
+        /// Optional explicit `RemotePairing` network host (`--ios-host`).
+        ios_host: Option<RemoteIosHost>,
+    },
     /// External driver binary configured via `PHONE_IOS_DRIVER_BIN`.
     External(ExternalIosDriver),
 }
 
 impl NativeIosDriver {
-    /// Resolves the active native iOS driver.
+    /// Resolves the active native iOS driver without a `RemotePairing` host override.
     ///
     /// Uses `PHONE_IOS_DRIVER_BIN` when set to an existing file, reuses the active
     /// [`IosNativeSessionScope`] driver when inside `phone mcp`, and defaults to a fresh
@@ -1640,19 +1967,36 @@ impl NativeIosDriver {
     ///
     /// Returns an error if the built-in driver runtime fails to initialize.
     pub fn discover() -> Result<Self, String> {
-        if let Some(ext) = ExternalIosDriver::from_env() {
-            return Ok(Self::External(ext));
+        Self::discover_with_ios_host(None)
+    }
+
+    /// Resolves the active native iOS driver, optionally bound to an explicit `RemotePairing` host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the built-in driver runtime fails to initialize.
+    pub fn discover_with_ios_host(ios_host: Option<RemoteIosHost>) -> Result<Self, String> {
+        if ios_host.is_none() {
+            if let Some(ext) = ExternalIosDriver::from_env() {
+                return Ok(Self::External(ext));
+            }
         }
         if let Some(shared) = SCOPED_IOS_DRIVER.with(|slot| slot.borrow().clone()) {
-            return Ok(Self::SharedInProcess(shared));
+            return Ok(Self::SharedInProcess {
+                driver: shared,
+                ios_host,
+            });
         }
-        InProcessIosNativeDriver::new().map(|driver| Self::InProcess(Box::new(driver)))
+        InProcessIosNativeDriver::new().map(|driver| Self::InProcess {
+            driver: Box::new(driver),
+            ios_host,
+        })
     }
 
     /// Returns `true` when this driver is backed by an active [`IosNativeSessionScope`].
     #[must_use]
     pub const fn is_scoped_shared(&self) -> bool {
-        matches!(self, Self::SharedInProcess(_))
+        matches!(self, Self::SharedInProcess { .. })
     }
 
     /// Lists raw `usbmuxd` entries without lockdown metadata probes on in-process drivers.
@@ -1662,8 +2006,10 @@ impl NativeIosDriver {
     /// Returns an error description when device discovery fails.
     pub fn list_devices_fast(&self) -> Result<Vec<IosDeviceInfo>, String> {
         match self {
-            Self::InProcess(d) => d.list_devices_fast(),
-            Self::SharedInProcess(shared) => borrow_shared_driver(shared)?.list_devices_fast(),
+            Self::InProcess { driver, .. } => driver.list_devices_fast(),
+            Self::SharedInProcess { driver, .. } => {
+                borrow_shared_driver(driver)?.list_devices_fast()
+            }
             Self::External(d) => d.list_devices(),
         }
     }
@@ -1675,8 +2021,10 @@ impl NativeIosDriver {
     /// Returns a structured `(code, message)` error if the driver is external or lockdown fails.
     pub fn enable_wifi(&self, udid: &str) -> Result<WifiEnableReport, (&'static str, String)> {
         match self {
-            Self::InProcess(d) => d.enable_wifi(udid).map_err(|e| (e.code, e.message)),
-            Self::SharedInProcess(shared) => borrow_shared_driver(shared)
+            Self::InProcess { driver, .. } => {
+                driver.enable_wifi(udid).map_err(|e| (e.code, e.message))
+            }
+            Self::SharedInProcess { driver, .. } => borrow_shared_driver(driver)
                 .map_err(|msg| ("ios_driver", msg))?
                 .enable_wifi(udid)
                 .map_err(|e| (e.code, e.message)),
@@ -1685,6 +2033,92 @@ impl NativeIosDriver {
                 "external iOS driver does not support built-in Wi-Fi lockdown enablement"
                     .to_string(),
             )),
+        }
+    }
+
+    /// Long-presses a screen coordinate in points on in-process drivers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver is external or HID fails.
+    pub fn long_press(
+        &mut self,
+        device: Option<&str>,
+        point: Point,
+        duration_ms: u32,
+    ) -> Result<(), String> {
+        match self {
+            Self::InProcess { driver, ios_host } => {
+                driver.long_press_on(device, ios_host.as_ref(), point, duration_ms)
+            }
+            Self::SharedInProcess { driver, ios_host } => borrow_shared_driver(driver)?
+                .long_press_on(device, ios_host.as_ref(), point, duration_ms),
+            Self::External(_) => {
+                Err("external iOS driver does not support built-in native long-press".to_string())
+            }
+        }
+    }
+
+    /// Lists installed apps on in-process iOS 27+ drivers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver is external or the query fails.
+    pub fn list_installed_apps(
+        &mut self,
+        device: Option<&str>,
+    ) -> Result<Vec<lusor_ios_native::InstalledApp>, String> {
+        match self {
+            Self::InProcess { driver, ios_host } => {
+                driver.list_installed_apps_on(device, ios_host.as_ref())
+            }
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.list_installed_apps_on(device, ios_host.as_ref())
+            }
+            Self::External(_) => Err(
+                "external iOS driver does not support built-in installed-app listing".to_string(),
+            ),
+        }
+    }
+
+    /// Checks whether `bundle_id` is installed on in-process iOS 27+ drivers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver is external or the query fails.
+    pub fn is_app_installed(
+        &mut self,
+        device: Option<&str>,
+        bundle_id: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::InProcess { driver, ios_host } => {
+                driver.is_app_installed_on(device, ios_host.as_ref(), bundle_id)
+            }
+            Self::SharedInProcess { driver, ios_host } => borrow_shared_driver(driver)?
+                .is_app_installed_on(device, ios_host.as_ref(), bundle_id),
+            Self::External(_) => Err(
+                "external iOS driver does not support built-in installed-app lookup".to_string(),
+            ),
+        }
+    }
+
+    /// Uninstalls `bundle_id` directly on in-process iOS 27+ drivers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver is external or uninstallation fails.
+    pub fn uninstall_app(&mut self, device: Option<&str>, bundle_id: &str) -> Result<(), String> {
+        match self {
+            Self::InProcess { driver, ios_host } => {
+                driver.uninstall_app_on(device, ios_host.as_ref(), bundle_id)
+            }
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.uninstall_app_on(device, ios_host.as_ref(), bundle_id)
+            }
+            Self::External(_) => {
+                Err("external iOS driver does not support built-in app uninstallation".to_string())
+            }
         }
     }
 
@@ -1698,10 +2132,11 @@ impl NativeIosDriver {
         device: Option<&str>,
     ) -> Result<Arc<LiveWebInspectorTransport>, String> {
         match self {
-            Self::InProcess(d) => d.open_webinspector_transport(device),
-            Self::SharedInProcess(shared) => {
-                borrow_shared_driver(shared)?.open_webinspector_transport(device)
+            Self::InProcess { driver, ios_host } => {
+                driver.open_webinspector_transport_on(device, ios_host.as_ref())
             }
+            Self::SharedInProcess { driver, ios_host } => borrow_shared_driver(driver)?
+                .open_webinspector_transport_on(device, ios_host.as_ref()),
             Self::External(_) => Err(
                 "external iOS driver does not support the built-in loopback WebInspector bridge"
                     .to_string(),
@@ -1721,16 +2156,16 @@ fn borrow_shared_driver(
 impl IosNativeBackend for NativeIosDriver {
     fn list_devices(&self) -> Result<Vec<IosDeviceInfo>, String> {
         match self {
-            Self::InProcess(d) => d.list_devices(),
-            Self::SharedInProcess(shared) => borrow_shared_driver(shared)?.list_devices(),
+            Self::InProcess { driver, .. } => driver.list_devices(),
+            Self::SharedInProcess { driver, .. } => borrow_shared_driver(driver)?.list_devices(),
             Self::External(d) => d.list_devices(),
         }
     }
 
     fn doctor(&self) -> IosDoctorStatus {
         match self {
-            Self::InProcess(d) => d.doctor(),
-            Self::SharedInProcess(shared) => match borrow_shared_driver(shared) {
+            Self::InProcess { driver, .. } => driver.doctor(),
+            Self::SharedInProcess { driver, .. } => match borrow_shared_driver(driver) {
                 Ok(d) => d.doctor(),
                 Err(msg) => IosDoctorStatus {
                     ok: false,
@@ -1745,8 +2180,8 @@ impl IosNativeBackend for NativeIosDriver {
 
     fn doctor_for(&self, device: Option<&str>) -> IosDoctorStatus {
         match self {
-            Self::InProcess(d) => d.doctor_for(device),
-            Self::SharedInProcess(shared) => match borrow_shared_driver(shared) {
+            Self::InProcess { driver, .. } => driver.doctor_for(device),
+            Self::SharedInProcess { driver, .. } => match borrow_shared_driver(driver) {
                 Ok(d) => d.doctor_for(device),
                 Err(msg) => IosDoctorStatus {
                     ok: false,
@@ -1761,25 +2196,31 @@ impl IosNativeBackend for NativeIosDriver {
 
     fn snapshot(&mut self, device: Option<&str>) -> Result<RawScreen, String> {
         match self {
-            Self::InProcess(d) => d.snapshot(device),
-            Self::SharedInProcess(shared) => borrow_shared_driver(shared)?.snapshot(device),
+            Self::InProcess { driver, ios_host } => driver.snapshot_on(device, ios_host.as_ref()),
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.snapshot_on(device, ios_host.as_ref())
+            }
             Self::External(d) => d.snapshot(device),
         }
     }
 
     fn tap(&mut self, device: Option<&str>, point: Point) -> Result<(), String> {
         match self {
-            Self::InProcess(d) => d.tap(device, point),
-            Self::SharedInProcess(shared) => borrow_shared_driver(shared)?.tap(device, point),
+            Self::InProcess { driver, ios_host } => driver.tap_on(device, ios_host.as_ref(), point),
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.tap_on(device, ios_host.as_ref(), point)
+            }
             Self::External(d) => d.tap(device, point),
         }
     }
 
     fn type_text(&mut self, device: Option<&str>, text: &str, clear: bool) -> Result<(), String> {
         match self {
-            Self::InProcess(d) => d.type_text(device, text, clear),
-            Self::SharedInProcess(shared) => {
-                borrow_shared_driver(shared)?.type_text(device, text, clear)
+            Self::InProcess { driver, ios_host } => {
+                driver.type_text_on(device, ios_host.as_ref(), text, clear)
+            }
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.type_text_on(device, ios_host.as_ref(), text, clear)
             }
             Self::External(d) => d.type_text(device, text, clear),
         }
@@ -1793,27 +2234,39 @@ impl IosNativeBackend for NativeIosDriver {
         duration_ms: u32,
     ) -> Result<(), String> {
         match self {
-            Self::InProcess(d) => d.swipe(device, start, end, duration_ms),
-            Self::SharedInProcess(shared) => {
-                borrow_shared_driver(shared)?.swipe(device, start, end, duration_ms)
+            Self::InProcess { driver, ios_host } => {
+                driver.swipe_on(device, ios_host.as_ref(), start, end, duration_ms)
             }
+            Self::SharedInProcess { driver, ios_host } => borrow_shared_driver(driver)?.swipe_on(
+                device,
+                ios_host.as_ref(),
+                start,
+                end,
+                duration_ms,
+            ),
             Self::External(d) => d.swipe(device, start, end, duration_ms),
         }
     }
 
     fn press_key(&mut self, device: Option<&str>, key: &str) -> Result<(), String> {
         match self {
-            Self::InProcess(d) => d.press_key(device, key),
-            Self::SharedInProcess(shared) => borrow_shared_driver(shared)?.press_key(device, key),
+            Self::InProcess { driver, ios_host } => {
+                driver.press_key_on(device, ios_host.as_ref(), key)
+            }
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.press_key_on(device, ios_host.as_ref(), key)
+            }
             Self::External(d) => d.press_key(device, key),
         }
     }
 
     fn open_app(&mut self, device: Option<&str>, app_or_url: &str) -> Result<(), String> {
         match self {
-            Self::InProcess(d) => d.open_app(device, app_or_url),
-            Self::SharedInProcess(shared) => {
-                borrow_shared_driver(shared)?.open_app(device, app_or_url)
+            Self::InProcess { driver, ios_host } => {
+                driver.open_app_on(device, ios_host.as_ref(), app_or_url)
+            }
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.open_app_on(device, ios_host.as_ref(), app_or_url)
             }
             Self::External(d) => d.open_app(device, app_or_url),
         }
@@ -1821,16 +2274,22 @@ impl IosNativeBackend for NativeIosDriver {
 
     fn screenshot(&mut self, device: Option<&str>) -> Result<Vec<u8>, String> {
         match self {
-            Self::InProcess(d) => d.screenshot(device),
-            Self::SharedInProcess(shared) => borrow_shared_driver(shared)?.screenshot(device),
+            Self::InProcess { driver, ios_host } => driver.screenshot_on(device, ios_host.as_ref()),
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.screenshot_on(device, ios_host.as_ref())
+            }
             Self::External(d) => d.screenshot(device),
         }
     }
 
     fn cdp(&mut self, device: Option<&str>, request: &IosCdpRequest) -> Result<Value, String> {
         match self {
-            Self::InProcess(d) => d.cdp(device, request),
-            Self::SharedInProcess(shared) => borrow_shared_driver(shared)?.cdp(device, request),
+            Self::InProcess { driver, ios_host } => {
+                driver.cdp_on(device, ios_host.as_ref(), request)
+            }
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.cdp_on(device, ios_host.as_ref(), request)
+            }
             Self::External(d) => d.cdp(device, request),
         }
     }
@@ -2365,22 +2824,7 @@ impl IosNativeBackend for WdaIosAdapter {
     fn open_app(&mut self, _device: Option<&str>, app_or_url: &str) -> Result<(), String> {
         let resolved = resolve_ios_app_target(app_or_url);
         if is_url_target(&resolved) {
-            let agent = ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .timeout_global(Some(WDA_SCREENSHOT_TIMEOUT))
-                .build()
-                .new_agent();
-            let endpoint = format!("{}/url", self.url.trim_end_matches('/'));
-            let mut resp = agent
-                .post(&endpoint)
-                .send_json(json!({ "url": resolved }))
-                .map_err(|e| format!("WDA open URL failed: {e}"))?;
-            let status = resp.status().as_u16();
-            if !(200..300).contains(&status) {
-                let body = resp.body_mut().read_to_string().unwrap_or_default();
-                return Err(format!("WDA open URL returned HTTP {status}: {body}"));
-            }
-            return Ok(());
+            return wda_open_url_over_http(&self.url, &resolved);
         }
         self.client
             .launch_app(&resolved)
@@ -2389,42 +2833,7 @@ impl IosNativeBackend for WdaIosAdapter {
     }
 
     fn screenshot(&mut self, _device: Option<&str>) -> Result<Vec<u8>, String> {
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(WDA_SCREENSHOT_TIMEOUT))
-            .build()
-            .new_agent();
-        let endpoint = format!("{}/screenshot", self.url.trim_end_matches('/'));
-        let mut resp = agent
-            .get(&endpoint)
-            .call()
-            .map_err(|e| format!("WDA screenshot failed: {e}"))?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(format!("WDA screenshot returned HTTP {status}: {body}"));
-        }
-        let is_png = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.to_ascii_lowercase().contains("image/png"));
-        let raw = resp
-            .body_mut()
-            .read_to_vec()
-            .map_err(|e| format!("failed to read WDA screenshot body: {e}"))?;
-        if is_png || raw.starts_with(&[0x89, b'P', b'N', b'G']) {
-            return Ok(raw);
-        }
-        let parsed: Value = serde_json::from_slice(&raw)
-            .map_err(|e| format!("invalid WDA screenshot JSON: {e}"))?;
-        let b64 = parsed
-            .get("value")
-            .or_else(|| parsed.get("screenshot"))
-            .or_else(|| parsed.get("data"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| "WDA screenshot JSON missing base64 value".to_string())?;
-        decode_base64(b64.strip_prefix("data:image/png;base64,").unwrap_or(b64))
+        wda_screenshot_over_http(&self.url)
     }
 
     fn cdp(&mut self, _device: Option<&str>, _request: &IosCdpRequest) -> Result<Value, String> {
@@ -2435,10 +2844,521 @@ impl IosNativeBackend for WdaIosAdapter {
     }
 }
 
+fn wda_http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(WDA_SCREENSHOT_TIMEOUT))
+        .build()
+        .new_agent()
+}
+
+fn wda_is_missing_open_url_route(status: u16, body: &str) -> bool {
+    matches!(status, 404 | 405 | 501)
+        || (status == 403 && body.contains(WDA_ALLOWLIST_ERROR_MARKER))
+}
+
+/// Opens a URL on a `WebDriverAgent` base URL.
+///
+/// Tries `POST /inputs/open_url` first for Lusor's allowlisted iOS runner and
+/// falls back to stock `POST /url` only when `/inputs/open_url` reports a
+/// missing or unallowlisted route.
+fn wda_open_url_over_http(base_url: &str, url: &str) -> Result<(), String> {
+    let agent = wda_http_agent();
+    let base = base_url.trim_end_matches('/');
+    let primary_endpoint = format!("{base}{WDA_OPEN_URL_PRIMARY_PATH}");
+    let mut resp = agent
+        .post(&primary_endpoint)
+        .send_json(json!({ "url": url }))
+        .map_err(|e| format!("WDA open URL failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    if !wda_is_missing_open_url_route(status, &body) {
+        return Err(format!("WDA open URL returned HTTP {status}: {body}"));
+    }
+
+    let fallback_endpoint = format!("{base}{WDA_OPEN_URL_FALLBACK_PATH}");
+    let mut fallback_resp = agent
+        .post(&fallback_endpoint)
+        .send_json(json!({ "url": url }))
+        .map_err(|e| format!("WDA open URL failed: {e}"))?;
+    let fallback_status = fallback_resp.status().as_u16();
+    if !(200..300).contains(&fallback_status) {
+        let fallback_body = fallback_resp
+            .body_mut()
+            .read_to_string()
+            .unwrap_or_default();
+        return Err(format!(
+            "WDA open URL returned HTTP {fallback_status}: {fallback_body}"
+        ));
+    }
+    Ok(())
+}
+
+/// Fetches a screenshot from a `WebDriverAgent` base URL.
+///
+/// Tries each route in [`WDA_SCREENSHOT_PATHS`] in order and returns the first
+/// one that yields PNG bytes, so a Lusor runner and a stock `WebDriverAgent`
+/// both work behind the same `--wda-url`.
+fn wda_screenshot_over_http(base_url: &str) -> Result<Vec<u8>, String> {
+    let agent = wda_http_agent();
+    let base = base_url.trim_end_matches('/');
+    let mut last_err = None;
+    for path in WDA_SCREENSHOT_PATHS {
+        match fetch_wda_screenshot(&agent, &format!("{base}{path}")) {
+            Ok(png) => return Ok(png),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "WDA screenshot returned no route".to_string()))
+}
+
+/// Fetches one screenshot route and decodes a raw PNG or a base64 JSON body.
+fn fetch_wda_screenshot(agent: &ureq::Agent, endpoint: &str) -> Result<Vec<u8>, String> {
+    let mut resp = agent
+        .get(endpoint)
+        .call()
+        .map_err(|e| format!("WDA screenshot failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        return Err(format!("WDA screenshot returned HTTP {status}: {body}"));
+    }
+    let is_png = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("image/png"));
+    let raw = resp
+        .body_mut()
+        .read_to_vec()
+        .map_err(|e| format!("failed to read WDA screenshot body: {e}"))?;
+    if is_png || raw.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Ok(raw);
+    }
+    let parsed: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid WDA screenshot JSON: {e}"))?;
+    let b64 = parsed
+        .get("value")
+        .or_else(|| parsed.get("screenshot"))
+        .or_else(|| parsed.get("data"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "WDA screenshot JSON missing base64 value".to_string())?;
+    decode_base64(b64.strip_prefix("data:image/png;base64,").unwrap_or(b64))
+}
+
 fn wda_unavailable_fix(is_macos: bool) -> &'static str {
     if is_macos {
         "Run `phone wda start` (physical iPhone) or `phone wda start --simulator` (booted iOS Simulator), pass --wda-url <url>, or use the built-in zero-Xcode iOS 27+ driver."
     } else {
         "Connect an iPhone over a CoreDevice tunnel, SSH loopback forward, USB iproxy, or iOS Simulator and pass --wda-url <url>, or use the built-in zero-Xcode iOS 27+ driver."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// 1x1 transparent PNG used as a screenshot fixture.
+    fn fixture_png() -> Vec<u8> {
+        decode_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        )
+        .expect("decode fixture png")
+    }
+
+    /// Serves one scripted response per connection and returns the paths requested.
+    fn scripted_server(
+        responses: Vec<(&'static str, &'static str, Vec<u8>)>,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+
+        let handle = thread::spawn(move || {
+            let mut paths = Vec::new();
+            for (status_line, content_type, body) in responses {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break Some(stream),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                break None;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let Some(ref mut stream) = stream else { break };
+                stream.set_nonblocking(false).expect("set stream blocking");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+
+                let mut buf = [0u8; 2048];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                paths.push(
+                    request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string(),
+                );
+
+                let head = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+            paths
+        });
+
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn wda_screenshot_tries_the_lusor_vision_route_first() {
+        let png = fixture_png();
+        let (base, server) = scripted_server(vec![("200 OK", "image/png", png.clone())]);
+
+        let got = wda_screenshot_over_http(&base).expect("lusor runner screenshot");
+
+        assert_eq!(got, png);
+        assert_eq!(
+            server.join().expect("join server"),
+            vec!["/vision/screenshot".to_string()],
+            "a Lusor runner must be served by its allowlisted route alone"
+        );
+    }
+
+    #[test]
+    fn wda_screenshot_falls_back_to_the_stock_route() {
+        let png = fixture_png();
+        let denied =
+            br#"{"error":"denied_by_policy: GET /* is outside the Lusor endpoint allowlist"}"#
+                .to_vec();
+        let (base, server) = scripted_server(vec![
+            ("403 Forbidden", "application/json", denied),
+            ("200 OK", "image/png", png.clone()),
+        ]);
+
+        let got = wda_screenshot_over_http(&base).expect("stock WebDriverAgent screenshot");
+
+        assert_eq!(got, png);
+        assert_eq!(
+            server.join().expect("join server"),
+            vec!["/vision/screenshot".to_string(), "/screenshot".to_string()],
+            "a stock WebDriverAgent must still be reached after the Lusor route is refused"
+        );
+    }
+
+    #[test]
+    fn wda_screenshot_decodes_a_base64_json_body() {
+        let png = fixture_png();
+        let encoded = format!(
+            r#"{{"value":"{}"}}"#,
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        );
+        let (base, server) =
+            scripted_server(vec![("200 OK", "application/json", encoded.into_bytes())]);
+
+        let got = wda_screenshot_over_http(&base).expect("base64 json screenshot");
+
+        assert_eq!(got, png);
+        let _ = server.join();
+    }
+
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    struct ScriptedResponse {
+        status_line: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn scripted_http_server(
+        responses: Vec<ScriptedResponse>,
+    ) -> (String, thread::JoinHandle<Vec<RecordedRequest>>) {
+        use std::fmt::Write as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+
+        let handle = thread::spawn(move || {
+            let mut recorded = Vec::new();
+            for ScriptedResponse {
+                status_line,
+                headers,
+                body,
+            } in responses
+            {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break Some(stream),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                break None;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let Some(ref mut stream) = stream else { break };
+                stream.set_nonblocking(false).expect("set stream blocking");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                let mut expected_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let header_str = String::from_utf8_lossy(&raw[..pos]);
+                            expected_len = header_str
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or(Some(0));
+                        }
+                    }
+                    if let (Some(end), Some(cl)) = (header_end, expected_len) {
+                        if raw.len() >= end + cl {
+                            break;
+                        }
+                    }
+                }
+
+                let header_bytes = header_end.map_or(raw.as_slice(), |end| &raw[..end]);
+                let body_bytes = header_end.map_or(&[][..], |end| &raw[end..]);
+                let header_str = String::from_utf8_lossy(header_bytes);
+                let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let req_body = String::from_utf8_lossy(body_bytes).to_string();
+                recorded.push(RecordedRequest {
+                    method,
+                    path,
+                    body: req_body,
+                });
+
+                let mut head = format!("HTTP/1.1 {status_line}\r\n");
+                for (name, value) in headers {
+                    let _ = write!(head, "{name}: {value}\r\n");
+                }
+                let _ = write!(
+                    head,
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+            recorded
+        });
+
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn wda_open_url_tries_lusor_route_first() {
+        let (base, server) = scripted_http_server(vec![ScriptedResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: br#"{"ok":true}"#.to_vec(),
+        }]);
+
+        wda_open_url_over_http(&base, "https://example.com").expect("lusor open_url");
+
+        let reqs = server.join().expect("join server");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path, "/inputs/open_url");
+        let parsed: Value = serde_json::from_str(&reqs[0].body).expect("json body");
+        assert_eq!(parsed, json!({ "url": "https://example.com" }));
+    }
+
+    #[test]
+    fn wda_open_url_falls_back_to_stock_url_on_404() {
+        let (base, server) = scripted_http_server(vec![
+            ScriptedResponse {
+                status_line: "404 Not Found",
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: br#"{"error":"unknown command"}"#.to_vec(),
+            },
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: br#"{"value":null}"#.to_vec(),
+            },
+        ]);
+
+        wda_open_url_over_http(&base, "https://example.com/path").expect("stock fallback");
+
+        let reqs = server.join().expect("join server");
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].path, "/inputs/open_url");
+        assert_eq!(reqs[1].path, "/url");
+        let parsed: Value = serde_json::from_str(&reqs[1].body).expect("json body");
+        assert_eq!(parsed, json!({ "url": "https://example.com/path" }));
+    }
+
+    #[test]
+    fn wda_open_url_falls_back_on_allowlist_403() {
+        let (base, server) = scripted_http_server(vec![
+            ScriptedResponse {
+                status_line: "403 Forbidden",
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: br#"{"error":"denied_by_policy: POST /inputs/open_url is outside the Lusor endpoint allowlist"}"#
+                    .to_vec(),
+            },
+            ScriptedResponse {
+                status_line: "200 OK",
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: br#"{"value":null}"#.to_vec(),
+            },
+        ]);
+
+        wda_open_url_over_http(&base, "https://example.com").expect("allowlist fallback");
+
+        let reqs = server.join().expect("join server");
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].path, "/inputs/open_url");
+        assert_eq!(reqs[1].path, "/url");
+    }
+
+    #[test]
+    fn wda_open_url_does_not_fall_back_on_policy_400_or_403() {
+        for (status_line, body) in [
+            (
+                "400 Bad Request",
+                br#"{"error":"unsupported URL scheme: file"}"#.to_vec(),
+            ),
+            (
+                "403 Forbidden",
+                br#"{"error":"denied_by_policy: URL scheme javascript is blocked"}"#.to_vec(),
+            ),
+        ] {
+            let (base, server) = scripted_http_server(vec![ScriptedResponse {
+                status_line,
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body,
+            }]);
+
+            let err = wda_open_url_over_http(&base, "https://example.com")
+                .expect_err("policy rejection must not fall back");
+            assert!(err.contains("WDA open URL returned HTTP"));
+
+            let reqs = server.join().expect("join server");
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].path, "/inputs/open_url");
+        }
+    }
+
+    #[test]
+    fn wda_http_calls_do_not_follow_redirects() {
+        let trap = TcpListener::bind("127.0.0.1:0").expect("bind trap");
+        let trap_addr = trap.local_addr().expect("trap addr");
+        trap.set_nonblocking(true).expect("trap nonblocking");
+        let location = format!("http://{trap_addr}/redirected");
+
+        let (open_base, open_server) = scripted_http_server(vec![ScriptedResponse {
+            status_line: "302 Found",
+            headers: vec![("Location".to_string(), location.clone())],
+            body: Vec::new(),
+        }]);
+        let open_err = wda_open_url_over_http(&open_base, "https://example.com")
+            .expect_err("open_url must not follow 302");
+        assert!(open_err.contains("302"));
+        let open_reqs = open_server.join().expect("join open server");
+        assert_eq!(open_reqs.len(), 1);
+
+        let (shot_base, shot_server) = scripted_http_server(vec![
+            ScriptedResponse {
+                status_line: "302 Found",
+                headers: vec![("Location".to_string(), location.clone())],
+                body: Vec::new(),
+            },
+            ScriptedResponse {
+                status_line: "302 Found",
+                headers: vec![("Location".to_string(), location)],
+                body: Vec::new(),
+            },
+        ]);
+        let shot_err =
+            wda_screenshot_over_http(&shot_base).expect_err("screenshot must not follow 302");
+        assert!(shot_err.contains("302"));
+        let shot_reqs = shot_server.join().expect("join shot server");
+        assert_eq!(shot_reqs.len(), 2);
+
+        assert!(
+            matches!(trap.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "redirect target must never receive a request"
+        );
+    }
+
+    #[test]
+    fn parse_native_snapshot_json_preserves_unfolded_landscape_bounds() {
+        let payload = serde_json::json!({
+            "a11y_tree": "Application, label: 'Settings'\n  Button, {{20.0, 489.0}, {360.0, 52.0}}, label: 'Battery'\n  Button, {{420.0, 326.0}, {447.0, 52.0}}, label: 'Battery Health'",
+            "phone_state": {
+                "currentApp": "Settings",
+                "packageName": "com.apple.Preferences"
+            },
+            "device_context": {
+                "screen_bounds": { "width": 951, "height": 669 }
+            }
+        });
+
+        let screen = parse_native_snapshot_json(
+            &payload,
+            Some(ScreenSize::new(466, 678)),
+            Some("com.apple.Preferences"),
+        )
+        .expect("unfolded snapshot should parse");
+
+        assert_eq!(screen.size, Some(ScreenSize::new(951, 669)));
+        assert_eq!(screen.app.as_deref(), Some("com.apple.Preferences"));
+        let right_col = screen
+            .elements
+            .iter()
+            .find(|el| el.text.as_deref() == Some("Battery Health"))
+            .expect("right-hand column button should be parsed");
+        assert_eq!(right_col.frame[0], 420);
+        assert_eq!(right_col.frame[0] + right_col.frame[2], 867);
     }
 }

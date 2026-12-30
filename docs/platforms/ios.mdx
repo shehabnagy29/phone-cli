@@ -3,11 +3,12 @@ title: "iOS"
 description: "Control real iPhones on iOS 27+ with zero Xcode, older iPhones and Xcode Simulators via WebDriverAgent, or local vphone-cli 3.x virtual Apple devices."
 ---
 
-`phone-cli` supports three local iOS paths and one hosted path:
+`phone-cli` supports four local Apple paths and one hosted path:
 
 - **Physical iPhone (iOS 27+, zero Xcode).** Built directly into the single `phone` binary over USB, Wi-Fi, or Tailscale on macOS, Linux, and Windows.
 - **Physical iPhone (iOS 17 to 26) and Xcode Simulator.** Uses WebDriverAgent via `phone wda start` (or `phone wda start --simulator`) on macOS or `--wda-url <url>` over an isolated tunnel or USB `iproxy`.
 - **Local `vphone-cli` 3.x virtual Apple device.** Runs real Apple firmware on Apple Silicon Macs with Full SIP enabled and zero Xcode, discovered automatically over `~/.vphone/machines/*/vphone.sock` or targeted with `--vphone-sock` / loopback `--vphone-url`.
+- **Linux `x86sim` Apple Simulator (optional external tool).** Discovers and controls iOS, iPadOS, tvOS, watchOS, and visionOS simulators on x86_64 Linux by invoking a user-installed `x86sim` binary strictly out-of-process (`X86SIM_BIN` or `PATH`) or via loopback `--x86sim-url` / `--x86sim-sock`, with zero GPL code linked or bundled.
 - **Lusor Cloud (`--cloud`).** Runs the same commands on hosted Cloud iPhones for unattended, parallel, or Linux-accessible jobs with real App Store apps.
 
 ## Built-in zero-Xcode iOS 27+
@@ -104,13 +105,35 @@ phone snapshot -i --vphone-sock ~/.vphone/machines/ios27/vphone.sock
 VPHONE_API_TOKEN="<token>" phone snapshot -i --vphone-url http://127.0.0.1:8080
 ```
 
-### Physical iPhone vs Xcode Simulator vs local `vphone` vs `--cloud`
+## Out-of-process `x86sim` Linux Simulators
+
+`x86sim` is an optional, separately installed third-party tool that runs Apple's iOS, iPadOS, tvOS, watchOS, and visionOS Simulators on x86_64 Linux. `phone-cli` stays 100% MIT licensed by invoking `x86sim` strictly out-of-process with fixed arguments and zero GPL dependencies or linked code.
+
+### Discovery and form-factor routing
+
+When `x86sim` is present on `PATH` or pointed to by `X86SIM_BIN` (or via explicit `--x86sim-bin <path>`, loopback `--x86sim-url http://127.0.0.1:<port>`, or `--x86sim-sock <path>`), `phone devices` and `phone doctor ios` discover available simulators and classify each target into `formFactor` and `deviceOs` (`ios`, `ipados`, `tvos`, `watchos`, `visionos`). When `x86sim` is not installed, `phone devices` skips it cleanly without error.
+
+```bash
+phone devices
+phone snapshot -i -d x86sim:qa
+phone tap e0 --seq 1 -d qa
+phone type "Wi-Fi" --ref e2 --seq 1 --clear -d qa
+phone press menu -d x86sim:tv1
+phone press crown -d x86sim:watch1
+phone open com.apple.Preferences -d qa
+phone screenshot ./x86sim.png -d qa
+```
+
+`device-cli`, `tvos-cli`, and `watchos-cli` forward `--x86sim-bin`, `--x86sim-url`, and `--x86sim-sock` directly to `phone-cli`. Non-loopback `--x86sim-url` / `X86SIM_URL` hosts are rejected.
+
+### Physical iPhone vs Xcode Simulator vs local `vphone` vs `x86sim` vs `--cloud`
 
 | Path | Hardware and Xcode | Screen tree and apps | Best fit |
 | --- | --- | --- | --- |
 | Physical iPhone (iOS 27+) | Real iPhone over USB, Wi-Fi, or Tailscale; zero Xcode. | Native iOS accessibility tree, HID input, real logged-in App Store apps. | Personal automation and testing on your own phone. |
 | Xcode Simulator | macOS with Xcode (`phone wda start --simulator`). | WebDriverAgent tree; local Xcode builds only, no App Store apps. | Fast local iOS app development inside Xcode. |
 | Local `vphone-cli` 3.x VM | Apple Silicon Mac, Full SIP enabled, zero Xcode. | Native `ui.tree` accessibility tree, HID input, FrontBoard URL open, decrypted IPAs. | Local virtual iPhones and multi-device Apple VMs without Xcode. |
+| Linux `x86sim` Simulator | x86_64 Linux with user-installed `x86sim` (out-of-process). | Simulator accessibility tree across iOS, iPadOS, tvOS, watchOS, and visionOS; simulator builds only, no App Store apps. | Linux-first Apple simulator testing without a Mac. |
 | Lusor Cloud (`--cloud`) | Any OS, including Linux and CI, with `LUSOR_API_KEY`. | Hosted Cloud iPhones with real App Store apps, proxies, and parallel runs. | Unattended workflows, CI pipelines, and scaled agent runs. |
 
 Carryseed (`everettjf/carryseed`) is a separate Mac project that runs iOS userland binaries via syscall translation with OCR-only screen reading and no encrypted App Store apps. It can coexist on the same Mac alongside `phone-cli`, while `phone-cli` remains the single CLI and MCP for physical iPhones, Xcode Simulators, local `vphone-cli` 3.x VMs, Android, and `--cloud` with native accessibility trees and generational `{ ref, seq }` refs.

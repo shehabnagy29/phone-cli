@@ -4,7 +4,7 @@
 //! [`crate::audio`] units go to optional sinks or are dropped.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use idevice::ReadWrite;
@@ -19,6 +19,59 @@ use tokio::task::JoinHandle;
 
 use crate::audio::{AudioSink, Depacketizer};
 use crate::{AuSink, Conn, Error, Result, tx};
+
+/// Default CoreDevice `VideoStreamForDisplayID` (primary display).
+pub(crate) const DEFAULT_DISPLAY_ID: i64 = 1;
+/// Fallback CoreDevice display IDs probed on dual-display devices when the
+/// primary display streams zero video RTP packets.
+pub(crate) const CANDIDATE_DISPLAY_IDS: [i64; 3] = [DEFAULT_DISPLAY_ID, 2, 0];
+const MEDIA_INFO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Error code returned when iOS rejects `startMediaStream` because a phone or
+/// VoIP call is active (CoreDevice error 9022).
+const CALL_IN_PROGRESS_CODE: &str = "call_in_progress";
+
+#[derive(Default)]
+struct StreamStats {
+    video_rx_datagrams: AtomicU64,
+    video_rtcp_packets: AtomicU64,
+    video_units_emitted: AtomicU64,
+    audio_rx_datagrams: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StreamStatsSnapshot {
+    pub(crate) video_rx_datagrams: u64,
+    pub(crate) video_rtcp_packets: u64,
+    pub(crate) video_units_emitted: u64,
+    pub(crate) audio_rx_datagrams: u64,
+}
+
+impl StreamStatsSnapshot {
+    pub(crate) const fn video_rtp_datagrams(self) -> u64 {
+        self.video_rx_datagrams
+            .saturating_sub(self.video_rtcp_packets)
+    }
+}
+
+impl StreamStats {
+    fn snapshot(&self) -> StreamStatsSnapshot {
+        StreamStatsSnapshot {
+            video_rx_datagrams: self.video_rx_datagrams.load(Ordering::Relaxed),
+            video_rtcp_packets: self.video_rtcp_packets.load(Ordering::Relaxed),
+            video_units_emitted: self.video_units_emitted.load(Ordering::Relaxed),
+            audio_rx_datagrams: self.audio_rx_datagrams.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct MediaTransport {
+    audio: Arc<UdpSocketHandle>,
+    video: Arc<UdpSocketHandle>,
+    rx_ip: String,
+    tx_ip: String,
+    sinks: Sinks,
+}
 
 /// One HEVC access unit (Annex-B).
 #[derive(Debug, Clone)]
@@ -45,12 +98,14 @@ pub(crate) struct Stream {
     client: DisplayServiceClient<Box<dyn ReadWrite>>,
     tasks: Vec<JoinHandle<()>>,
     keyframes: Arc<Keyframes>,
+    stats: Arc<StreamStats>,
+    display_id: i64,
+    pending_display_id: Option<i64>,
+    candidate_display_ids: Vec<i64>,
+    rejected_display_ids: Vec<i64>,
+    allow_alternate_displays: bool,
     /// Sockets, tunnel addresses, and sinks reused by [`Stream::restart_in_place`].
-    audio: Arc<UdpSocketHandle>,
-    video: Arc<UdpSocketHandle>,
-    rx_ip: String,
-    tx_ip: String,
-    sinks: Sinks,
+    transport: MediaTransport,
 }
 
 /// A key frame request that cannot be handed to the tunnel within this bound
@@ -96,30 +151,107 @@ impl Stream {
         self.keyframes.clone()
     }
 
+    pub(crate) fn display_id(&self) -> i64 {
+        self.display_id
+    }
+
+    pub(crate) fn stats(&self) -> StreamStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    pub(crate) fn reconnect_display_id(&self) -> i64 {
+        if !self.allow_alternate_displays {
+            return DEFAULT_DISPLAY_ID;
+        }
+        self.pending_display_id.unwrap_or(self.display_id)
+    }
+
+    pub(crate) fn rejected_display_ids(&self) -> &[i64] {
+        &self.rejected_display_ids
+    }
+
+    pub(crate) fn set_allow_alternate_displays(&mut self, allow: bool) {
+        self.allow_alternate_displays = allow;
+    }
+
+    pub(crate) fn set_candidate_display_ids(&mut self, ids: Vec<i64>) {
+        if !ids.is_empty() {
+            self.candidate_display_ids = ids;
+        }
+    }
+
+    fn next_candidate_display_id(&self) -> i64 {
+        let candidates: &[i64] = if self.candidate_display_ids.is_empty() {
+            &CANDIDATE_DISPLAY_IDS
+        } else {
+            &self.candidate_display_ids
+        };
+        let cur = candidates
+            .iter()
+            .position(|&id| id == self.display_id)
+            .unwrap_or(0);
+        for offset in 1..=candidates.len() {
+            let candidate = candidates[(cur + offset) % candidates.len()];
+            if candidate == DEFAULT_DISPLAY_ID || !self.rejected_display_ids.contains(&candidate) {
+                return candidate;
+            }
+        }
+        DEFAULT_DISPLAY_ID
+    }
+
+    /// Switch this media stream in place to `target_display_id`, falling back to
+    /// [`DEFAULT_DISPLAY_ID`] if the device rejects the alternate display ID.
+    pub(crate) async fn switch_display_in_place(&mut self, target_display_id: i64) -> Result<i64> {
+        let next_display_id = if self.allow_alternate_displays {
+            target_display_id
+        } else {
+            DEFAULT_DISPLAY_ID
+        };
+        self.pending_display_id = Some(next_display_id);
+        abort_and_join_tasks(&mut self.tasks).await;
+        stop_in_place(&mut self.client).await?;
+        drain_udp(&self.transport.audio, &self.transport.video).await;
+        let begin_result = begin_with_fallback(
+            &mut self.client,
+            &self.transport,
+            next_display_id,
+            &mut self.rejected_display_ids,
+        )
+        .await;
+        self.pending_display_id = None;
+        let (tasks, keyframes, stats, active_display_id) = begin_result?;
+        if active_display_id != self.display_id {
+            log::info!(
+                "display stream switched display_id {} -> {}",
+                self.display_id,
+                active_display_id
+            );
+        }
+        self.display_id = active_display_id;
+        self.tasks = tasks;
+        self.keyframes = keyframes;
+        self.stats = stats;
+        Ok(active_display_id)
+    }
+
     /// Stop this media stream and start a new one (opening with a key frame)
     /// over the same `displayservice` connection and sockets, avoiding a new
     /// connection inside a routed tunnel. Drains leftover datagrams before
     /// restarting.
     pub(crate) async fn restart_in_place(&mut self) -> Result<()> {
-        for task in self.tasks.drain(..) {
-            task.abort();
-            let _ = task.await;
-        }
-        stop_in_place(&mut self.client).await?;
-        for socket in [&self.audio, &self.video] {
-            while let Ok(Ok(_)) = tokio::time::timeout(Duration::ZERO, socket.recv()).await {}
-        }
-        let (tasks, keyframes) = begin(
-            &mut self.client,
-            &self.audio,
-            &self.video,
-            &self.rx_ip,
-            &self.tx_ip,
-            &self.sinks,
-        )
-        .await?;
-        self.tasks = tasks;
-        self.keyframes = keyframes;
+        let snap = self.stats.snapshot();
+        let video_rtp_datagrams = snap.video_rtp_datagrams();
+        let next_display_id = if !self.allow_alternate_displays {
+            DEFAULT_DISPLAY_ID
+        } else if snap.video_units_emitted == 0
+            && video_rtp_datagrams == 0
+            && (self.display_id != DEFAULT_DISPLAY_ID || snap.audio_rx_datagrams > 0)
+        {
+            self.next_candidate_display_id()
+        } else {
+            self.display_id
+        };
+        let _ = self.switch_display_in_place(next_display_id).await?;
         Ok(())
     }
 
@@ -144,9 +276,21 @@ impl Drop for Stream {
     }
 }
 
+/// Abort every spawned stream task in a first pass before awaiting any join
+/// handle so cancellation or timeout during join cannot detach un-aborted tasks.
+async fn abort_and_join_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    let handles = std::mem::take(tasks);
+    for task in &handles {
+        task.abort();
+    }
+    for task in handles {
+        let _ = task.await;
+    }
+}
+
 /// How long an in-place restart waits for `stopMediaStream` before falling
 /// back to a reconnect.
-const STOP_IN_PLACE_TIMEOUT: Duration = Duration::from_millis(750);
+const STOP_IN_PLACE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 async fn stop_in_place(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) -> Result<()> {
     match tokio::time::timeout(STOP_IN_PLACE_TIMEOUT, client.stop_media_stream()).await {
@@ -162,40 +306,152 @@ async fn stop_in_place(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) ->
     }
 }
 
-pub(crate) async fn start(conn: &mut Conn, sinks: Sinks) -> Result<Stream> {
+async fn drain_udp(audio: &UdpSocketHandle, video: &UdpSocketHandle) {
+    for socket in [audio, video] {
+        while let Ok(Ok(_)) = tokio::time::timeout(Duration::ZERO, socket.recv()).await {}
+    }
+}
+
+/// Queries CoreDevice `displayservice` media support info (advertised displays
+/// and screen-sharing capabilities) with a bounded timeout.
+pub(crate) async fn query_media_support_info(conn: &mut Conn) -> Result<plist::Value> {
+    let (tcp, hs) = conn;
+    tokio::time::timeout(MEDIA_INFO_TIMEOUT, async {
+        let mut client = DisplayServiceClient::connect_rsd(tcp, hs)
+            .await
+            .map_err(tx("displayservice connect"))?;
+        client
+            .get_media_support_info()
+            .await
+            .map_err(tx("getMediaSupportInfo"))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(Error::new(
+            "timeout",
+            format!(
+                "getMediaSupportInfo: no answer in {} ms",
+                MEDIA_INFO_TIMEOUT.as_millis()
+            ),
+        ))
+    })
+}
+
+/// Queries CoreDevice `displayservice` active media-stream server status with
+/// a bounded timeout.
+pub(crate) async fn query_media_stream_server_status(conn: &mut Conn) -> Result<plist::Value> {
+    let (tcp, hs) = conn;
+    tokio::time::timeout(MEDIA_INFO_TIMEOUT, async {
+        let mut client = DisplayServiceClient::connect_rsd(tcp, hs)
+            .await
+            .map_err(tx("displayservice connect"))?;
+        client
+            .get_media_stream_server_status()
+            .await
+            .map_err(tx("getMediaStreamServerStatus"))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(Error::new(
+            "timeout",
+            format!(
+                "getMediaStreamServerStatus: no answer in {} ms",
+                MEDIA_INFO_TIMEOUT.as_millis()
+            ),
+        ))
+    })
+}
+
+pub(crate) async fn start(
+    conn: &mut Conn,
+    sinks: Sinks,
+    display_id: i64,
+    candidate_display_ids: &[i64],
+    rejected_display_ids: &[i64],
+    allow_alternate_displays: bool,
+) -> Result<Stream> {
     let (tcp, hs) = conn;
     let mut client = DisplayServiceClient::connect_rsd(tcp, hs)
         .await
         .map_err(tx("displayservice connect"))?;
     let io =
         |w: &'static str| move |e: std::io::Error| Error::new("transport", format!("{w}: {e}"));
-    let audio = Arc::new(tcp.bind_udp(0).await.map_err(io("bind audio"))?);
-    let video = Arc::new(tcp.bind_udp(0).await.map_err(io("bind video"))?);
-    let rx_ip = tcp.host_ip().to_string();
-    let tx_ip = tcp.peer_ip().to_string();
-    let (tasks, keyframes) = begin(&mut client, &audio, &video, &rx_ip, &tx_ip, &sinks).await?;
+    let transport = MediaTransport {
+        audio: Arc::new(tcp.bind_udp(0).await.map_err(io("bind audio"))?),
+        video: Arc::new(tcp.bind_udp(0).await.map_err(io("bind video"))?),
+        rx_ip: tcp.host_ip().to_string(),
+        tx_ip: tcp.peer_ip().to_string(),
+        sinks,
+    };
+    let target_display_id = if allow_alternate_displays {
+        display_id
+    } else {
+        DEFAULT_DISPLAY_ID
+    };
+    let mut rejected = rejected_display_ids.to_vec();
+    let (tasks, keyframes, stats, active_display_id) =
+        begin_with_fallback(&mut client, &transport, target_display_id, &mut rejected).await?;
+    let candidates = if candidate_display_ids.is_empty() {
+        CANDIDATE_DISPLAY_IDS.to_vec()
+    } else {
+        candidate_display_ids.to_vec()
+    };
     Ok(Stream {
         client,
         tasks,
         keyframes,
+        stats,
+        display_id: active_display_id,
+        pending_display_id: None,
+        candidate_display_ids: candidates,
+        rejected_display_ids: rejected,
+        allow_alternate_displays,
+        transport,
+    })
+}
+
+async fn begin_with_fallback(
+    client: &mut DisplayServiceClient<Box<dyn ReadWrite>>,
+    transport: &MediaTransport,
+    target_display_id: i64,
+    rejected_display_ids: &mut Vec<i64>,
+) -> Result<(Vec<JoinHandle<()>>, Arc<Keyframes>, Arc<StreamStats>, i64)> {
+    match begin(client, transport, target_display_id).await {
+        Ok((tasks, keyframes, stats)) => Ok((tasks, keyframes, stats, target_display_id)),
+        Err(e) if e.code == CALL_IN_PROGRESS_CODE || target_display_id == DEFAULT_DISPLAY_ID => {
+            Err(e)
+        }
+        Err(e) => {
+            log::warn!(
+                "display stream start with display_id={target_display_id} failed ({e}); falling back to display_id={DEFAULT_DISPLAY_ID}"
+            );
+            // INVARIANT: propagate stop_in_place failures so a timed-out RemoteXPC read
+            // triggers a clean reconnect rather than reusing a desynced H2 stream.
+            stop_in_place(client).await?;
+            drain_udp(&transport.audio, &transport.video).await;
+            let (tasks, keyframes, stats) = begin(client, transport, DEFAULT_DISPLAY_ID).await?;
+            if !rejected_display_ids.contains(&target_display_id) {
+                rejected_display_ids.push(target_display_id);
+            }
+            Ok((tasks, keyframes, stats, DEFAULT_DISPLAY_ID))
+        }
+    }
+}
+
+/// startMediaStream for audio and video on `client`, sent to `transport`'s
+/// sockets, then the tasks that receive them and keep the stream alive.
+async fn begin(
+    client: &mut DisplayServiceClient<Box<dyn ReadWrite>>,
+    transport: &MediaTransport,
+    display_id: i64,
+) -> Result<(Vec<JoinHandle<()>>, Arc<Keyframes>, Arc<StreamStats>)> {
+    let MediaTransport {
         audio,
         video,
         rx_ip,
         tx_ip,
         sinks,
-    })
-}
-
-/// startMediaStream for audio and video on `client`, sent to `audio` and
-/// `video`, then the tasks that receive them and keep the stream alive.
-async fn begin(
-    client: &mut DisplayServiceClient<Box<dyn ReadWrite>>,
-    audio: &Arc<UdpSocketHandle>,
-    video: &Arc<UdpSocketHandle>,
-    rx_ip: &str,
-    tx_ip: &str,
-    sinks: &Sinks,
-) -> Result<(Vec<JoinHandle<()>>, Arc<Keyframes>)> {
+    } = transport;
     const CLIENT_SUPPORTED_FEATURES: u64 = 140;
     let info = CallInfoBlob {
         call_id: 0,
@@ -232,7 +488,7 @@ async fn begin(
         50001,
         voffer,
         CLIENT_SUPPORTED_FEATURES,
-        1,
+        display_id,
         session,
     );
     client
@@ -246,10 +502,12 @@ async fn begin(
         peer: AtomicU32::new(0),
         seq: AtomicU8::new(0),
     });
+    let stats = Arc::new(StreamStats::default());
     let mut tasks = Vec::new();
     {
         let v = video.clone();
         let kf = keyframes.clone();
+        let st = stats.clone();
         let sink = sinks.video.clone();
         tasks.push(tokio::spawn(async move {
             let mut units = Units::new();
@@ -258,7 +516,9 @@ async fn begin(
             let mut peer: Option<u32> = None;
             while let Ok(dg) = v.recv().await {
                 let arrived = Instant::now();
+                st.video_rx_datagrams.fetch_add(1, Ordering::Relaxed);
                 if is_rtcp(&dg.data) {
+                    st.video_rtcp_packets.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let Some(p) = RtpPacket::parse(&dg.data) else {
@@ -277,6 +537,7 @@ async fn begin(
                 }
                 units.push(&p, arrived, |unit| {
                     seen_key |= unit.keyframe;
+                    st.video_units_emitted.fetch_add(1, Ordering::Relaxed);
                     if let Some(s) = &sink {
                         s(unit);
                     }
@@ -287,10 +548,12 @@ async fn begin(
     }
     {
         let audio = audio.clone();
+        let st = stats.clone();
         let sink = sinks.audio.clone();
         tasks.push(tokio::spawn(async move {
             let mut depacketizer = Depacketizer::default();
             while let Ok(dg) = audio.recv().await {
+                st.audio_rx_datagrams.fetch_add(1, Ordering::Relaxed);
                 let Some(sink) = &sink else { continue };
                 for unit in depacketizer.push(&dg.data, Instant::now()) {
                     sink(unit);
@@ -331,7 +594,7 @@ async fn begin(
             }
         }));
     }
-    Ok((tasks, keyframes))
+    Ok((tasks, keyframes, stats))
 }
 
 /// The video's RTP packets, in arrival order, to access units: a unit ends
@@ -412,4 +675,73 @@ fn has_irap(b: &[u8]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountOnDrop(Arc<AtomicUsize>);
+
+    impl Drop for CountOnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_and_join_tasks_aborts_all_handles_before_first_join_await() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Task 0 simulates a task stuck in a slow synchronous sink callback so its
+        // join handle cannot finish until release_tx fires.
+        let slow_task = tokio::spawn(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let guard1 = CountOnDrop(dropped.clone());
+        let (s1_tx, s1_rx) = tokio::sync::oneshot::channel::<()>();
+        let sibling_1 = tokio::spawn(async move {
+            let _guard = guard1;
+            let _ = s1_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let guard2 = CountOnDrop(dropped.clone());
+        let (s2_tx, s2_rx) = tokio::sync::oneshot::channel::<()>();
+        let sibling_2 = tokio::spawn(async move {
+            let _guard = guard2;
+            let _ = s2_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        entered_rx.await.expect("slow task should start");
+        s1_rx.await.expect("sibling 1 should start");
+        s2_rx.await.expect("sibling 2 should start");
+        let mut tasks = vec![slow_task, sibling_1, sibling_2];
+
+        // Even when joining the first task times out and cancels abort_and_join_tasks,
+        // all remaining tasks must already have been aborted and dropped their guards.
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(60), abort_and_join_tasks(&mut tasks)).await;
+        assert!(timed_out.is_err(), "first join should time out as expected");
+        assert!(tasks.is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dropped.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            2,
+            "sibling tasks must be aborted before awaiting the first join handle"
+        );
+
+        let _ = release_tx.send(());
+    }
 }

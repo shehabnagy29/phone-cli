@@ -1,0 +1,465 @@
+namespace phone_cli_blood
+
+test "cli parses global flags anywhere in argv" {
+    let args1: Vec<str> = ["snapshot", "-i", "--device", "emulator-5578", "--json", "--session=s1"]
+    let p1 = parse_cli_args(args1)?
+    assert p1.global.device == .Some("emulator-5578")
+    assert p1.global.session == .Some("s1")
+    assert p1.global.json
+    assert p1.command is CliCommand.Snapshot { interactive: true }
+
+    let args2: Vec<str> = ["-d", "emulator-5578", "--id", "demo", "tree"]
+    let p2 = parse_cli_args(args2)?
+    assert p2.global.device == .Some("emulator-5578")
+    assert p2.global.session == .Some("demo")
+    assert !p2.global.json
+    assert p2.command is CliCommand.Snapshot { interactive: false }
+
+    let args3: Vec<str> = ["--wda-url=http://127.0.0.1:8100", "--version"]
+    let p3 = parse_cli_args(args3)?
+    assert p3.global.wda_url == .Some("http://127.0.0.1:8100")
+    assert p3.command is CliCommand.Version
+}
+
+test "cli parses tap ref coords and declarative selectors" {
+    let p_ref = parse_cli_args(["tap", "e3", "--seq", "2"])?
+    assert p_ref.command is CliCommand.Tap {
+        spec: TapSpec { target: Target.Ref { ref_id: "e3", seq: .Some(2) } }
+    }
+
+    let p_xy = parse_cli_args(["tap", "120", "450"])?
+    assert p_xy.command is CliCommand.Tap {
+        spec: TapSpec { target: Target.Coords { point: Point { x: 120, y: 450 } } }
+    }
+
+    let p_sel = parse_cli_args(["tap", "--text", "Network & internet", "--index", "0"])?
+    if p_sel.command is CliCommand.Tap { spec } {
+        if spec.target is Target.Selector { selector } {
+            assert selector.kind == SelectorKind.Text
+            assert selector.value == "Network & internet"
+            assert selector.index == .Some(0)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let bad_mix = false
+    try {
+        let _ = parse_cli_args(["tap", "100", "200", "--seq", "1"])?
+    } catch {
+        CliError { exit_code, .. } => { bad_mix = exit_code == EXIT_BAD_REQUEST }
+    }
+    assert bad_mix
+}
+
+test "cli parses type swipe scroll press open and screenshot" {
+    let p_type = parse_cli_args(["type", "hello world", "--ref", "e1", "--seq", "3", "--clear", "--submit"])?
+    if p_type.command is CliCommand.Type { spec } {
+        assert spec.text == "hello world"
+        assert spec.clear
+        assert spec.submit
+        assert spec.target == .Some(Target.Ref { ref_id: "e1", seq: .Some(3) })
+    } else {
+        assert false
+    }
+
+    let p_sw1 = parse_cli_args(["swipe", "up", "--ms", "450"])?
+    assert p_sw1.command is CliCommand.Swipe {
+        spec: SwipeSpec.Directed { direction: Direction.Up, duration_ms: 450 }
+    }
+
+    let p_sw2 = parse_cli_args(["swipe", "100", "800", "100", "200", "--ms=250"])?
+    assert p_sw2.command is CliCommand.Swipe {
+        spec: SwipeSpec.Coords {
+            start: Point { x: 100, y: 800 },
+            end: Point { x: 100, y: 200 },
+            duration_ms: 250,
+        }
+    }
+
+    let p_sc = parse_cli_args(["scroll", "down", "--amount", "0.5"])?
+    if p_sc.command is CliCommand.Scroll { direction, amount } {
+        assert direction == Direction.Down
+        assert amount == 0.5
+    } else {
+        assert false
+    }
+
+    let bad_amt = false
+    try {
+        let _ = parse_cli_args(["scroll", "down", "--amount", "0.01"])?
+    } catch {
+        CliError { exit_code, .. } => { bad_amt = exit_code == EXIT_BAD_REQUEST }
+    }
+    assert bad_amt
+
+    let p_pr = parse_cli_args(["press", "volume-up"])?
+    assert p_pr.command is CliCommand.Press { key: "volume-up" }
+
+    let p_open = parse_cli_args(["open", "https://example.com"])?
+    assert p_open.command is CliCommand.Open { target: "https://example.com" }
+
+    let p_ss = parse_cli_args(["screenshot", "/tmp/out.png", "--base64"])?
+    assert p_ss.command is CliCommand.Screenshot { path: .Some("/tmp/out.png"), base64: true }
+}
+
+test "scroll geometry inverts finger swipe direction and base64 encodes RFC 4648" {
+    let sz = ScreenSize { width: 1080, height: 2400 }
+    let (s_down, e_down) = scroll_points_for_direction(Direction.Down, sz, 0.6)
+    assert s_down.x == 540
+    assert e_down.x == 540
+    assert s_down.y > e_down.y
+
+    let (s_up, e_up) = scroll_points_for_direction(Direction.Up, sz, 0.6)
+    assert s_up.y < e_up.y
+
+    assert encode_base64([0x89u8, 0x50u8, 0x4Eu8, 0x47u8]) == "iVBORw=="
+    assert encode_base64([102u8, 111u8, 111u8]) == "Zm9v"
+    assert encode_base64([102u8]) == "Zg=="
+}
+
+test "snapshot compact formatting preserves stamped refs under -i filter" {
+    let snap = SnapshotScreen {
+        seq: 1,
+        size: .Some(ScreenSize { width: 1080, height: 2400 }),
+        app: .Some("com.android.settings"),
+        elements: [
+            InteractElement {
+                ref_id: .Some("e0"),
+                frame: Frame { x: 0, y: 0, width: 1080, height: 100 },
+                text: .Some("Settings"),
+                class_name: "android.widget.TextView",
+                interactive: false,
+            },
+            InteractElement {
+                ref_id: .Some("e1"),
+                frame: Frame { x: 20, y: 120, width: 1040, height: 140 },
+                text: .Some("Network & internet"),
+                class_name: "android.widget.LinearLayout",
+                interactive: true,
+            },
+        ],
+    }
+    let full = format_snapshot_compact(snap, false)
+    assert full.contains("seq=1 app=com.android.settings screen=1080x2400")
+    assert full.contains("[e0] text \"Settings\"")
+    assert full.contains("[e1] view \"Network & internet\"")
+
+    let only_i = format_snapshot_compact(snap, true)
+    assert !only_i.contains("[e0]")
+    assert only_i.contains("[e1] view \"Network & internet\"")
+}
+
+test "default session key and URL target detection work cleanly" {
+    assert default_session_key(Platform.Android, "emulator-5578") == "android-emulator-5578"
+    assert default_session_key(Platform.Ios, "http://127.0.0.1:8100") == "ios-http___127_0_0_1_8100"
+    assert is_url_target("https://example.com/path")
+    assert is_url_target("mailto:test@example.com")
+    assert !is_url_target("com.android.settings")
+    assert !is_url_target("settings")
+}
+
+test "cli parses read global format compact markdown md json and mcp subcommand" {
+    let p_read = parse_cli_args(["read", "-i"])?
+    assert p_read.command is CliCommand.Read { interactive: true }
+    assert p_read.global.format == .None
+    assert !p_read.global.json
+
+    let p_md = parse_cli_args(["snapshot", "--format", "md", "-i"])?
+    assert p_md.command is CliCommand.Snapshot { interactive: true }
+    assert p_md.global.format == .Some(OutputFormat.Markdown)
+    assert !p_md.global.json
+
+    let p_md_full = parse_cli_args(["--format=markdown", "snapshot"])?
+    assert p_md_full.command is CliCommand.Snapshot { interactive: false }
+    assert p_md_full.global.format == .Some(OutputFormat.Markdown)
+
+    let p_json = parse_cli_args(["devices", "--format", "json"])?
+    assert p_json.command is CliCommand.Devices
+    assert p_json.global.format == .Some(OutputFormat.Json)
+    assert p_json.global.json
+
+    let p_fmt = parse_cli_args(["format", "--file", "bench/fixtures/medium_feed.xml", "--format", "default"])?
+    if p_fmt.command is CliCommand.Format { spec } {
+        assert spec.fmt_mode == "default"
+    } else {
+        assert false
+    }
+
+    let p_fmt_md = parse_cli_args(["format", "--file", "bench/fixtures/medium_feed.xml", "--format", "md"])?
+    if p_fmt_md.command is CliCommand.Format { spec } {
+        assert spec.fmt_mode == "markdown"
+    } else {
+        assert false
+    }
+
+    let p_mcp = parse_cli_args(["mcp", "--device", "emulator-5554", "--session", "agent-1"])?
+    assert p_mcp.command is CliCommand.Mcp
+    assert p_mcp.global.device == .Some("emulator-5554")
+    assert p_mcp.global.session == .Some("agent-1")
+
+    let bad_fmt = false
+    try {
+        let _ = parse_cli_args(["snapshot", "--format", "yaml"])?
+    } catch {
+        CliError { exit_code, .. } => { bad_fmt = exit_code == EXIT_BAD_REQUEST }
+    }
+    assert bad_fmt
+
+    let bad_mcp = false
+    try {
+        let _ = parse_cli_args(["mcp", "extra"])?
+    } catch {
+        CliError { exit_code, .. } => { bad_mcp = exit_code == EXIT_BAD_REQUEST }
+    }
+    assert bad_mcp
+}
+
+test "usbmuxd discovery deduplicates against companion iOS helper by normalized UDID" {
+    let ux_devs: Vec<UsbmuxdDevice> = [
+        UsbmuxdDevice {
+            device_id: 1,
+            udid: "00008130-001122334455667E",
+            connection: UsbmuxdConnection.Usb,
+        },
+        UsbmuxdDevice {
+            device_id: 2,
+            udid: "00008130-AABBCCDDEEFF0011",
+            connection: UsbmuxdConnection.Network { address: "192.168.1.55" },
+        },
+    ]
+    let helper_devs: Vec<IosNativeDevice> = [
+        IosNativeDevice {
+            id: "00008130001122334455667e",
+            name: .Some("Dev iPhone"),
+            ios_version: .Some("27.2"),
+            ready: true,
+        },
+    ]
+    let extra = filter_extra_usbmuxd_devices(ux_devs, helper_devs)
+    assert extra.len() == 1
+    assert extra[0].udid == "00008130-AABBCCDDEEFF0011"
+    assert extra[0].connection == UsbmuxdConnection.Network { address: "192.168.1.55" }
+    assert apple_wire_codec_self_check()
+}
+
+test "cli devices and doctor surface native ADB TCP socket and native usbmuxd discovery together" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let adb_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move adb_listener)
+        let adb_port = std.sys.Net.local_port(adb_listener)?
+
+        let ux_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move ux_listener)
+        let ux_port = std.sys.Net.local_port(ux_listener)?
+
+        let wda_closed_port: u16 = 0
+        {
+            let tmp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move tmp)
+            wda_closed_port = std.sys.Net.local_port(tmp)?
+        }
+
+        scope {
+            let adb_srv = fork {
+                let ok = true
+                let i: u64 = 0
+                while i < 2 {
+                    let r: Result<bool, TransportError> = try {
+                        let conn = std.sys.Net.accept(adb_listener) catch {
+                            std.sys.IoError { kind, .. } => fail TransportError { message: kind.message() },
+                        }
+                        defer std.sys.Net.close_quiet(move conn)
+                        let req = mock_adb_read_packet(conn)?
+                        if req == "host:devices-l" {
+                            mock_adb_send_okay_payload(
+                                conn,
+                                "R3CT100CLI             device usb:1-1 model:Pixel_9 transport_id:1\n",
+                            )?
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    match r {
+                        .Ok(v) => { if !v { ok = false } }
+                        .Err(_) => { ok = false }
+                    }
+                    i += 1
+                }
+                ok
+            }
+
+            let ux_srv = fork {
+                let ok = true
+                let i: u64 = 0
+                while i < 7 {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(ux_listener)
+                    match acc {
+                        .Ok(conn) => {
+                            let step_res: Result<bool, TransportError> = try {
+                                let hdr_b = socket_read_exact_timeout(conn, USBMUXD_HEADER_LEN, 2_000, "cli ux hdr")?
+                                let hdr = decode_usbmuxd_header(hdr_b.view_of())?
+                                let body_b = socket_read_exact_timeout(conn, hdr.length.to_u64() - USBMUXD_HEADER_LEN, 2_000, "cli ux body")?
+                                let req = decode_plist(body_b.view_of())?
+                                let mtype = plist_dict_str(req, "MessageType") ?? ""
+                                if mtype == "ListDevices" {
+                                    let p1: Vec<PlistEntry> = []
+                                    plist_dict_set(mut p1, "ConnectionType", PlistValue.String { value: "USB" })
+                                    plist_dict_set(mut p1, "SerialNumber", PlistValue.String { value: "00008130-CLI0000000000001" })
+                                    let d1: Vec<PlistEntry> = []
+                                    plist_dict_set(mut d1, "DeviceID", PlistValue.Int { value: 7 })
+                                    plist_dict_set(mut d1, "Properties", PlistValue.Dict { entries: p1 })
+
+                                    let p2: Vec<PlistEntry> = []
+                                    plist_dict_set(mut p2, "ConnectionType", PlistValue.String { value: "Network" })
+                                    plist_dict_set(mut p2, "SerialNumber", PlistValue.String { value: "00008130-CLI0000000000002" })
+                                    let d2: Vec<PlistEntry> = []
+                                    plist_dict_set(mut d2, "DeviceID", PlistValue.Int { value: 9 })
+                                    plist_dict_set(mut d2, "Properties", PlistValue.Dict { entries: p2 })
+
+                                    let resp: Vec<PlistEntry> = []
+                                    plist_dict_set(mut resp, "DeviceList", PlistValue.Array {
+                                        items: [PlistValue.Dict { entries: d1 }, PlistValue.Dict { entries: d2 }],
+                                    })
+                                    let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+                                    socket_send_all(conn, pkt.view_of(), "cli ux list")?
+                                    true
+                                } else if mtype == "ReadBUID" {
+                                    let resp: Vec<PlistEntry> = []
+                                    plist_dict_set(mut resp, "BUID", PlistValue.String { value: "HOST-BUID-TEST" })
+                                    let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+                                    socket_send_all(conn, pkt.view_of(), "cli ux buid")?
+                                    true
+                                } else if mtype == "ReadPairRecord" {
+                                    let inner: Vec<PlistEntry> = []
+                                    plist_dict_set(mut inner, "HostID", PlistValue.String { value: "H1" })
+                                    plist_dict_set(mut inner, "HostCertificate", PlistValue.Data { bytes: std.bytes.of_str("C") })
+                                    plist_dict_set(mut inner, "HostPrivateKey", PlistValue.Data { bytes: std.bytes.of_str("K") })
+                                    let pr_xml = encode_xml_plist(PlistValue.Dict { entries: inner })?
+                                    let resp: Vec<PlistEntry> = []
+                                    plist_dict_set(mut resp, "PairRecordData", PlistValue.Data { bytes: pr_xml })
+                                    let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+                                    socket_send_all(conn, pkt.view_of(), "cli ux pr")?
+                                    true
+                                } else if mtype == "Connect" {
+                                    let resp: Vec<PlistEntry> = []
+                                    plist_dict_set(mut resp, "MessageType", PlistValue.String { value: "Result" })
+                                    plist_dict_set(mut resp, "Number", PlistValue.Int { value: 3 })
+                                    let pkt = encode_usbmuxd_packet(PlistValue.Dict { entries: resp }, hdr.tag)?
+                                    socket_send_all(conn, pkt.view_of(), "cli ux connect")?
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            std.sys.Net.close_quiet(move conn)
+                            match step_res {
+                                .Ok(v) => { if !v { ok = false } }
+                                .Err(_) => { ok = false }
+                            }
+                        }
+                        .Err(_) => {
+                            ok = false
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                ok
+            }
+
+            let client_res: Result<(), CliError> = try {
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("ADB_SERVER_SOCKET", "tcp:127.0.0.1:$adb_port")
+                    std.sys.Env.Test.set("USBMUXD_SOCKET_ADDRESS", "127.0.0.1:$ux_port")
+                    std.sys.Env.Test.set("PHONE_CLI_WDA_URL", "http://127.0.0.1:$wda_closed_port")
+                    std.sys.Env.Test.set("PATH", "/nonexistent")
+                    std.sys.Env.Test.set("HOME", "/nonexistent")
+
+                    let devs_res = execute_device_command(GlobalOptions {}, CliCommand.Devices)?
+                    assert devs_res.exit_code == EXIT_OK
+                    assert devs_res.text.contains("R3CT100CLI")
+                    assert devs_res.text.contains("00008130-CLI0000000000001")
+                    assert devs_res.text.contains("(usbmuxd)")
+                    assert devs_res.json.contains("\"driver\":\"usbmuxd\"")
+
+                    let doc_res = execute_device_command(GlobalOptions {}, CliCommand.Doctor)?
+                    assert doc_res.exit_code == EXIT_OK
+                    assert doc_res.text.contains("native TCP socket 127.0.0.1:$adb_port")
+                    assert doc_res.text.contains("ios_usbmuxd [ok]")
+                    assert doc_res.text.contains("paired")
+                    assert doc_res.json.contains("\"wireCodecsReady\":true")
+                    assert doc_res.json.contains("\"systemBuid\":\"HOST-BUID-TEST\"")
+                    assert doc_res.json.contains("\"firstDevicePaired\":true")
+                }
+            }
+
+            match client_res {
+                .Ok(_) => {
+                    assert std.tasks.Task.join_ok(move adb_srv)
+                    assert std.tasks.Task.join_ok(move ux_srv)
+                }
+                .Err(e) => {
+                    std.tasks.Task.cancel(move adb_srv)
+                    std.tasks.Task.cancel(move ux_srv)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+test "cli parses long-tap vphone-sock and TV/Watch remote keys" {
+    let p_lt = parse_cli_args(["long-tap", "e2", "--seq", "4", "--ms", "900", "--vphone-sock", "/tmp/a/vphone.sock"])?
+    assert p_lt.global.vphone_sock == .Some("/tmp/a/vphone.sock")
+    assert p_lt.command is CliCommand.LongTap {
+        spec: LongTapSpec { target: Target.Ref { ref_id: "e2", seq: .Some(4) }, duration_ms: 900 }
+    }
+
+    let p_lt_def = parse_cli_args(["long-tap", "100", "200"])?
+    assert p_lt_def.command is CliCommand.LongTap {
+        spec: LongTapSpec { target: Target.Coords { point: Point { x: 100, y: 200 } }, duration_ms: DEFAULT_LONG_TAP_MS }
+    }
+
+    let p_tap_long = parse_cli_args(["tap", "e0", "--long", "--ms=1500"])?
+    assert p_tap_long.command is CliCommand.LongTap {
+        spec: LongTapSpec { target: Target.Ref { ref_id: "e0", seq: .None }, duration_ms: 1500 }
+    }
+
+    let bad_ms = false
+    try {
+        let _ = parse_cli_args(["long-tap", "e0", "--ms", "10"])?
+    } catch {
+        CliError { exit_code, .. } => { bad_ms = exit_code == EXIT_BAD_REQUEST }
+    }
+    assert bad_ms
+
+    let p_tv = parse_cli_args(["press", "play-pause"])?
+    assert p_tv.command is CliCommand.Press { key: "play-pause" }
+    assert android_keycode_for_name("play-pause") == .Some(85u32)
+    assert android_keycode_for_name("dpad-center") == .Some(23u32)
+    assert android_keycode_for_name("crown") == .Some(264u32)
+    assert android_keycode_for_name("channel-up") == .Some(166u32)
+    assert android_keycode_for_name("mute") == .Some(164u32)
+}
+
+test "multi-device form-factor and OS classification covers Apple and Android families" {
+    assert classify_apple_device(.Some("iPhone17,1"), .None, .None, .None) == .Some((FormFactor.Phone, DeviceOs.Ios))
+    assert classify_apple_device(.Some("iPad16,3"), .None, .None, .None) == .Some((FormFactor.Tablet, DeviceOs.IpadOs))
+    assert classify_apple_device(.Some("AppleTV18,1"), .None, .None, .Some("Living Room")) == .Some((FormFactor.Tv, DeviceOs.TvOs))
+    assert classify_apple_device(.Some("Watch7,18"), .None, .None, .Some("My Watch")) == .Some((FormFactor.Watch, DeviceOs.WatchOs))
+    assert classify_apple_device(.Some("RealityDevice14,1"), .None, .None, .None) == .Some((FormFactor.Vision, DeviceOs.VisionOs))
+    assert classify_apple_device(.Some("iPhone19,4"), .None, .None, .Some("iPhone Duo")) == .Some((FormFactor.Foldable, DeviceOs.Ios))
+
+    assert classify_android_form_factor("default", "Google", "Pixel 9", []) == (FormFactor.Phone, DeviceOs.Android)
+    assert classify_android_form_factor("tv", "Google", "Chromecast", ["android.software.leanback"]) == (FormFactor.Tv, DeviceOs.AndroidTv)
+    assert classify_android_form_factor("tv", "Amazon", "AFTMM", ["amazon.hardware.fire_tv"]) == (FormFactor.Tv, DeviceOs.FireTv)
+    assert classify_android_form_factor("watch", "Google", "Pixel Watch 3", ["android.hardware.type.watch"]) == (FormFactor.Watch, DeviceOs.WearOs)
+    assert classify_android_form_factor("tablet", "Google", "Pixel Tablet", []) == (FormFactor.Tablet, DeviceOs.Android)
+    assert classify_android_device_hint(.Some("sdk_gwear_x86_64"), .None, .None) == (FormFactor.Watch, DeviceOs.WearOs)
+    assert classify_android_device_hint(.Some("sdk_google_atv64_arm64"), .None, .None) == (FormFactor.Tv, DeviceOs.AndroidTv)
+    assert classify_android_device_hint(.Some("AFTMM"), .None, .None) == (FormFactor.Tv, DeviceOs.FireTv)
+}

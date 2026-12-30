@@ -1190,7 +1190,7 @@ fn load_recording_source(
     for (step, abs_path) in manifest
         .steps
         .iter()
-        .zip(confined_frames.into_iter())
+        .zip(confined_frames)
         .take(analyze_count)
     {
         frames.push(load_recorded_frame(step, abs_path)?);

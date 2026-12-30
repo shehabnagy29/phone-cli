@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "phone": {
+      "command": "npx",
+      "args": ["-y", "phone-cli", "mcp", "--cloud"],
+      "env": {
+        "LUSOR_API_KEY": "${LUSOR_API_KEY}"
+      }
+    }
+  }
+}

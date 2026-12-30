@@ -1,0 +1,1285 @@
+namespace phone_cli_blood
+
+priv const BPLIST_MAGIC: str = "bplist00"
+priv const BPLIST_TRAILER_LEN: u64 = 32
+priv const MAX_PLIST_DEPTH: u64 = 64
+priv const MAX_PLIST_OBJECTS: u64 = 262_144
+priv const MAX_PLIST_DECODE_NODES: u64 = 262_144
+priv const COCOA_EPOCH_UNIX_SECS: i64 = 978_307_200
+
+/// Key-value pair inside an Apple Property List dictionary (preserves insertion order).
+pub struct PlistEntry {
+    pub key: str,
+    pub value: PlistValue,
+}
+
+/// Pure-Blood representation of an Apple Property List value (XML plist 1.0 and binary bplist00).
+pub enum PlistValue {
+    Bool { value: bool },
+    Int { value: i64 },
+    UInt { value: u64 },
+    Real { value: f64 },
+    Date { seconds: f64 },
+    Data { bytes: Vec<u8> },
+    String { value: str },
+    Uid { value: u64 },
+    Array { items: Vec<PlistValue> },
+    Dict { entries: Vec<PlistEntry> },
+}
+
+/// Returns true when two PlistValues are structurally and numerically equal.
+pub fn plist_eq(a: PlistValue, b: PlistValue) -> bool {
+    match a {
+        PlistValue.Bool { value: va } => {
+            if b is PlistValue.Bool { value: vb } { va == vb } else { false }
+        }
+        PlistValue.Int { value: va } => match b {
+            PlistValue.Int { value: vb } => va == vb,
+            PlistValue.UInt { value: vb } => va >= 0 && va.to_u64() == vb,
+            _ => false,
+        },
+        PlistValue.UInt { value: va } => match b {
+            PlistValue.UInt { value: vb } => va == vb,
+            PlistValue.Int { value: vb } => vb >= 0 && va == vb.to_u64(),
+            _ => false,
+        },
+        PlistValue.Real { value: va } => {
+            if b is PlistValue.Real { value: vb } {
+                std.f64.to_bits(va) == std.f64.to_bits(vb)
+            } else {
+                false
+            }
+        }
+        PlistValue.Date { seconds: va } => {
+            if b is PlistValue.Date { seconds: vb } {
+                std.f64.to_bits(va) == std.f64.to_bits(vb)
+            } else {
+                false
+            }
+        }
+        PlistValue.Data { bytes: va } => {
+            if b is PlistValue.Data { bytes: vb } { va == vb } else { false }
+        }
+        PlistValue.String { value: va } => {
+            if b is PlistValue.String { value: vb } { va == vb } else { false }
+        }
+        PlistValue.Uid { value: va } => {
+            if b is PlistValue.Uid { value: vb } { va == vb } else { false }
+        }
+        PlistValue.Array { items: va } => {
+            if b is PlistValue.Array { items: vb } {
+                if va.len() != vb.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < va.len() {
+                    if !plist_eq(va[i], vb[i]) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            } else {
+                false
+            }
+        }
+        PlistValue.Dict { entries: va } => {
+            if b is PlistValue.Dict { entries: vb } {
+                if va.len() != vb.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < va.len() {
+                    let found = false
+                    let j: u64 = 0
+                    while j < vb.len() {
+                        if va[i].key == vb[j].key {
+                            if !plist_eq(va[i].value, vb[j].value) {
+                                return false
+                            }
+                            found = true
+                            break
+                        }
+                        j += 1
+                    }
+                    if !found {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Inserts or replaces a key in a PlistEntry vector.
+pub fn plist_dict_set(mut entries: Vec<PlistEntry>, key: str, move value: PlistValue) {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            entries[i] = PlistEntry { key: key.clone(), value: move value }
+            return
+        }
+        i += 1
+    }
+    entries.push(PlistEntry { key: key.clone(), value: move value })
+}
+
+/// Looks up a key inside a PlistValue.Dict.
+pub fn plist_dict_get(val: PlistValue, key: str) -> Option<PlistValue> {
+    if val is PlistValue.Dict { entries } {
+        for e in entries {
+            if e.key == key {
+                return .Some(e.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns a string field from a PlistValue.Dict.
+pub fn plist_dict_str(val: PlistValue, key: str) -> Option<str> {
+    if plist_dict_get(val, key) is .Some(PlistValue.String { value }) {
+        return .Some(value)
+    }
+    .None
+}
+
+/// Returns a boolean field from a PlistValue.Dict.
+pub fn plist_dict_bool(val: PlistValue, key: str) -> Option<bool> {
+    if plist_dict_get(val, key) is .Some(PlistValue.Bool { value }) {
+        return .Some(value)
+    }
+    .None
+}
+
+/// Returns a signed integer field from a PlistValue.Dict.
+pub fn plist_dict_i64(val: PlistValue, key: str) -> Option<i64> {
+    match plist_dict_get(val, key) {
+        .Some(PlistValue.Int { value }) => .Some(value),
+        .Some(PlistValue.UInt { value }) => {
+            if value <= 0x7FFF_FFFF_FFFF_FFFFu64 { .Some(value.to_i64()) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Returns an unsigned integer field from a PlistValue.Dict.
+pub fn plist_dict_u64(val: PlistValue, key: str) -> Option<u64> {
+    match plist_dict_get(val, key) {
+        .Some(PlistValue.UInt { value }) => .Some(value),
+        .Some(PlistValue.Int { value }) => {
+            if value >= 0 { .Some(value.to_u64()) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Returns raw data bytes from a PlistValue.Dict.
+pub fn plist_dict_data(val: PlistValue, key: str) -> Option<Vec<u8>> {
+    if plist_dict_get(val, key) is .Some(PlistValue.Data { bytes }) {
+        return .Some(bytes)
+    }
+    .None
+}
+
+/// Returns an array field from a PlistValue.Dict.
+pub fn plist_dict_array(val: PlistValue, key: str) -> Option<Vec<PlistValue>> {
+    if plist_dict_get(val, key) is .Some(PlistValue.Array { items }) {
+        return .Some(items)
+    }
+    .None
+}
+
+/// Returns a nested dictionary field from a PlistValue.Dict.
+pub fn plist_dict_dict(val: PlistValue, key: str) -> Option<PlistValue> {
+    if plist_dict_get(val, key) is .Some(inner) {
+        if inner is PlistValue.Dict { .. } {
+            return .Some(inner)
+        }
+    }
+    .None
+}
+
+/// Decodes either a binary plist (`bplist00`) or an XML plist 1.0 payload.
+pub fn decode_plist(raw: [u8]) -> PlistValue fails { TransportError } {
+    if raw.len() >= 8 && std.bytes.cmp(raw[0..8], std.bytes.of_str(BPLIST_MAGIC).view_of()) == std.Ordering.Equal {
+        return decode_bplist(raw)?
+    }
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail TransportError { message: "XML plist is not valid UTF-8" },
+    }
+    decode_xml_plist(text)?
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+priv fn push_dec_pad(mut out: std.bytes.Bytes, value: i64, width: u64) {
+    let v = if value < 0 { 0u64 } else { value.to_u64() }
+    let s = std.text.Builder.new()
+    s.push_u64(v)
+    let text = s.finish()
+    let pad = if width > text.len() { width - text.len() } else { 0u64 }
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_str(text)
+}
+
+priv fn format_cocoa_iso8601(cocoa_secs: f64) -> str {
+    let unix_secs = std.f64.round(cocoa_secs).to_i64() + COCOA_EPOCH_UNIX_SECS
+    let days = if unix_secs >= 0 { unix_secs / 86_400 } else { (unix_secs - 86_399) / 86_400 }
+    let rem = unix_secs - days * 86_400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    let (year, month, day) = civil_from_days(days)
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_dec_pad(mut out, year, 4)
+    out.push_byte('-')
+    push_dec_pad(mut out, month, 2)
+    out.push_byte('-')
+    push_dec_pad(mut out, day, 2)
+    out.push_byte('T')
+    push_dec_pad(mut out, hour, 2)
+    out.push_byte(':')
+    push_dec_pad(mut out, min, 2)
+    out.push_byte(':')
+    push_dec_pad(mut out, sec, 2)
+    out.push_byte('Z')
+    out.to_str() catch { std.Malformed { .. } => "2001-01-01T00:00:00Z" }
+}
+
+priv fn parse_cocoa_iso8601(raw: str) -> f64 fails { TransportError } {
+    let s = raw.trim()
+    if s.len() < 20 || s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' {
+        fail TransportError { message: "invalid plist ISO-8601 date '$s'" }
+    }
+    let year = std.num.parse_i64(s[0..4]) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid date year in '$s'" },
+        std.Overflow { .. } => fail TransportError { message: "date year overflow in '$s'" },
+    }
+    let month = std.num.parse_i64(s[5..7]) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid date month in '$s'" },
+        std.Overflow { .. } => fail TransportError { message: "date month overflow in '$s'" },
+    }
+    let day = std.num.parse_i64(s[8..10]) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid date day in '$s'" },
+        std.Overflow { .. } => fail TransportError { message: "date day overflow in '$s'" },
+    }
+    let hour = std.num.parse_i64(s[11..13]) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid date hour in '$s'" },
+        std.Overflow { .. } => fail TransportError { message: "date hour overflow in '$s'" },
+    }
+    let min = std.num.parse_i64(s[14..16]) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid date minute in '$s'" },
+        std.Overflow { .. } => fail TransportError { message: "date minute overflow in '$s'" },
+    }
+    let sec = std.num.parse_i64(s[17..19]) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid date second in '$s'" },
+        std.Overflow { .. } => fail TransportError { message: "date second overflow in '$s'" },
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60 {
+        fail TransportError { message: "out-of-range plist date '$s'" }
+    }
+    let unix_secs = days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec
+    (unix_secs - COCOA_EPOCH_UNIX_SECS).to_f64()
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, text: str) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+priv fn plist_push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    let i: u64 = 0
+    while i < depth {
+        out.push_byte('\t')
+        i += 1
+    }
+}
+
+priv fn encode_xml_value(val: PlistValue, depth: u64, mut out: std.bytes.Bytes) fails { TransportError } {
+    if depth > MAX_PLIST_DEPTH {
+        fail TransportError { message: "plist nesting exceeds maximum depth ($MAX_PLIST_DEPTH)" }
+    }
+    match val {
+        PlistValue.Bool { value } => {
+            plist_push_indent(mut out, depth)
+            if value {
+                out.push_str("<true/>\n")
+            } else {
+                out.push_str("<false/>\n")
+            }
+        }
+        PlistValue.Int { value } => {
+            plist_push_indent(mut out, depth)
+            out.push_str("<integer>")
+            out.push_i64(value)
+            out.push_str("</integer>\n")
+        }
+        PlistValue.UInt { value } => {
+            plist_push_indent(mut out, depth)
+            out.push_str("<integer>")
+            out.push_u64(value)
+            out.push_str("</integer>\n")
+        }
+        PlistValue.Real { value } => {
+            plist_push_indent(mut out, depth)
+            out.push_str("<real>")
+            out.push_str(format_js_number(value))
+            out.push_str("</real>\n")
+        }
+        PlistValue.Date { seconds } => {
+            plist_push_indent(mut out, depth)
+            out.push_str("<date>")
+            out.push_str(format_cocoa_iso8601(seconds))
+            out.push_str("</date>\n")
+        }
+        PlistValue.Data { bytes } => {
+            plist_push_indent(mut out, depth)
+            out.push_str("<data>")
+            out.push_str(std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard))
+            out.push_str("</data>\n")
+        }
+        PlistValue.String { value } => {
+            plist_push_indent(mut out, depth)
+            out.push_str("<string>")
+            push_xml_escaped(mut out, value)
+            out.push_str("</string>\n")
+        }
+        PlistValue.Uid { value } => {
+            plist_push_indent(mut out, depth)
+            out.push_str("<dict>\n")
+            plist_push_indent(mut out, depth + 1)
+            out.push_str("<key>CF$$UID</key>\n")
+            plist_push_indent(mut out, depth + 1)
+            out.push_str("<integer>")
+            out.push_u64(value)
+            out.push_str("</integer>\n")
+            plist_push_indent(mut out, depth)
+            out.push_str("</dict>\n")
+        }
+        PlistValue.Array { items } => {
+            plist_push_indent(mut out, depth)
+            if items.is_empty() {
+                out.push_str("<array/>\n")
+            } else {
+                out.push_str("<array>\n")
+                for item in items {
+                    encode_xml_value(item, depth + 1, mut out)?
+                }
+                plist_push_indent(mut out, depth)
+                out.push_str("</array>\n")
+            }
+        }
+        PlistValue.Dict { entries } => {
+            plist_push_indent(mut out, depth)
+            if entries.is_empty() {
+                out.push_str("<dict/>\n")
+            } else {
+                out.push_str("<dict>\n")
+                for entry in entries {
+                    plist_push_indent(mut out, depth + 1)
+                    out.push_str("<key>")
+                    push_xml_escaped(mut out, entry.key)
+                    out.push_str("</key>\n")
+                    encode_xml_value(entry.value, depth + 1, mut out)?
+                }
+                plist_push_indent(mut out, depth)
+                out.push_str("</dict>\n")
+            }
+        }
+    }
+}
+
+/// Encodes a PlistValue into standard Apple XML Property List 1.0 UTF-8 bytes.
+pub fn encode_xml_plist(val: PlistValue) -> Vec<u8> fails { TransportError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    encode_xml_value(val, 0, mut out)?
+    out.push_str("</plist>\n")
+    out.into_vec()
+}
+
+priv struct PlistXmlCursor {
+    pub src: str,
+    pub pos: u64,
+}
+
+priv fn plist_xml_skip_ws(mut cur: PlistXmlCursor) fails { TransportError } {
+    let n = cur.src.len()
+    while cur.pos < n {
+        let b = cur.src.byte(cur.pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            cur.pos += 1
+            continue
+        }
+        if std.text.matches_at(cur.src, cur.pos, "<!--") {
+            let end_opt: Option<u64> = try { .Some(cur.src.find_from("-->", cur.pos + 4)?) } catch { NotFound { .. } => .None }
+            let .Some(end_idx) = end_opt else {
+                fail TransportError { message: "unterminated XML comment in plist" }
+            }
+            cur.pos = end_idx + 3
+            continue
+        }
+        if std.text.matches_at(cur.src, cur.pos, "<?") {
+            let end_opt: Option<u64> = try { .Some(cur.src.find_from("?>", cur.pos + 2)?) } catch { NotFound { .. } => .None }
+            let .Some(end_idx) = end_opt else {
+                fail TransportError { message: "unterminated XML processing instruction in plist" }
+            }
+            cur.pos = end_idx + 2
+            continue
+        }
+        if std.text.matches_at(cur.src, cur.pos, "<!DOCTYPE") {
+            let end_opt: Option<u64> = try { .Some(cur.src.find_from(">", cur.pos + 9)?) } catch { NotFound { .. } => .None }
+            let .Some(end_idx) = end_opt else {
+                fail TransportError { message: "unterminated DOCTYPE in plist" }
+            }
+            cur.pos = end_idx + 1
+            continue
+        }
+        break
+    }
+}
+
+priv struct PlistXmlTag {
+    pub name: str,
+    pub closing: bool,
+    pub self_closing: bool,
+}
+
+priv fn plist_xml_read_tag(mut cur: PlistXmlCursor) -> PlistXmlTag fails { TransportError } {
+    plist_xml_skip_ws(mut cur)?
+    let n = cur.src.len()
+    if cur.pos >= n || cur.src.byte(cur.pos) != '<' {
+        fail TransportError { message: "expected XML tag at byte ${cur.pos}" }
+    }
+    cur.pos += 1
+    let closing = false
+    if cur.pos < n && cur.src.byte(cur.pos) == '/' {
+        closing = true
+        cur.pos += 1
+    }
+    let name_start = cur.pos
+    while cur.pos < n {
+        let b = cur.src.byte(cur.pos)
+        if b == '>' || b == '/' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            break
+        }
+        cur.pos += 1
+    }
+    let name = cur.src[name_start..cur.pos].clone()
+    if name.is_empty() {
+        fail TransportError { message: "empty XML tag name in plist" }
+    }
+    let self_closing = false
+    let in_quote: u8 = 0
+    while cur.pos < n {
+        let b = cur.src.byte(cur.pos)
+        if in_quote != 0 {
+            if b == in_quote {
+                in_quote = 0
+            }
+            cur.pos += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            in_quote = b
+            cur.pos += 1
+            continue
+        }
+        if b == '/' && cur.pos + 1 < n && cur.src.byte(cur.pos + 1) == '>' {
+            self_closing = true
+            cur.pos += 2
+            return PlistXmlTag { name, closing, self_closing }
+        }
+        if b == '>' {
+            cur.pos += 1
+            return PlistXmlTag { name, closing, self_closing }
+        }
+        cur.pos += 1
+    }
+    fail TransportError { message: "unterminated XML tag <$name>" }
+}
+
+priv fn xml_unescape_text(raw: str) -> str fails { TransportError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b != '&' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let semi_opt: Option<u64> = try { .Some(raw.find_from(";", i + 1)?) } catch { NotFound { .. } => .None }
+        let .Some(semi) = semi_opt else {
+            fail TransportError { message: "unterminated XML entity in plist" }
+        }
+        let ent = raw[i + 1..semi]
+        if ent == "amp" {
+            out.push_byte('&')
+        } else if ent == "lt" {
+            out.push_byte('<')
+        } else if ent == "gt" {
+            out.push_byte('>')
+        } else if ent == "quot" {
+            out.push_byte('"')
+        } else if ent == "apos" {
+            out.push_byte('\'')
+        } else if ent.starts_with("#x") || ent.starts_with("#X") {
+            let cp = std.num.parse_u64_radix(ent[2..ent.len()], 16) catch {
+                std.Malformed { .. } => fail TransportError { message: "invalid hex entity &$ent;" },
+                std.Overflow { .. } => fail TransportError { message: "overflow hex entity &$ent;" },
+            }
+            if cp > 0x10_FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+                fail TransportError { message: "invalid Unicode scalar in entity &$ent;" }
+            }
+            out.push_str(std.text.from_scalar(cp.to_u32()))
+        } else if ent.starts_with("#") {
+            let cp = std.num.parse_u64(ent[1..ent.len()]) catch {
+                std.Malformed { .. } => fail TransportError { message: "invalid numeric entity &$ent;" },
+                std.Overflow { .. } => fail TransportError { message: "overflow numeric entity &$ent;" },
+            }
+            if cp > 0x10_FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+                fail TransportError { message: "invalid Unicode scalar in entity &$ent;" }
+            }
+            out.push_str(std.text.from_scalar(cp.to_u32()))
+        } else {
+            fail TransportError { message: "unknown XML entity &$ent;" }
+        }
+        i = semi + 1
+    }
+    out.to_str() catch { std.Malformed { .. } => fail TransportError { message: "invalid UTF-8 after XML unescape" } }
+}
+
+priv fn plist_xml_read_text(mut cur: PlistXmlCursor, tag_name: str) -> str fails { TransportError } {
+    let start = cur.pos
+    let close_pat = "</$tag_name>"
+    let end_opt: Option<u64> = try { .Some(cur.src.find_from(close_pat, start)?) } catch { NotFound { .. } => .None }
+    let .Some(end_idx) = end_opt else {
+        fail TransportError { message: "missing closing </$tag_name> tag in plist" }
+    }
+    let raw = cur.src[start..end_idx]
+    cur.pos = end_idx + close_pat.len()
+    xml_unescape_text(raw)?
+}
+
+priv fn xml_parse_value(mut cur: PlistXmlCursor, depth: u64) -> PlistValue fails { TransportError } {
+    if depth > MAX_PLIST_DEPTH {
+        fail TransportError { message: "XML plist nesting exceeds maximum depth ($MAX_PLIST_DEPTH)" }
+    }
+    let tag = plist_xml_read_tag(mut cur)?
+    if tag.closing {
+        fail TransportError { message: "unexpected closing tag </${tag.name}> in plist" }
+    }
+    if tag.name == "true" {
+        if !tag.self_closing {
+            let _ = plist_xml_read_text(mut cur, "true")?
+        }
+        return PlistValue.Bool { value: true }
+    }
+    if tag.name == "false" {
+        if !tag.self_closing {
+            let _ = plist_xml_read_text(mut cur, "false")?
+        }
+        return PlistValue.Bool { value: false }
+    }
+    if tag.name == "string" {
+        if tag.self_closing {
+            return PlistValue.String { value: "" }
+        }
+        let s = plist_xml_read_text(mut cur, "string")?
+        return PlistValue.String { value: s }
+    }
+    if tag.name == "integer" {
+        if tag.self_closing {
+            fail TransportError { message: "empty <integer/> element in plist" }
+        }
+        let raw = plist_xml_read_text(mut cur, "integer")?
+        let t = raw.trim()
+        if t.starts_with("0x") || t.starts_with("0X") {
+            let u = std.num.parse_u64_radix(t[2..t.len()], 16) catch {
+                std.Malformed { .. } => fail TransportError { message: "invalid hex integer '$t' in plist" },
+                std.Overflow { .. } => fail TransportError { message: "hex integer overflow '$t' in plist" },
+            }
+            if u <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+                return PlistValue.Int { value: u.to_i64() }
+            }
+            return PlistValue.UInt { value: u }
+        }
+        let signed_res: Result<i64, str> = try {
+            .Ok(std.num.parse_i64(t)?)
+        } catch {
+            std.Malformed { .. } => .Err("malformed"),
+            std.Overflow { .. } => .Err("overflow"),
+        }
+        if signed_res is .Ok(iv) {
+            return PlistValue.Int { value: iv }
+        }
+        let uv = std.num.parse_u64(t) catch {
+            std.Malformed { .. } => fail TransportError { message: "invalid integer '$t' in plist" },
+            std.Overflow { .. } => fail TransportError { message: "integer overflow '$t' in plist" },
+        }
+        return PlistValue.UInt { value: uv }
+    }
+    if tag.name == "real" {
+        if tag.self_closing {
+            fail TransportError { message: "empty <real/> element in plist" }
+        }
+        let raw = plist_xml_read_text(mut cur, "real")?
+        let t = raw.trim()
+        let fv = std.num.parse_f64(t) catch {
+            std.Malformed { .. } => fail TransportError { message: "invalid real '$t' in plist" },
+        }
+        return PlistValue.Real { value: fv }
+    }
+    if tag.name == "date" {
+        if tag.self_closing {
+            fail TransportError { message: "empty <date/> element in plist" }
+        }
+        let raw = plist_xml_read_text(mut cur, "date")?
+        let secs = parse_cocoa_iso8601(raw)?
+        return PlistValue.Date { seconds: secs }
+    }
+    if tag.name == "data" {
+        if tag.self_closing {
+            return PlistValue.Data { bytes: [] }
+        }
+        let raw = plist_xml_read_text(mut cur, "data")?
+        let bytes = decode_base64(raw)?
+        return PlistValue.Data { bytes }
+    }
+    if tag.name == "array" {
+        let items: Vec<PlistValue> = []
+        if tag.self_closing {
+            return PlistValue.Array { items }
+        }
+        loop {
+            plist_xml_skip_ws(mut cur)?
+            if std.text.matches_at(cur.src, cur.pos, "</array>") {
+                cur.pos += 8
+                break
+            }
+            let item = xml_parse_value(mut cur, depth + 1)?
+            items.push(move item)
+        }
+        return PlistValue.Array { items }
+    }
+    if tag.name == "dict" {
+        let entries: Vec<PlistEntry> = []
+        if tag.self_closing {
+            return PlistValue.Dict { entries }
+        }
+        loop {
+            plist_xml_skip_ws(mut cur)?
+            if std.text.matches_at(cur.src, cur.pos, "</dict>") {
+                cur.pos += 7
+                break
+            }
+            let ktag = plist_xml_read_tag(mut cur)?
+            if ktag.closing || ktag.name != "key" {
+                fail TransportError { message: "expected <key> inside plist <dict>, got <${ktag.name}>" }
+            }
+            let k = if ktag.self_closing {
+                ""
+            } else {
+                plist_xml_read_text(mut cur, "key")?
+            }
+            let v = xml_parse_value(mut cur, depth + 1)?
+            entries.push(PlistEntry { key: k, value: move v })
+        }
+        return PlistValue.Dict { entries }
+    }
+    fail TransportError { message: "unsupported XML plist tag <${tag.name}>" }
+}
+
+/// Decodes an Apple XML Property List 1.0 document into a PlistValue.
+pub fn decode_xml_plist(xml: str) -> PlistValue fails { TransportError } {
+    let cur = PlistXmlCursor { src: xml.clone(), pos: 0 }
+    let root = plist_xml_read_tag(mut cur)?
+    if root.closing || root.name != "plist" {
+        fail TransportError { message: "expected root <plist> tag, got <${root.name}>" }
+    }
+    if root.self_closing {
+        fail TransportError { message: "empty <plist/> document" }
+    }
+    let val = xml_parse_value(mut cur, 0)?
+    let close = plist_xml_read_tag(mut cur)?
+    if !close.closing || close.name != "plist" {
+        fail TransportError { message: "expected closing </plist> tag" }
+    }
+    val
+}
+
+priv fn read_be_uint(src: [u8], at: u64, width: u64) -> u64 fails { TransportError } {
+    if width == 0 || width > 8 || at + width > src.len() {
+        fail TransportError { message: "bplist big-endian integer out of bounds" }
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < width {
+        acc = (acc << 8) | src[at + i].to_u64()
+        i += 1
+    }
+    acc
+}
+
+priv fn push_be_uint(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let i: u64 = 0
+    while i < width {
+        let shift = (width - 1 - i) * 8
+        out.push_byte(((value >> shift) & 0xFFu64).to_u8())
+        i += 1
+    }
+}
+
+priv fn bplist_read_len(src: [u8], lo: u8, mut pos: u64) -> u64 fails { TransportError } {
+    if lo < 0x0F {
+        return lo.to_u64()
+    }
+    if pos >= src.len() {
+        fail TransportError { message: "truncated bplist extended length marker" }
+    }
+    let m = src[pos]
+    pos += 1
+    if (m >> 4) != 0x01 {
+        fail TransportError { message: "bplist extended length must be an integer marker (got $m)" }
+    }
+    let exp = (m & 0x0F).to_u64()
+    if exp > 3 {
+        fail TransportError { message: "bplist extended length integer too wide (2^$exp bytes)" }
+    }
+    let width = 1u64 << exp
+    let v = read_be_uint(src, pos, width)?
+    pos += width
+    v
+}
+
+priv fn decode_utf16be(raw: [u8], units: u64) -> str fails { TransportError } {
+    if raw.len() != units * 2 {
+        fail TransportError { message: "bplist UTF-16BE byte length mismatch" }
+    }
+    let out = std.bytes.Bytes.with_capacity(units * 3)
+    let i: u64 = 0
+    while i < units {
+        let u0 = (raw[i * 2].to_u32() << 8) | raw[i * 2 + 1].to_u32()
+        i += 1
+        if u0 >= 0xD800 && u0 <= 0xDBFF {
+            if i >= units {
+                fail TransportError { message: "unpaired high surrogate in bplist UTF-16BE string" }
+            }
+            let u1 = (raw[i * 2].to_u32() << 8) | raw[i * 2 + 1].to_u32()
+            i += 1
+            if u1 < 0xDC00 || u1 > 0xDFFF {
+                fail TransportError { message: "invalid low surrogate in bplist UTF-16BE string" }
+            }
+            let cp = 0x10000u32 + ((u0 - 0xD800u32) << 10) + (u1 - 0xDC00u32)
+            out.push_str(std.text.from_scalar(cp))
+        } else if u0 >= 0xDC00 && u0 <= 0xDFFF {
+            fail TransportError { message: "unexpected low surrogate in bplist UTF-16BE string" }
+        } else {
+            out.push_str(std.text.from_scalar(u0))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail TransportError { message: "UTF-16BE decode failed" } }
+}
+
+@derive(Copy)
+priv struct BplistState {
+    pub offset_int_size: u64,
+    pub object_ref_size: u64,
+    pub num_objects: u64,
+    pub offset_table_offset: u64,
+    pub remaining_budget: u64,
+}
+
+priv fn bplist_object_offset(src: [u8], st: BplistState, obj_idx: u64) -> u64 fails { TransportError } {
+    if obj_idx >= st.num_objects {
+        fail TransportError { message: "bplist object ref $obj_idx out of range (${st.num_objects})" }
+    }
+    let entry_at = st.offset_table_offset + obj_idx * st.offset_int_size
+    let off = read_be_uint(src, entry_at, st.offset_int_size)?
+    if off < 8 || off >= st.offset_table_offset {
+        fail TransportError { message: "bplist object $obj_idx offset $off out of bounds" }
+    }
+    off
+}
+
+priv fn bplist_decode_object(
+    src: [u8],
+    mut st: BplistState,
+    obj_idx: u64,
+    depth: u64,
+) -> PlistValue fails { TransportError } {
+    if depth > MAX_PLIST_DEPTH {
+        fail TransportError { message: "bplist nesting exceeds maximum depth ($MAX_PLIST_DEPTH)" }
+    }
+    if st.remaining_budget == 0 {
+        fail TransportError { message: "bplist decode node budget exceeded" }
+    }
+    st.remaining_budget -= 1
+
+    let pos = bplist_object_offset(src, st, obj_idx)?
+    let marker = src[pos]
+    pos += 1
+    let hi = marker >> 4
+    let lo = marker & 0x0F
+
+    if marker == 0x08 {
+        return PlistValue.Bool { value: false }
+    }
+    if marker == 0x09 {
+        return PlistValue.Bool { value: true }
+    }
+    if hi == 0x01 {
+        let exp = lo.to_u64()
+        if exp > 4 {
+            fail TransportError { message: "unsupported bplist integer width 2^$exp" }
+        }
+        let width = 1u64 << exp
+        if pos + width > st.offset_table_offset {
+            fail TransportError { message: "truncated bplist integer" }
+        }
+        if width == 16 {
+            let hi64 = read_be_uint(src, pos, 8)?
+            let lo64 = read_be_uint(src, pos + 8, 8)?
+            if hi64 == 0 {
+                return PlistValue.UInt { value: lo64 }
+            }
+            if hi64 == 0xFFFF_FFFF_FFFF_FFFFu64 && (lo64 & 0x8000_0000_0000_0000u64) != 0 {
+                return PlistValue.Int { value: lo64.to_i64() }
+            }
+            fail TransportError { message: "bplist 128-bit integer exceeds 64-bit range" }
+        }
+        let u = read_be_uint(src, pos, width)?
+        if width == 8 {
+            return PlistValue.Int { value: u.to_i64() }
+        }
+        return PlistValue.Int { value: u.to_i64() }
+    }
+    if hi == 0x02 {
+        if lo == 2 {
+            if pos + 4 > st.offset_table_offset {
+                fail TransportError { message: "truncated bplist f32" }
+            }
+            let bits = read_be_uint(src, pos, 4)?.to_u32()
+            return PlistValue.Real { value: std.f32.from_bits(bits).to_f64() }
+        }
+        if lo == 3 {
+            if pos + 8 > st.offset_table_offset {
+                fail TransportError { message: "truncated bplist f64" }
+            }
+            let bits = read_be_uint(src, pos, 8)?
+            return PlistValue.Real { value: std.f64.from_bits(bits) }
+        }
+        fail TransportError { message: "unsupported bplist float marker $marker" }
+    }
+    if marker == 0x33 {
+        if pos + 8 > st.offset_table_offset {
+            fail TransportError { message: "truncated bplist date" }
+        }
+        let bits = read_be_uint(src, pos, 8)?
+        return PlistValue.Date { seconds: std.f64.from_bits(bits) }
+    }
+    if hi == 0x04 {
+        let count = bplist_read_len(src, lo, mut pos)?
+        if pos + count > st.offset_table_offset {
+            fail TransportError { message: "truncated bplist data object" }
+        }
+        return PlistValue.Data { bytes: src[pos..pos + count].to_vec() }
+    }
+    if hi == 0x05 {
+        let count = bplist_read_len(src, lo, mut pos)?
+        if pos + count > st.offset_table_offset {
+            fail TransportError { message: "truncated bplist ASCII string" }
+        }
+        let s = std.text.from_utf8_slice(src[pos..pos + count]) catch {
+            std.Malformed { .. } => fail TransportError { message: "invalid UTF-8 in bplist ASCII string" },
+        }
+        return PlistValue.String { value: s }
+    }
+    if hi == 0x06 {
+        let units = bplist_read_len(src, lo, mut pos)?
+        if units > st.offset_table_offset / 2 || pos + units * 2 > st.offset_table_offset {
+            fail TransportError { message: "truncated bplist UTF-16BE string" }
+        }
+        let s = decode_utf16be(src[pos..pos + units * 2], units)?
+        return PlistValue.String { value: s }
+    }
+    if hi == 0x08 {
+        let width = lo.to_u64() + 1
+        if width > 8 || pos + width > st.offset_table_offset {
+            fail TransportError { message: "invalid bplist UID width $width" }
+        }
+        let uid = read_be_uint(src, pos, width)?
+        return PlistValue.Uid { value: uid }
+    }
+    if hi == 0x0A {
+        let count = bplist_read_len(src, lo, mut pos)?
+        if count > st.num_objects || pos + count * st.object_ref_size > st.offset_table_offset {
+            fail TransportError { message: "truncated bplist array" }
+        }
+        let items: Vec<PlistValue> = Vec.with_capacity(count)
+        let i: u64 = 0
+        while i < count {
+            let child_ref = read_be_uint(src, pos + i * st.object_ref_size, st.object_ref_size)?
+            let child = bplist_decode_object(src, mut st, child_ref, depth + 1)?
+            items.push(move child)
+            i += 1
+        }
+        return PlistValue.Array { items }
+    }
+    if hi == 0x0D {
+        let count = bplist_read_len(src, lo, mut pos)?
+        let pair_bytes = count * 2 * st.object_ref_size
+        if count > st.num_objects || pos + pair_bytes > st.offset_table_offset {
+            fail TransportError { message: "truncated bplist dictionary" }
+        }
+        let entries: Vec<PlistEntry> = Vec.with_capacity(count)
+        let vals_start = pos + count * st.object_ref_size
+        let i: u64 = 0
+        while i < count {
+            let k_ref = read_be_uint(src, pos + i * st.object_ref_size, st.object_ref_size)?
+            let v_ref = read_be_uint(src, vals_start + i * st.object_ref_size, st.object_ref_size)?
+            let k_val = bplist_decode_object(src, mut st, k_ref, depth + 1)?
+            let PlistValue.String { value: k_str } = k_val else {
+                fail TransportError { message: "bplist dictionary key is not a string" }
+            }
+            let v_val = bplist_decode_object(src, mut st, v_ref, depth + 1)?
+            entries.push(PlistEntry { key: k_str, value: move v_val })
+            i += 1
+        }
+        return PlistValue.Dict { entries }
+    }
+
+    fail TransportError { message: "unsupported bplist object marker 0x${std.enc.hex_str([marker])}" }
+}
+
+/// Decodes a binary plist (`bplist00`) buffer into a PlistValue.
+pub fn decode_bplist(src: [u8]) -> PlistValue fails { TransportError } {
+    let total = src.len()
+    if total < 8 + BPLIST_TRAILER_LEN {
+        fail TransportError { message: "bplist buffer too short ($total bytes)" }
+    }
+    if std.bytes.cmp(src[0..8], std.bytes.of_str(BPLIST_MAGIC).view_of()) != std.Ordering.Equal {
+        fail TransportError { message: "invalid bplist magic (expected bplist00)" }
+    }
+    let tr = total - BPLIST_TRAILER_LEN
+    let offset_int_size = src[tr + 6].to_u64()
+    let object_ref_size = src[tr + 7].to_u64()
+    if !(offset_int_size == 1 || offset_int_size == 2 || offset_int_size == 4 || offset_int_size == 8) {
+        fail TransportError { message: "invalid bplist offset_int_size ($offset_int_size)" }
+    }
+    if !(object_ref_size == 1 || object_ref_size == 2 || object_ref_size == 4 || object_ref_size == 8) {
+        fail TransportError { message: "invalid bplist object_ref_size ($object_ref_size)" }
+    }
+    let num_objects = read_be_uint(src, tr + 8, 8)?
+    let top_object = read_be_uint(src, tr + 16, 8)?
+    let offset_table_offset = read_be_uint(src, tr + 24, 8)?
+    if num_objects == 0 || num_objects > MAX_PLIST_OBJECTS {
+        fail TransportError { message: "invalid bplist object count ($num_objects)" }
+    }
+    if top_object >= num_objects {
+        fail TransportError { message: "bplist top_object ($top_object) >= num_objects ($num_objects)" }
+    }
+    if offset_table_offset < 8 || offset_table_offset > tr {
+        fail TransportError { message: "bplist offset_table_offset ($offset_table_offset) out of bounds" }
+    }
+    let table_bytes = num_objects * offset_int_size
+    if offset_table_offset + table_bytes > tr {
+        fail TransportError { message: "bplist offset table overlaps trailer" }
+    }
+
+    let st = BplistState {
+        offset_int_size,
+        object_ref_size,
+        num_objects,
+        offset_table_offset,
+        remaining_budget: MAX_PLIST_DECODE_NODES,
+    }
+    bplist_decode_object(src, mut st, top_object, 0)?
+}
+
+priv enum FlatBplistNode {
+    Bool { value: bool },
+    Int { value: i64 },
+    UInt { value: u64 },
+    Real { value: f64 },
+    Date { seconds: f64 },
+    Data { bytes: Vec<u8> },
+    String { value: str },
+    Uid { value: u64 },
+    Array { refs: Vec<u64> },
+    Dict { key_refs: Vec<u64>, val_refs: Vec<u64> },
+}
+
+priv fn flatten_bplist(val: PlistValue, depth: u64, mut nodes: Vec<FlatBplistNode>) -> u64 fails { TransportError } {
+    if depth > MAX_PLIST_DEPTH {
+        fail TransportError { message: "bplist encode nesting exceeds maximum depth ($MAX_PLIST_DEPTH)" }
+    }
+    let idx = nodes.len()
+    match val {
+        PlistValue.Bool { value } => {
+            nodes.push(FlatBplistNode.Bool { value })
+            idx
+        }
+        PlistValue.Int { value } => {
+            nodes.push(FlatBplistNode.Int { value })
+            idx
+        }
+        PlistValue.UInt { value } => {
+            nodes.push(FlatBplistNode.UInt { value })
+            idx
+        }
+        PlistValue.Real { value } => {
+            nodes.push(FlatBplistNode.Real { value })
+            idx
+        }
+        PlistValue.Date { seconds } => {
+            nodes.push(FlatBplistNode.Date { seconds })
+            idx
+        }
+        PlistValue.Data { bytes } => {
+            nodes.push(FlatBplistNode.Data { bytes: bytes.clone() })
+            idx
+        }
+        PlistValue.String { value } => {
+            nodes.push(FlatBplistNode.String { value: value.clone() })
+            idx
+        }
+        PlistValue.Uid { value } => {
+            nodes.push(FlatBplistNode.Uid { value })
+            idx
+        }
+        PlistValue.Array { items } => {
+            nodes.push(FlatBplistNode.Array { refs: [] })
+            let refs: Vec<u64> = Vec.with_capacity(items.len())
+            for item in items {
+                let child_idx = flatten_bplist(item, depth + 1, mut nodes)?
+                refs.push(child_idx)
+            }
+            nodes[idx] = FlatBplistNode.Array { refs }
+            idx
+        }
+        PlistValue.Dict { entries } => {
+            nodes.push(FlatBplistNode.Dict { key_refs: [], val_refs: [] })
+            let key_refs: Vec<u64> = Vec.with_capacity(entries.len())
+            let val_refs: Vec<u64> = Vec.with_capacity(entries.len())
+            for entry in entries {
+                let k_idx = nodes.len()
+                nodes.push(FlatBplistNode.String { value: entry.key.clone() })
+                key_refs.push(k_idx)
+            }
+            for entry in entries {
+                let v_idx = flatten_bplist(entry.value, depth + 1, mut nodes)?
+                val_refs.push(v_idx)
+            }
+            nodes[idx] = FlatBplistNode.Dict { key_refs, val_refs }
+            idx
+        }
+    }
+}
+
+priv fn bplist_push_marker_len(mut out: std.bytes.Bytes, hi_nibble: u8, len: u64) {
+    if len < 15 {
+        out.push_byte((hi_nibble << 4) | len.to_u8())
+        return
+    }
+    out.push_byte((hi_nibble << 4) | 0x0Fu8)
+    bplist_push_uint_minimal(mut out, len)
+}
+
+priv fn bplist_push_uint_minimal(mut out: std.bytes.Bytes, v: u64) {
+    if v <= 0xFFu64 {
+        out.push_byte(0x10)
+        out.push_byte(v.to_u8())
+    } else if v <= 0xFFFFu64 {
+        out.push_byte(0x11)
+        out.push_u16_be(v.to_u16())
+    } else if v <= 0xFFFF_FFFFu64 {
+        out.push_byte(0x12)
+        out.push_u32_be(v.to_u32())
+    } else if v <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        out.push_byte(0x13)
+        out.push_u64_be(v)
+    } else {
+        // Apple CFBinaryPList encodes u64 > i64::MAX as a 16-byte signed big-endian int.
+        out.push_byte(0x14)
+        out.push_u64_be(0)
+        out.push_u64_be(v)
+    }
+}
+
+priv fn bplist_int_size_for(max_val: u64) -> u64 {
+    if max_val <= 0xFFu64 {
+        1
+    } else if max_val <= 0xFFFFu64 {
+        2
+    } else if max_val <= 0xFFFF_FFFFu64 {
+        4
+    } else {
+        8
+    }
+}
+
+priv fn encode_utf16be_units(text: str) -> (Vec<u8>, u64) {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    let units: u64 = 0
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let d = std.text.decode_char(text, pos)
+        let cp = d.c
+        if cp <= 0xFFFFu32 {
+            out.push_u16_be(cp.to_u16())
+            units += 1
+        } else {
+            let adj = cp - 0x10000u32
+            let hi = (0xD800u32 + (adj >> 10)).to_u16()
+            let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            out.push_u16_be(hi)
+            out.push_u16_be(lo)
+            units += 2
+        }
+        pos += d.len
+    }
+    (out.into_vec(), units)
+}
+
+/// Encodes a PlistValue into Apple binary plist (`bplist00`) format.
+pub fn encode_bplist(val: PlistValue) -> Vec<u8> fails { TransportError } {
+    let nodes: Vec<FlatBplistNode> = []
+    let top_idx = flatten_bplist(val, 0, mut nodes)?
+    let num_objects = nodes.len()
+    let ref_size = bplist_int_size_for(if num_objects > 0 { num_objects - 1 } else { 0 })
+
+    let out = std.bytes.Bytes.with_capacity(64 + num_objects * 16)
+    out.push_str(BPLIST_MAGIC)
+
+    let offsets: Vec<u64> = Vec.with_capacity(num_objects)
+    for node in nodes {
+        offsets.push(out.len())
+        match node {
+            FlatBplistNode.Bool { value } => {
+                out.push_byte(if value { 0x09 } else { 0x08 })
+            }
+            FlatBplistNode.Int { value } => {
+                if value < 0 {
+                    out.push_byte(0x13)
+                    out.push_u64_be(value.to_u64())
+                } else {
+                    bplist_push_uint_minimal(mut out, value.to_u64())
+                }
+            }
+            FlatBplistNode.UInt { value } => {
+                bplist_push_uint_minimal(mut out, value)
+            }
+            FlatBplistNode.Real { value } => {
+                out.push_byte(0x23)
+                out.push_u64_be(std.f64.to_bits(value))
+            }
+            FlatBplistNode.Date { seconds } => {
+                out.push_byte(0x33)
+                out.push_u64_be(std.f64.to_bits(seconds))
+            }
+            FlatBplistNode.Data { bytes } => {
+                bplist_push_marker_len(mut out, 0x04, bytes.len())
+                out.push_bytes(bytes.view_of())
+            }
+            FlatBplistNode.String { value } => {
+                if std.text.is_ascii(value) {
+                    bplist_push_marker_len(mut out, 0x05, value.len())
+                    out.push_str(value)
+                } else {
+                    let (u16_bytes, units) = encode_utf16be_units(value)
+                    bplist_push_marker_len(mut out, 0x06, units)
+                    out.push_bytes(u16_bytes.view_of())
+                }
+            }
+            FlatBplistNode.Uid { value } => {
+                let width = bplist_int_size_for(value)
+                out.push_byte(0x80u8 | (width - 1).to_u8())
+                push_be_uint(mut out, value, width)
+            }
+            FlatBplistNode.Array { refs } => {
+                bplist_push_marker_len(mut out, 0x0A, refs.len())
+                for r in refs {
+                    push_be_uint(mut out, r, ref_size)
+                }
+            }
+            FlatBplistNode.Dict { key_refs, val_refs } => {
+                bplist_push_marker_len(mut out, 0x0D, key_refs.len())
+                for kr in key_refs {
+                    push_be_uint(mut out, kr, ref_size)
+                }
+                for vr in val_refs {
+                    push_be_uint(mut out, vr, ref_size)
+                }
+            }
+        }
+    }
+
+    let offset_table_offset = out.len()
+    let offset_int_size = bplist_int_size_for(offset_table_offset)
+    for off in offsets {
+        push_be_uint(mut out, off, offset_int_size)
+    }
+
+    // 32-byte trailer: 6 unused bytes + offset_int_size + object_ref_size + num_objects + top_object + offset_table_offset.
+    let z: u64 = 0
+    while z < 6 {
+        out.push_byte(0)
+        z += 1
+    }
+    out.push_byte(offset_int_size.to_u8())
+    out.push_byte(ref_size.to_u8())
+    out.push_u64_be(num_objects)
+    out.push_u64_be(top_idx)
+    out.push_u64_be(offset_table_offset)
+    out.into_vec()
+}

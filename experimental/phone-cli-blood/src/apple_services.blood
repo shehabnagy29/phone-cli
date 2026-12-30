@@ -1,0 +1,1610 @@
+namespace phone_cli_blood
+
+pub const AX_ATTR_LABEL: str = "3"
+pub const AX_ATTR_CHILDREN: str = "9"
+pub const AX_ATTR_FRAME: str = "21"
+pub const AX_ATTR_IDENT: str = "25"
+pub const AX_ATTR_ENABLED: str = "31"
+pub const AX_ATTR_VISIBLE: str = "32"
+pub const AX_ATTR_DESC: str = "33"
+pub const AX_ATTR_PLACEHOLDER: str = "42"
+pub const AX_ATTR_FRAME_SCREEN: str = "48"
+pub const AX_ATTR_VALUE: str = "64"
+pub const AX_ATTR_TRAITS: str = "77"
+pub const AX_ATTR_ROLE_DESC: str = "78"
+
+pub const AX_TRAIT_BUTTON: u64 = 0x0000_0001u64
+pub const AX_TRAIT_LINK: u64 = 0x0000_0002u64
+pub const AX_TRAIT_IMAGE: u64 = 0x0000_0004u64
+pub const AX_TRAIT_SELECTED: u64 = 0x0000_0008u64
+pub const AX_TRAIT_KEYBOARD_KEY: u64 = 0x0000_0020u64
+pub const AX_TRAIT_STATIC_TEXT: u64 = 0x0000_0040u64
+pub const AX_TRAIT_NOT_ENABLED: u64 = 0x0000_0100u64
+pub const AX_TRAIT_SEARCH_FIELD: u64 = 0x0000_0400u64
+pub const AX_TRAIT_ADJUSTABLE: u64 = 0x0000_1000u64
+pub const AX_TRAIT_IS_EDITING: u64 = 0x0020_0000u64
+
+priv const NSKA_MAX_DEPTH: u64 = 16
+priv const NSKA_MAX_UNWRAP_LAYERS: u64 = 5
+priv const NSKA_MAX_NODE_BUDGET: u64 = 500_000
+priv const AX_MAX_TREE_DEPTH: u64 = 64
+
+pub const HID_DIGITIZER_REPORT_ID: u8 = 0x13u8
+pub const HID_DIGITIZER_REPORT_SIZE: u64 = 19
+pub const HID_TOUCHSCREEN_REPORT_ID: u8 = 0x09u8
+pub const HID_TOUCHSCREEN_STATE_CONTACT: u8 = 0xC2u8
+pub const HID_TOUCHSCREEN_STATE_RELEASE: u8 = 0x02u8
+pub const HID_TOUCHSCREEN_REPORT_SIZE: u64 = 58
+pub const HID_TOUCHSCREEN_MAX_CONTACTS: u8 = 5u8
+pub const HID_SURFACE_MAIN_TOUCHSCREEN: u64 = 257u64
+
+pub const HID_MAIN_KEYBOARD_REPORT_ID: u8 = 0x01u8
+pub const HID_MAIN_KEYBOARD_USAGE_BITMAP_BYTES: u64 = 29
+pub const HID_MAIN_KEYBOARD_REPORT_SIZE: u64 = 39
+pub const HID_USAGE_SHIFT: u64 = 0xE1u64
+pub const HID_USAGE_GUI: u64 = 0xE3u64
+pub const HID_USAGE_BACKSPACE: u64 = 0x2Au64
+pub const HID_USAGE_A: u64 = 0x04u64
+pub const HID_BTN_DOWN: u64 = 1u64
+pub const HID_BTN_UP: u64 = 2u64
+
+pub const HID_FEATURE_UHID: str = "com.apple.coredevice.feature.remote.universalhidservice"
+pub const HID_FEATURE_KEYBOARD: str = "com.apple.coredevice.feature.remote.hid.keyboard"
+pub const HID_FEATURE_BUTTON: str = "com.apple.coredevice.feature.remote.hid.button"
+
+pub const HID_SWIPE_REST_MS: f64 = 80.0
+pub const HID_SWIPE_STEP_MS: f64 = 10.0
+pub const HID_SWIPE_MIN_DURATION_MS: f64 = 50.0
+pub const HID_SWIPE_MAX_DURATION_MS: f64 = 5000.0
+pub const HID_SWIPE_MAX_HOLD_MS: f64 = 2000.0
+pub const HID_TAP_DEFAULT_HOLD_MS: u64 = 50
+
+pub const DVT_SCREENSHOT_SERVICE: str = "com.apple.instruments.server.services.screenshot"
+pub const DVT_SCREENSHOT_METHOD: str = "takeScreenshot"
+pub const DVT_SCREENSHOT_MAX_BYTES: u64 = 33_554_432
+
+/// Key-value pair inside a resolved NSKeyedArchiver dictionary.
+pub struct NskaMapEntry {
+    pub key: str,
+    pub value: NskaValue,
+}
+
+/// Resolved value decoded from an Apple NSKeyedArchiver `$objects` graph.
+pub enum NskaValue {
+    Null,
+    Str { value: str },
+    Int { value: i64 },
+    UInt { value: u64 },
+    Bool { value: bool },
+    Real { value: f64 },
+    Data { bytes: Vec<u8> },
+    List { items: Vec<NskaValue> },
+    Map { entries: Vec<NskaMapEntry> },
+    AxObject { oid: u64, pid: i64 },
+}
+
+priv fn nska_is_null(v: NskaValue) -> bool {
+    v is NskaValue.Null
+}
+
+priv fn nska_to_text(v: NskaValue) -> str {
+    match v {
+        NskaValue.Str { value } => value.clone(),
+        NskaValue.Int { value } => "$value",
+        NskaValue.UInt { value } => "$value",
+        NskaValue.Real { value } => format_js_number(value),
+        NskaValue.Bool { value } => if value { "1" } else { "0" },
+        NskaValue.List { items } => {
+            for item in items {
+                let s = nska_to_text(item)
+                if !s.is_empty() {
+                    return s
+                }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+
+priv fn nska_map_get(entries: Vec<NskaMapEntry>, key: str) -> Option<NskaValue> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn nska_map_set(mut entries: Vec<NskaMapEntry>, key: str, move value: NskaValue) {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            entries[i] = NskaMapEntry { key: key.clone(), value: move value }
+            return
+        }
+        i += 1
+    }
+    entries.push(NskaMapEntry { key: key.clone(), value: move value })
+}
+
+priv struct NskaResolver {
+    pub objs: Vec<PlistValue>,
+    pub budget: u64,
+    pub visiting: Vec<u64>,
+}
+
+priv fn plist_extract_uid(v: PlistValue) -> Option<u64> {
+    match v {
+        PlistValue.Uid { value } => .Some(value),
+        PlistValue.Dict { entries } => {
+            if entries.len() == 1 && entries[0].key == "CF$$UID" {
+                match entries[0].value {
+                    PlistValue.UInt { value } => .Some(value),
+                    PlistValue.Int { value } => if value >= 0 { .Some(value.to_u64()) } else { .None },
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn nska_class_name(res: NskaResolver, dict_val: PlistValue) -> Option<str> {
+    let .Some(cls_ref) = plist_dict_get(dict_val, "$$class") else {
+        return .None
+    }
+    let .Some(idx) = plist_extract_uid(cls_ref) else {
+        return .None
+    }
+    if idx >= res.objs.len() {
+        return .None
+    }
+    plist_dict_str(res.objs[idx], "$$classname")
+}
+
+priv fn nska_resolve_uid(mut res: NskaResolver, uid: u64, depth: u64) -> NskaValue {
+    if depth > NSKA_MAX_DEPTH || res.budget == 0 || uid >= res.objs.len() {
+        return NskaValue.Null
+    }
+    if res.visiting.contains(uid) {
+        // INVARIANT: cyclic `$objects` UID graphs terminate cleanly instead of recursing unboundedly.
+        return NskaValue.Null
+    }
+    res.visiting.push(uid)
+    let obj = res.objs[uid].clone()
+    let out = nska_resolve_value(mut res, obj, depth + 1)
+    let _ = try { res.visiting.pop()? } catch { NotFound { .. } => 0u64 }
+    out
+}
+
+priv fn nska_resolve_value(mut res: NskaResolver, v: PlistValue, depth: u64) -> NskaValue {
+    if depth > NSKA_MAX_DEPTH || res.budget == 0 {
+        return NskaValue.Null
+    }
+    res.budget -= 1
+
+    if plist_extract_uid(v) is .Some(uid) {
+        return nska_resolve_uid(mut res, uid, depth)
+    }
+
+    match v {
+        PlistValue.String { value } => {
+            if value == "$$null" { NskaValue.Null } else { NskaValue.Str { value: value.clone() } }
+        }
+        PlistValue.Int { value } => NskaValue.Int { value },
+        PlistValue.UInt { value } => NskaValue.UInt { value },
+        PlistValue.Bool { value } => NskaValue.Bool { value },
+        PlistValue.Real { value } => NskaValue.Real { value },
+        PlistValue.Data { bytes } => NskaValue.Data { bytes: bytes.clone() },
+        PlistValue.Array { items } => {
+            let out: Vec<NskaValue> = Vec.with_capacity(std.num.min(items.len(), res.budget))
+            for item in items {
+                if res.budget == 0 {
+                    break
+                }
+                out.push(nska_resolve_value(mut res, item, depth + 1))
+            }
+            NskaValue.List { items: out }
+        }
+        PlistValue.Dict { .. } => {
+            let cls = nska_class_name(res, v) ?? ""
+            if cls == "AXPTranslationObject" {
+                let oid_val = if plist_dict_get(v, "objectID") is .Some(raw_oid) {
+                    nska_resolve_value(mut res, raw_oid, depth + 1)
+                } else {
+                    NskaValue.Null
+                }
+                let oid_opt: Option<u64> = match oid_val {
+                    NskaValue.UInt { value } => .Some(value),
+                    NskaValue.Int { value } => if value >= 0 { .Some(value.to_u64()) } else { .None },
+                    _ => .None,
+                }
+                let .Some(oid) = oid_opt else { return NskaValue.Null }
+                let pid_val = if plist_dict_get(v, "pid") is .Some(raw_pid) {
+                    nska_resolve_value(mut res, raw_pid, depth + 1)
+                } else {
+                    NskaValue.Int { value: 0 }
+                }
+                let pid: i64 = match pid_val {
+                    NskaValue.Int { value } => value,
+                    NskaValue.UInt { value } => value.to_i64(),
+                    _ => 0,
+                }
+                return NskaValue.AxObject { oid, pid }
+            }
+            if cls == "NSValue" {
+                if plist_dict_get(v, "NS.rectval") is .Some(rv) {
+                    return nska_resolve_value(mut res, rv, depth + 1)
+                }
+                return NskaValue.Null
+            }
+            if cls.contains("String") {
+                if plist_dict_get(v, "NS.string") is .Some(sv) {
+                    let resolved = nska_resolve_value(mut res, sv, depth + 1)
+                    if !nska_is_null(resolved) {
+                        return resolved
+                    }
+                }
+                if plist_dict_get(v, "NSString") is .Some(sv2) {
+                    return nska_resolve_value(mut res, sv2, depth + 1)
+                }
+                return NskaValue.Null
+            }
+            if cls.contains("Array") || cls.contains("Set") {
+                if plist_dict_array(v, "NS.objects") is .Some(arr) {
+                    let out: Vec<NskaValue> = Vec.with_capacity(std.num.min(arr.len(), res.budget))
+                    for item in arr {
+                        if res.budget == 0 {
+                            break
+                        }
+                        out.push(nska_resolve_value(mut res, item, depth + 1))
+                    }
+                    return NskaValue.List { items: out }
+                }
+                return NskaValue.List { items: [] }
+            }
+            if cls.contains("Data") {
+                if plist_dict_get(v, "NS.data") is .Some(dv) {
+                    return nska_resolve_value(mut res, dv, depth + 1)
+                }
+                return NskaValue.Null
+            }
+            if cls == "NSDictionary" || cls == "NSMutableDictionary" {
+                let .Some(ks) = plist_dict_array(v, "NS.keys") else {
+                    return NskaValue.Map { entries: [] }
+                }
+                let .Some(vs) = plist_dict_array(v, "NS.objects") else {
+                    return NskaValue.Map { entries: [] }
+                }
+                let count = std.num.min(ks.len(), vs.len())
+                let entries: Vec<NskaMapEntry> = Vec.with_capacity(std.num.min(count, res.budget))
+                let i: u64 = 0
+                while i < count {
+                    if res.budget == 0 {
+                        break
+                    }
+                    let k = nska_to_text(nska_resolve_value(mut res, ks[i], depth + 1))
+                    if res.budget == 0 {
+                        break
+                    }
+                    let val = nska_resolve_value(mut res, vs[i], depth + 1)
+                    entries.push(NskaMapEntry { key: k, value: move val })
+                    i += 1
+                }
+                return NskaValue.Map { entries }
+            }
+            NskaValue.Null
+        }
+        _ => NskaValue.Null,
+    }
+}
+
+/// Resolves the `$top.root` value of an NSKeyedArchiver plist with an explicit node budget.
+pub fn decode_nska_root_with_budget(raw: [u8], max_nodes: u64) -> NskaValue fails { TransportError } {
+    let plist = decode_plist(raw)?
+    let .Some(objs) = plist_dict_array(plist, "$$objects") else {
+        fail TransportError { message: "NSKeyedArchiver archive missing $$objects array" }
+    }
+    let .Some(top) = plist_dict_dict(plist, "$$top") else {
+        fail TransportError { message: "NSKeyedArchiver archive missing $$top dictionary" }
+    }
+    let .Some(root_ref) = plist_dict_get(top, "root") else {
+        fail TransportError { message: "NSKeyedArchiver archive missing $$top.root" }
+    }
+    let res = NskaResolver {
+        objs,
+        budget: max_nodes,
+        visiting: [],
+    }
+    nska_resolve_value(mut res, root_ref, 0)
+}
+
+/// Resolves the `$top.root` value of an NSKeyedArchiver plist with depth and cycle guards.
+pub fn decode_nska_root(raw: [u8]) -> NskaValue fails { TransportError } {
+    decode_nska_root_with_budget(raw, NSKA_MAX_NODE_BUDGET)?
+}
+
+/// Parses an Apple CGRect string (`{{x, y}, {w, h}}`) into an integer Frame.
+pub fn parse_cgrect(raw: str) -> Option<Frame> {
+    if !raw.contains("{") {
+        return .None
+    }
+    let nums: Vec<f64> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = raw.byte(i)
+            if std.text.is_ascii_digit(b) || b == '.' || b == '-' || b == '+' || b == 'e' || b == 'E' {
+                break
+            }
+            i += 1
+        }
+        let start = i
+        while i < n {
+            let b = raw.byte(i)
+            if !(std.text.is_ascii_digit(b) || b == '.' || b == '-' || b == '+' || b == 'e' || b == 'E') {
+                break
+            }
+            i += 1
+        }
+        if i > start {
+            let tok = raw[start..i]
+            let parsed = std.num.parse_f64(tok) catch {
+                std.Malformed { .. } => continue,
+            }
+            if std.f64.is_finite(parsed) {
+                nums.push(parsed)
+                if nums.len() == 4 {
+                    break
+                }
+            }
+        }
+    }
+    if nums.len() != 4 {
+        return .None
+    }
+    .Some(Frame {
+        x: std.f64.round(nums[0]).to_i64(),
+        y: std.f64.round(nums[1]).to_i64(),
+        width: std.f64.round(nums[2]).to_i64(),
+        height: std.f64.round(nums[3]).to_i64(),
+    })
+}
+
+/// Decoded Apple `AXPTranslationObject` node assembled from one or more `AXPTranslatorResponse` dumps.
+pub struct AxDecodedElement {
+    pub oid: u64,
+    pub pid: i64,
+    pub attrs: Vec<NskaMapEntry>,
+}
+
+priv fn ax_attr_str(el: AxDecodedElement, key: str) -> str {
+    if nska_map_get(el.attrs, key) is .Some(v) {
+        nska_to_text(v)
+    } else {
+        ""
+    }
+}
+
+priv fn ax_attr_frame(el: AxDecodedElement) -> Option<Frame> {
+    if parse_cgrect(ax_attr_str(el, AX_ATTR_FRAME_SCREEN)) is .Some(f) {
+        return .Some(f)
+    }
+    parse_cgrect(ax_attr_str(el, AX_ATTR_FRAME))
+}
+
+priv fn ax_attr_roles(el: AxDecodedElement) -> Vec<str> {
+    let out: Vec<str> = []
+    match nska_map_get(el.attrs, AX_ATTR_ROLE_DESC) {
+        .Some(NskaValue.List { items }) => {
+            for item in items {
+                let s = nska_to_text(item)
+                if !s.is_empty() {
+                    out.push(move s)
+                }
+            }
+        }
+        .Some(v) => {
+            let s = nska_to_text(v)
+            if !s.is_empty() {
+                out.push(move s)
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn ax_attr_children(el: AxDecodedElement) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if nska_map_get(el.attrs, AX_ATTR_CHILDREN) is .Some(NskaValue.List { items }) {
+        for item in items {
+            if item is NskaValue.AxObject { oid, .. } {
+                out.push(oid)
+            }
+        }
+    }
+    out
+}
+
+priv fn ax_attr_traits(el: AxDecodedElement) -> u64 {
+    match nska_map_get(el.attrs, AX_ATTR_TRAITS) {
+        .Some(NskaValue.UInt { value }) => value,
+        .Some(NskaValue.Int { value }) => if value >= 0 { value.to_u64() } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+priv fn ax_attr_enabled(el: AxDecodedElement) -> bool {
+    match nska_map_get(el.attrs, AX_ATTR_ENABLED) {
+        .Some(NskaValue.Bool { value: false }) => false,
+        .Some(NskaValue.Int { value: 0 }) => false,
+        .Some(NskaValue.UInt { value: 0u64 }) => false,
+        _ => (ax_attr_traits(el) & AX_TRAIT_NOT_ENABLED) == 0u64,
+    }
+}
+
+priv fn ax_attr_visible(el: AxDecodedElement) -> bool {
+    match nska_map_get(el.attrs, AX_ATTR_VISIBLE) {
+        .Some(NskaValue.Bool { value: false }) => false,
+        _ => true,
+    }
+}
+
+priv fn ax_has_role(roles: Vec<str>, needle: str) -> bool {
+    let lower_needle = std.text.ascii_lower_str(needle)
+    for r in roles {
+        if std.text.ascii_lower_str(r) == lower_needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ax_xcui_class(el: AxDecodedElement, is_root: bool) -> str {
+    if is_root {
+        return "XCUIElementTypeApplication"
+    }
+    let roles = ax_attr_roles(el)
+    let traits = ax_attr_traits(el)
+    if ax_has_role(roles, "Toggle") || ax_has_role(roles, "Switch") {
+        "XCUIElementTypeSwitch"
+    } else if ax_has_role(roles, "Checkbox") {
+        "XCUIElementTypeCheckBox"
+    } else if ax_has_role(roles, "Secure Text Field") {
+        "XCUIElementTypeSecureTextField"
+    } else if ax_has_role(roles, "Search Field") || (traits & AX_TRAIT_SEARCH_FIELD) != 0u64 {
+        "XCUIElementTypeSearchField"
+    } else if ax_has_role(roles, "Text Field") || ax_has_role(roles, "Text Area") || ax_has_role(roles, "Text View") || (traits & AX_TRAIT_IS_EDITING) != 0u64 {
+        "XCUIElementTypeTextField"
+    } else if ax_has_role(roles, "Link") || (traits & AX_TRAIT_LINK) != 0u64 {
+        "XCUIElementTypeLink"
+    } else if ax_has_role(roles, "Button") || ax_has_role(roles, "Tab") || ax_has_role(roles, "Back Button") || (traits & AX_TRAIT_BUTTON) != 0u64 {
+        "XCUIElementTypeButton"
+    } else if ax_has_role(roles, "Adjustable") || (traits & AX_TRAIT_ADJUSTABLE) != 0u64 {
+        "XCUIElementTypeSlider"
+    } else if ax_has_role(roles, "Image") || (traits & AX_TRAIT_IMAGE) != 0u64 {
+        "XCUIElementTypeImage"
+    } else if ax_has_role(roles, "Key") || ax_has_role(roles, "Keyboard Key") || (traits & AX_TRAIT_KEYBOARD_KEY) != 0u64 {
+        "XCUIElementTypeKey"
+    } else if !ax_attr_str(el, AX_ATTR_LABEL).is_empty() || !ax_attr_str(el, AX_ATTR_VALUE).is_empty() || (traits & AX_TRAIT_STATIC_TEXT) != 0u64 {
+        "XCUIElementTypeStaticText"
+    } else {
+        "XCUIElementTypeOther"
+    }
+}
+
+priv fn ax_unwrap_archive(payload: [u8]) -> Option<Vec<PlistValue>> {
+    let cur = payload.to_vec()
+    let layer: u64 = 0
+    while layer < NSKA_MAX_UNWRAP_LAYERS {
+        let plist_res: Result<PlistValue, TransportError> = try decode_plist(cur.view_of())
+        let .Ok(plist) = plist_res else { return .None }
+        let .Some(objs) = plist_dict_array(plist, "$$objects") else { return .None }
+
+        let probe = NskaResolver {
+            objs: objs.clone(),
+            budget: 1024,
+            visiting: [],
+        }
+        let has_response = for obj in objs {
+            if obj is PlistValue.Dict { .. } {
+                if nska_class_name(probe, obj) == .Some("AXPTranslatorResponse") {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if has_response {
+            return .Some(objs)
+        }
+
+        let inner_opt: Option<Vec<u8>> = .None
+        for obj in objs {
+            if obj is PlistValue.Dict { .. } {
+                if plist_dict_data(obj, "NS.data") is .Some(inner) {
+                    inner_opt = .Some(inner)
+                    break
+                }
+            }
+        }
+        let .Some(next_bytes) = inner_opt else { return .None }
+        cur = move next_bytes
+        layer += 1
+    }
+    .None
+}
+
+priv fn ax_is_all_bool_caps(entries: Vec<NskaMapEntry>) -> bool {
+    if entries.len() <= 20 {
+        return false
+    }
+    for e in entries {
+        if !(e.value is NskaValue.Bool { .. }) {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes one or more NSKeyedArchiver `AXPTranslatorResponse` payloads (handling `InitialDump` +
+/// `AdditionalData` round merging and nested `NSData` wrappers) into resolved `AxDecodedElement`s.
+pub fn decode_ax_translator_payloads(payloads: Vec<Vec<u8>>) -> Vec<AxDecodedElement> {
+    let elems: Vec<AxDecodedElement> = []
+    let filled = false
+
+    for payload in payloads {
+        let .Some(objs) = ax_unwrap_archive(payload.view_of()) else {
+            continue
+        }
+        let res = NskaResolver {
+            objs: objs.clone(),
+            budget: NSKA_MAX_NODE_BUDGET,
+            visiting: [],
+        }
+        let kind = ""
+        let parsed: Vec<AxDecodedElement> = []
+
+        for obj in objs {
+            if !(obj is PlistValue.Dict { .. }) {
+                continue
+            }
+            if nska_class_name(res, obj) != .Some("AXPTranslatorResponse") {
+                continue
+            }
+            let data_val = if plist_dict_get(obj, "resultData") is .Some(rd) {
+                nska_resolve_value(mut res, rd, 0)
+            } else {
+                NskaValue.Null
+            }
+            let NskaValue.Map { entries: data_entries } = data_val else {
+                continue
+            }
+            if nska_map_get(data_entries, "treeDumpType") is .Some(tval) {
+                kind = nska_to_text(tval)
+            }
+            let attr_str = if plist_dict_get(obj, "attribute") is .Some(av) {
+                nska_to_text(nska_resolve_value(mut res, av, 0))
+            } else {
+                ""
+            }
+            if attr_str != "0" {
+                continue
+            }
+            let assoc_val = if plist_dict_get(obj, "associatedTranslationObject") is .Some(ao) {
+                nska_resolve_value(mut res, ao, 0)
+            } else {
+                NskaValue.Null
+            }
+            let NskaValue.AxObject { oid, pid } = assoc_val else {
+                continue
+            }
+            if ax_is_all_bool_caps(data_entries) {
+                continue
+            }
+            parsed.push(AxDecodedElement {
+                oid,
+                pid,
+                attrs: data_entries,
+            })
+        }
+
+        if kind == AX_DUMP_INITIAL_MARKER && filled {
+            elems.clear()
+            filled = false
+        }
+        if kind == AX_DUMP_ADDITIONAL_MARKER {
+            filled = true
+        }
+
+        for el in parsed {
+            let found = false
+            let i: u64 = 0
+            while i < elems.len() {
+                if elems[i].oid == el.oid {
+                    if el.pid != 0 {
+                        elems[i].pid = el.pid
+                    }
+                    for attr in el.attrs {
+                        if !nska_is_null(attr.value) {
+                            nska_map_set(mut elems[i].attrs, attr.key, attr.value.clone())
+                        }
+                    }
+                    found = true
+                    break
+                }
+                i += 1
+            }
+            if !found {
+                elems.push(el.clone())
+            }
+        }
+    }
+    elems
+}
+
+priv fn find_ax_elem_idx(elems: Vec<AxDecodedElement>, oid: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < elems.len() {
+        if elems[i].oid == oid {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ax_walk_to_interact(
+    elems: Vec<AxDecodedElement>,
+    idx: u64,
+    depth: u64,
+    is_root: bool,
+    mut seen_oids: Vec<u64>,
+    mut truncated_idxs: Vec<u64>,
+    mut out: Vec<InteractElement>,
+) {
+    if idx >= elems.len() {
+        return
+    }
+    let el = elems[idx]
+    if seen_oids.contains(el.oid) {
+        return
+    }
+    if depth > AX_MAX_TREE_DEPTH {
+        if !truncated_idxs.contains(idx) {
+            truncated_idxs.push(idx)
+        }
+        return
+    }
+    seen_oids.push(el.oid)
+
+    let visible = is_root || ax_attr_visible(el)
+    if !visible {
+        let children = ax_attr_children(el)
+        for cid in children {
+            if find_ax_elem_idx(elems, cid) is .Some(cidx) {
+                ax_walk_to_interact(elems, cidx, depth + 1, false, mut seen_oids, mut truncated_idxs, mut out)
+            }
+        }
+        return
+    }
+
+    if !is_root {
+        let cls = ax_xcui_class(el, false)
+        let label = trim_ecmascript(ax_attr_str(el, AX_ATTR_LABEL))
+        let desc_raw = trim_ecmascript(ax_attr_str(el, AX_ATTR_DESC))
+        let placeholder = trim_ecmascript(ax_attr_str(el, AX_ATTR_PLACEHOLDER))
+        let ident = trim_ecmascript(ax_attr_str(el, AX_ATTR_IDENT))
+        let val_raw = trim_ecmascript(ax_attr_str(el, AX_ATTR_VALUE))
+        let val_sanitized = if cls == "XCUIElementTypeSecureTextField" && !val_raw.is_empty() {
+            "[secure]"
+        } else {
+            val_raw
+        }
+
+        let text_opt: Option<str> = if !label.is_empty() {
+            .Some(label.clone())
+        } else if !desc_raw.is_empty() {
+            .Some(desc_raw.clone())
+        } else {
+            .None
+        }
+        let desc_opt: Option<str> = if !desc_raw.is_empty() && desc_raw != label {
+            .Some(desc_raw)
+        } else if !placeholder.is_empty() && placeholder != label {
+            .Some(placeholder)
+        } else {
+            .None
+        }
+        let id_opt: Option<str> = if !ident.is_empty() { .Some(ident) } else { .None }
+        let value_opt: Option<str> = if !val_sanitized.is_empty() { .Some(val_sanitized.clone()) } else { .None }
+
+        let roles = ax_attr_roles(el)
+        let traits = ax_attr_traits(el)
+        let selected = ax_has_role(roles, "Selected") || (traits & AX_TRAIT_SELECTED) != 0u64
+        let disabled = !ax_attr_enabled(el)
+        let checked_opt: Option<bool> = if cls == "XCUIElementTypeSwitch" || cls == "XCUIElementTypeCheckBox" {
+            let v_low = std.text.ascii_lower_str(val_sanitized)
+            if v_low == "1" || v_low == "true" || v_low == "on" {
+                .Some(true)
+            } else if v_low == "0" || v_low == "false" || v_low == "off" {
+                .Some(false)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+
+        let frame = ax_attr_frame(el) ?? Frame { x: 0, y: 0, width: 0, height: 0 }
+        let draft = InteractElement {
+            ref_id: .None,
+            frame,
+            text: text_opt,
+            desc: desc_opt,
+            id: id_opt,
+            class_name: cls,
+            value: value_opt,
+            range: .None,
+            interactive: false,
+            checked: checked_opt,
+            selected: if selected { .Some(true) } else { .None },
+            disabled: if disabled { .Some(true) } else { .None },
+        }
+        let interactive = is_element_interactive(draft) || (traits & AX_TRAIT_KEYBOARD_KEY) != 0u64
+        out.push(InteractElement { interactive, ..move draft })
+    }
+
+    let children = ax_attr_children(el)
+    for cid in children {
+        if find_ax_elem_idx(elems, cid) is .Some(cidx) {
+            ax_walk_to_interact(elems, cidx, depth + 1, false, mut seen_oids, mut truncated_idxs, mut out)
+        }
+    }
+}
+
+priv fn ax_mark_truncated_reachable(
+    elems: Vec<AxDecodedElement>,
+    truncated_idxs: Vec<u64>,
+    mut seen_oids: Vec<u64>,
+) {
+    let queue: Vec<u64> = []
+    for start_idx in truncated_idxs {
+        if start_idx < elems.len() && !seen_oids.contains(elems[start_idx].oid) {
+            seen_oids.push(elems[start_idx].oid)
+            queue.push(start_idx)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur_idx = queue[head]
+        head += 1
+        let children = ax_attr_children(elems[cur_idx])
+        for cid in children {
+            if find_ax_elem_idx(elems, cid) is .Some(cidx) {
+                if !seen_oids.contains(elems[cidx].oid) {
+                    seen_oids.push(elems[cidx].oid)
+                    queue.push(cidx)
+                }
+            }
+        }
+    }
+}
+
+priv fn ax_walk_component(
+    elems: Vec<AxDecodedElement>,
+    start_idx: u64,
+    start_depth: u64,
+    is_root: bool,
+    mut seen_oids: Vec<u64>,
+    mut out: Vec<InteractElement>,
+) {
+    let truncated_idxs: Vec<u64> = []
+    ax_walk_to_interact(elems, start_idx, start_depth, is_root, mut seen_oids, mut truncated_idxs, mut out)
+    if !truncated_idxs.is_empty() {
+        ax_mark_truncated_reachable(elems, truncated_idxs, mut seen_oids)
+    }
+}
+
+/// Converts decoded `AxDecodedElement`s into blood-phone's compact `RawScreen` (with `InteractElement`s),
+/// ready for `InteractEngine`, `format_snapshot_compact`, and `format_snapshot_markdown`.
+pub fn ax_elements_to_raw_screen(elems: Vec<AxDecodedElement>) -> RawScreen {
+    let child_oids: Vec<u64> = []
+    for el in elems {
+        let cs = ax_attr_children(el)
+        for c in cs {
+            if !child_oids.contains(c) {
+                child_oids.push(c)
+            }
+        }
+    }
+
+    let root_idx: Option<u64> = .None
+    let best_area: i64 = -1
+    let i: u64 = 0
+    while i < elems.len() {
+        if !child_oids.contains(elems[i].oid) {
+            let area: i64 = if ax_attr_frame(elems[i]) is .Some(f) {
+                if f.width > 0 && f.height > 0 { f.width * f.height } else { 0 }
+            } else {
+                0
+            }
+            if area > best_area {
+                best_area = area
+                root_idx = .Some(i)
+            }
+        }
+        i += 1
+    }
+
+    let screen_size: Option<ScreenSize> = .None
+    let app_opt: Option<str> = .None
+    let seen_oids: Vec<u64> = []
+    let out_els: Vec<InteractElement> = []
+
+    if root_idx is .Some(ridx) {
+        let root_el = elems[ridx]
+        let is_container_root = !ax_attr_children(root_el).is_empty()
+        if is_container_root {
+            let lbl = trim_ecmascript(ax_attr_str(root_el, AX_ATTR_LABEL))
+            if !lbl.is_empty() {
+                app_opt = .Some(lbl)
+            }
+            if ax_attr_frame(root_el) is .Some(rf) {
+                if rf.width > 0 && rf.height > 0 {
+                    screen_size = .Some(ScreenSize { width: rf.width.to_u32(), height: rf.height.to_u32() })
+                }
+            }
+        }
+        ax_walk_component(elems, ridx, 0, is_container_root, mut seen_oids, mut out_els)
+    }
+
+    let j: u64 = 0
+    while j < elems.len() {
+        if !seen_oids.contains(elems[j].oid) && !child_oids.contains(elems[j].oid) {
+            ax_walk_component(elems, j, 1, false, mut seen_oids, mut out_els)
+        }
+        j += 1
+    }
+
+    let k: u64 = 0
+    while k < elems.len() {
+        if !seen_oids.contains(elems[k].oid) {
+            ax_walk_component(elems, k, 1, false, mut seen_oids, mut out_els)
+        }
+        k += 1
+    }
+
+    RawScreen {
+        size: screen_size,
+        app: app_opt,
+        elements: out_els,
+        formatted: .None,
+    }
+}
+
+/// Decodes one or more DVT-AX `NSKeyedArchiver` payloads directly into a `RawScreen`.
+pub fn decode_ax_archive_to_screen(payloads: Vec<Vec<u8>>) -> RawScreen {
+    let elems = decode_ax_translator_payloads(payloads)
+    ax_elements_to_raw_screen(elems)
+}
+
+/// One touch contact inside a 58-byte CoreDevice `mainTouchscreen` HID report.
+@derive(Copy, Eq, Show)
+pub struct HidTouchContact {
+    pub identity: u8,
+    pub touching: bool,
+    pub x: u16,
+    pub y: u16,
+}
+
+/// One timed HID touchscreen report generated by a tap or paced swipe plan.
+@derive(Eq)
+pub struct HidTimedTouchReport {
+    pub at_ms: u64,
+    pub down: bool,
+    pub x: u16,
+    pub y: u16,
+    pub report: Vec<u8>,
+}
+
+/// Hardware buttons supported by CoreDevice Indigo HID (`com.apple.coredevice.hid.indigo`).
+@derive(Copy, Eq, Show)
+pub enum HidHardwareButton {
+    Home,
+    Lock,
+    VolumeUp,
+    VolumeDown,
+}
+
+priv fn push_u48_le(mut out: std.bytes.Bytes, ts_in: u64) {
+    let ts = ts_in & 0x0000_FFFF_FFFF_FFFFu64
+    out.push_byte((ts & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 8) & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 32) & 0xFFu64).to_u8())
+    out.push_byte(((ts >> 40) & 0xFFu64).to_u8())
+}
+
+/// Builds a 19-byte CoreDevice digitizer/pointer HID report (`0x13`).
+/// Layout: `[0x13][x:i32 LE][y:i32 LE][00 00][ts:6 LE][00 00]`.
+pub fn encode_hid_digitizer_report(x: i32, y: i32, timestamp_48: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HID_DIGITIZER_REPORT_SIZE)
+    out.push_byte(HID_DIGITIZER_REPORT_ID)
+    out.push_u32_le(x.to_u32())
+    out.push_u32_le(y.to_u32())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_u48_le(mut out, timestamp_48)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+/// Builds a 58-byte CoreDevice `mainTouchscreen` single-contact HID report (`0x09`).
+/// Layout: `[0x09 0x01 0x05 state][x:u16 LE][y:u16 LE][32x00][02 00 00 00][ts:6 LE][8x00]`.
+pub fn encode_hid_touchscreen_report(state: u8, x: u16, y: u16, timestamp_48: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(HID_TOUCHSCREEN_REPORT_SIZE)
+    let buf = out.slice_mut(0, HID_TOUCHSCREEN_REPORT_SIZE)
+    buf[0] = HID_TOUCHSCREEN_REPORT_ID
+    buf[1] = 1u8
+    buf[2] = HID_TOUCHSCREEN_MAX_CONTACTS
+    buf[3] = state
+    buf[4] = (x & 0xFFu16).to_u8()
+    buf[5] = ((x >> 8) & 0xFFu16).to_u8()
+    buf[6] = (y & 0xFFu16).to_u8()
+    buf[7] = ((y >> 8) & 0xFFu16).to_u8()
+    buf[40] = 0x02u8
+    let ts = timestamp_48 & 0x0000_FFFF_FFFF_FFFFu64
+    buf[44] = (ts & 0xFFu64).to_u8()
+    buf[45] = ((ts >> 8) & 0xFFu64).to_u8()
+    buf[46] = ((ts >> 16) & 0xFFu64).to_u8()
+    buf[47] = ((ts >> 24) & 0xFFu64).to_u8()
+    buf[48] = ((ts >> 32) & 0xFFu64).to_u8()
+    buf[49] = ((ts >> 40) & 0xFFu64).to_u8()
+    out.into_vec()
+}
+
+/// Builds a 58-byte CoreDevice `mainTouchscreen` multi-contact HID report (0..=5 contacts).
+pub fn encode_hid_multitouch_report(
+    contacts: Vec<HidTouchContact>,
+    timestamp_48: u64,
+) -> Vec<u8> fails { TransportError } {
+    if contacts.len() > HID_TOUCHSCREEN_MAX_CONTACTS.to_u64() {
+        fail TransportError { message: "too many touchscreen contacts (${contacts.len()} > $HID_TOUCHSCREEN_MAX_CONTACTS)" }
+    }
+    let seen: Vec<u8> = []
+    for c in contacts {
+        if c.identity >= HID_TOUCHSCREEN_MAX_CONTACTS {
+            fail TransportError { message: "touchscreen contact identity ${c.identity} out of range (0..5)" }
+        }
+        if seen.contains(c.identity) {
+            fail TransportError { message: "duplicate touchscreen contact identity ${c.identity}" }
+        }
+        seen.push(c.identity)
+    }
+
+    let out = std.bytes.Bytes.zeroed(HID_TOUCHSCREEN_REPORT_SIZE)
+    let buf = out.slice_mut(0, HID_TOUCHSCREEN_REPORT_SIZE)
+    buf[0] = HID_TOUCHSCREEN_REPORT_ID
+    buf[1] = contacts.len().to_u8()
+    buf[2] = HID_TOUCHSCREEN_MAX_CONTACTS
+    let slot: u64 = 0
+    while slot < contacts.len() {
+        let c = contacts[slot]
+        let off = 3 + slot * 5
+        let state = (if c.touching { 0xC0u8 } else { 0x00u8 }) | c.identity
+        buf[off] = state
+        buf[off + 1] = (c.x & 0xFFu16).to_u8()
+        buf[off + 2] = ((c.x >> 8) & 0xFFu16).to_u8()
+        buf[off + 3] = (c.y & 0xFFu16).to_u8()
+        buf[off + 4] = ((c.y >> 8) & 0xFFu16).to_u8()
+        slot += 1
+    }
+    buf[40] = 0x02u8
+    let ts = timestamp_48 & 0x0000_FFFF_FFFF_FFFFu64
+    buf[44] = (ts & 0xFFu64).to_u8()
+    buf[45] = ((ts >> 8) & 0xFFu64).to_u8()
+    buf[46] = ((ts >> 16) & 0xFFu64).to_u8()
+    buf[47] = ((ts >> 24) & 0xFFu64).to_u8()
+    buf[48] = ((ts >> 32) & 0xFFu64).to_u8()
+    buf[49] = ((ts >> 40) & 0xFFu64).to_u8()
+    out.into_vec()
+}
+
+/// Wraps a raw HID report inside a `UniversalHidService` RemoteXPC send-report object.
+pub fn encode_uhid_send_report_xpc(service_id: u64, report: Vec<u8>) -> Vec<u8> fails { TransportError } {
+    let send_dict = XpcValue.Dict {
+        entries: [
+            XpcEntry { key: "_0", value: XpcValue.Data { bytes: report.clone() } },
+            XpcEntry { key: "_1", value: XpcValue.UInt64 { value: service_id } },
+        ],
+    }
+    let payload = XpcValue.Dict {
+        entries: [XpcEntry { key: "send", value: send_dict }],
+    }
+    let req = XpcValue.Dict {
+        entries: [
+            XpcEntry { key: "featureIdentifier", value: XpcValue.String { value: HID_FEATURE_UHID } },
+            XpcEntry { key: "messageType", value: XpcValue.String { value: "Request" } },
+            XpcEntry { key: "payload", value: payload },
+        ],
+    }
+    encode_xpc_object(req)?
+}
+
+/// Encodes a two-report CoreDevice tap (or long-press) sequence at `(x, y)` stamped `hold_ms` apart.
+pub fn encode_hid_tap(x: u16, y: u16, hold_ms: u64, ts0_ns: u64) -> Vec<HidTimedTouchReport> {
+    let down_rep = encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_CONTACT, x, y, ts0_ns)
+    let up_rep = encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_RELEASE, x, y, ts0_ns + hold_ms * 1_000_000)
+    [
+        HidTimedTouchReport { at_ms: 0, down: true, x, y, report: move down_rep },
+        HidTimedTouchReport { at_ms: hold_ms, down: false, x, y, report: move up_rep },
+    ]
+}
+
+priv fn swipe_rest_point(x: u16, y: u16, t_ms: f64) -> (u16, u16) {
+    let tick = (t_ms / HID_SWIPE_STEP_MS).to_u64()
+    if tick % 2 == 0 {
+        (x, y)
+    } else if y == 65_535u16 {
+        (x, y - 1u16)
+    } else {
+        (x, y + 1u16)
+    }
+}
+
+/// Encodes a paced CoreDevice swipe sequence matching `lusor-ios-native`: 80 ms initial rest,
+/// 10 ms travel samples (quadratic ease-out when held), optional jittered hold, and release.
+pub fn encode_hid_swipe(
+    start_x: u16,
+    start_y: u16,
+    end_x: u16,
+    end_y: u16,
+    duration_ms: f64,
+    hold_ms: f64,
+    ts0_ns: u64,
+) -> Vec<HidTimedTouchReport> {
+    let dur = if std.f64.is_finite(duration_ms) {
+        std.num.clamp(duration_ms, HID_SWIPE_MIN_DURATION_MS, HID_SWIPE_MAX_DURATION_MS)
+    } else {
+        300.0
+    }
+    let hold = if std.f64.is_finite(hold_ms) {
+        std.num.clamp(hold_ms, 0.0, HID_SWIPE_MAX_HOLD_MS)
+    } else {
+        0.0
+    }
+    let steps_raw = std.f64.ceil(dur / HID_SWIPE_STEP_MS).to_u64()
+    let steps = std.num.max(steps_raw, 2u64)
+
+    let out: Vec<HidTimedTouchReport> = Vec.with_capacity(steps + 4)
+    out.push(HidTimedTouchReport {
+        at_ms: 0,
+        down: true,
+        x: start_x,
+        y: start_y,
+        report: encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_CONTACT, start_x, start_y, ts0_ns),
+    })
+    let rest_ns = (HID_SWIPE_REST_MS * 1_000_000.0).to_u64()
+    out.push(HidTimedTouchReport {
+        at_ms: HID_SWIPE_REST_MS.to_u64(),
+        down: true,
+        x: start_x,
+        y: start_y,
+        report: encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_CONTACT, start_x, start_y, ts0_ns + rest_ns),
+    })
+
+    let i: u64 = 1
+    while i <= steps {
+        let t = i.to_f64() / steps.to_f64()
+        let d = if hold > 0.0 { 1.0 - (1.0 - t) * (1.0 - t) } else { t }
+        let px = std.num.clamp(std.f64.round(start_x.to_f64() + (end_x.to_f64() - start_x.to_f64()) * d), 0.0, 65_535.0).to_u16()
+        let py = std.num.clamp(std.f64.round(start_y.to_f64() + (end_y.to_f64() - start_y.to_f64()) * d), 0.0, 65_535.0).to_u16()
+        let at_f = HID_SWIPE_REST_MS + dur * t
+        let at_ns = (at_f * 1_000_000.0).to_u64()
+        out.push(HidTimedTouchReport {
+            at_ms: std.f64.round(at_f).to_u64(),
+            down: true,
+            x: px,
+            y: py,
+            report: encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_CONTACT, px, py, ts0_ns + at_ns),
+        })
+        i += 1
+    }
+
+    let end_ms = HID_SWIPE_REST_MS + dur
+    let ht = HID_SWIPE_STEP_MS
+    while ht < hold {
+        let (rx, ry) = swipe_rest_point(end_x, end_y, ht)
+        let at_f = end_ms + ht
+        let at_ns = (at_f * 1_000_000.0).to_u64()
+        out.push(HidTimedTouchReport {
+            at_ms: std.f64.round(at_f).to_u64(),
+            down: true,
+            x: rx,
+            y: ry,
+            report: encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_CONTACT, rx, ry, ts0_ns + at_ns),
+        })
+        ht += HID_SWIPE_STEP_MS
+    }
+
+    let lift_f = end_ms + (if hold > HID_SWIPE_STEP_MS { hold } else { HID_SWIPE_STEP_MS })
+    let lift_ns = (lift_f * 1_000_000.0).to_u64()
+    out.push(HidTimedTouchReport {
+        at_ms: std.f64.round(lift_f).to_u64(),
+        down: false,
+        x: end_x,
+        y: end_y,
+        report: encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_RELEASE, end_x, end_y, ts0_ns + lift_ns),
+    })
+    out
+}
+
+priv fn normalize_hid_scalar(cp: u32) -> u32 {
+    if cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x201Bu32 || cp == 0x2032u32 {
+        39u32
+    } else if cp == 0x201Cu32 || cp == 0x201Du32 || cp == 0x201Fu32 || cp == 0x2033u32 {
+        34u32
+    } else if cp == 0x2010u32 || cp == 0x2011u32 || cp == 0x2013u32 || cp == 0x2014u32 || cp == 0x2212u32 {
+        45u32
+    } else if cp == 0x00A0u32 || cp == 0x202Fu32 || cp == 0x2009u32 {
+        32u32
+    } else {
+        cp
+    }
+}
+
+/// Maps one Unicode scalar to its US-layout HID Keyboard/Keypad page (`0x07`) `(usage_code, needs_shift)`.
+pub fn hid_key_usage_for_char(raw_cp: u32) -> Option<(u64, bool)> {
+    let cp = normalize_hid_scalar(raw_cp)
+    if cp >= 97u32 && cp <= 122u32 {
+        return .Some((0x04u64 + (cp - 97u32).to_u64(), false))
+    }
+    if cp >= 65u32 && cp <= 90u32 {
+        return .Some((0x04u64 + (cp - 65u32).to_u64(), true))
+    }
+    if cp >= 49u32 && cp <= 57u32 {
+        return .Some((0x1Eu64 + (cp - 49u32).to_u64(), false))
+    }
+    if cp == 48u32 { return .Some((0x27u64, false)) }
+    if cp == 10u32 { return .Some((0x28u64, false)) }
+    if cp == 9u32 { return .Some((0x2Bu64, false)) }
+    if cp == 32u32 { return .Some((0x2Cu64, false)) }
+    if cp == 45u32 { return .Some((0x2Du64, false)) }
+    if cp == 95u32 { return .Some((0x2Du64, true)) }
+    if cp == 61u32 { return .Some((0x2Eu64, false)) }
+    if cp == 43u32 { return .Some((0x2Eu64, true)) }
+    if cp == 91u32 { return .Some((0x2Fu64, false)) }
+    if cp == 123u32 { return .Some((0x2Fu64, true)) }
+    if cp == 93u32 { return .Some((0x30u64, false)) }
+    if cp == 125u32 { return .Some((0x30u64, true)) }
+    if cp == 92u32 { return .Some((0x31u64, false)) }
+    if cp == 124u32 { return .Some((0x31u64, true)) }
+    if cp == 59u32 { return .Some((0x33u64, false)) }
+    if cp == 58u32 { return .Some((0x33u64, true)) }
+    if cp == 39u32 { return .Some((0x34u64, false)) }
+    if cp == 34u32 { return .Some((0x34u64, true)) }
+    if cp == 96u32 { return .Some((0x35u64, false)) }
+    if cp == 126u32 { return .Some((0x35u64, true)) }
+    if cp == 44u32 { return .Some((0x36u64, false)) }
+    if cp == 60u32 { return .Some((0x36u64, true)) }
+    if cp == 46u32 { return .Some((0x37u64, false)) }
+    if cp == 62u32 { return .Some((0x37u64, true)) }
+    if cp == 47u32 { return .Some((0x38u64, false)) }
+    if cp == 63u32 { return .Some((0x38u64, true)) }
+    if cp == 33u32 { return .Some((0x1Eu64, true)) }
+    if cp == 64u32 { return .Some((0x1Fu64, true)) }
+    if cp == 35u32 { return .Some((0x20u64, true)) }
+    if cp == 36u32 { return .Some((0x21u64, true)) }
+    if cp == 37u32 { return .Some((0x22u64, true)) }
+    if cp == 94u32 { return .Some((0x23u64, true)) }
+    if cp == 38u32 { return .Some((0x24u64, true)) }
+    if cp == 42u32 { return .Some((0x25u64, true)) }
+    if cp == 40u32 { return .Some((0x26u64, true)) }
+    if cp == 41u32 { return .Some((0x27u64, true)) }
+    .None
+}
+
+/// Maps a named key (`enter`, `return`, `backspace`, `delete`, `tab`, `escape`, `esc`) to HID page `0x07` usage.
+pub fn hid_named_key_usage(name: str) -> Option<u64> {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "enter" || low == "return" {
+        .Some(0x28u64)
+    } else if low == "backspace" || low == "delete" {
+        .Some(HID_USAGE_BACKSPACE)
+    } else if low == "tab" {
+        .Some(0x2Bu64)
+    } else if low == "escape" || low == "esc" {
+        .Some(0x29u64)
+    } else {
+        .None
+    }
+}
+
+/// Builds a 39-byte CoreDevice `mainKeyboard` usage-bitmap HID report (`0x01`).
+/// Layout: `[0x01][usage_bitmap:29][0x00][ts:6 LE][0x00 0x00]`.
+pub fn encode_hid_main_keyboard_report(
+    usages: Vec<u8>,
+    timestamp_48: u64,
+) -> Vec<u8> fails { TransportError } {
+    let out = std.bytes.Bytes.zeroed(HID_MAIN_KEYBOARD_REPORT_SIZE)
+    let buf = out.slice_mut(0, HID_MAIN_KEYBOARD_REPORT_SIZE)
+    buf[0] = HID_MAIN_KEYBOARD_REPORT_ID
+    for u in usages {
+        if u < 0x01u8 || u > 0xE7u8 {
+            fail TransportError { message: "HID keyboard usage $u outside supported range 0x01..=0xE7" }
+        }
+        let byte_idx = (u / 8u8).to_u64()
+        let mask = 1u8 << (u % 8u8)
+        buf[1 + byte_idx] = buf[1 + byte_idx] | mask
+    }
+    let ts = timestamp_48 & 0x0000_FFFF_FFFF_FFFFu64
+    buf[31] = (ts & 0xFFu64).to_u8()
+    buf[32] = ((ts >> 8) & 0xFFu64).to_u8()
+    buf[33] = ((ts >> 16) & 0xFFu64).to_u8()
+    buf[34] = ((ts >> 24) & 0xFFu64).to_u8()
+    buf[35] = ((ts >> 32) & 0xFFu64).to_u8()
+    buf[36] = ((ts >> 40) & 0xFFu64).to_u8()
+    out.into_vec()
+}
+
+/// Encodes one CoreDevice Indigo `IndigoKeyboardButtonEvent` RemoteXPC binary object.
+pub fn encode_hid_keyboard_xpc(usage_code: u64, down: bool) -> Vec<u8> fails { TransportError } {
+    let payload = XpcValue.Dict {
+        entries: [
+            XpcEntry { key: "usageCode", value: XpcValue.UInt64 { value: usage_code } },
+            XpcEntry { key: "state", value: XpcValue.UInt64 { value: if down { HID_BTN_DOWN } else { HID_BTN_UP } } },
+        ],
+    }
+    let msg = XpcValue.Dict {
+        entries: [
+            XpcEntry { key: "messageType", value: XpcValue.String { value: "IndigoKeyboardButtonEvent" } },
+            XpcEntry { key: "payload", value: payload },
+            XpcEntry { key: "featureIdentifier", value: XpcValue.String { value: HID_FEATURE_KEYBOARD } },
+        ],
+    }
+    encode_xpc_object(msg)?
+}
+
+/// Encodes one CoreDevice Indigo `IndigoButtonEvent` RemoteXPC binary object (Consumer page `0x0C`).
+pub fn encode_hid_button_xpc(button: HidHardwareButton, down: bool) -> Vec<u8> fails { TransportError } {
+    let usage_code: u64 = match button {
+        HidHardwareButton.Home => 0x40u64,
+        HidHardwareButton.Lock => 0x30u64,
+        HidHardwareButton.VolumeUp => 0xE9u64,
+        HidHardwareButton.VolumeDown => 0xEAu64,
+    }
+    let payload = XpcValue.Dict {
+        entries: [
+            XpcEntry { key: "state", value: XpcValue.UInt64 { value: if down { HID_BTN_DOWN } else { HID_BTN_UP } } },
+            XpcEntry { key: "usagePage", value: XpcValue.UInt64 { value: 0x0Cu64 } },
+            XpcEntry { key: "usageCode", value: XpcValue.UInt64 { value: usage_code } },
+        ],
+    }
+    let msg = XpcValue.Dict {
+        entries: [
+            XpcEntry { key: "messageType", value: XpcValue.String { value: "IndigoButtonEvent" } },
+            XpcEntry { key: "payload", value: payload },
+            XpcEntry { key: "featureIdentifier", value: XpcValue.String { value: HID_FEATURE_BUTTON } },
+        ],
+    }
+    encode_xpc_object(msg)?
+}
+
+priv fn hid_needs_autocap_guard(prev: Vec<u32>, limit: u64) -> bool {
+    let saw_space = false
+    let i = limit
+    while i > 0 {
+        i -= 1
+        let c = prev[i]
+        if c == 32u32 || c == 9u32 {
+            saw_space = true
+        } else if c == 10u32 {
+            return true
+        } else if c == 46u32 || c == 33u32 || c == 63u32 {
+            return saw_space
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes a full text-typing sequence into Indigo `IndigoKeyboardButtonEvent` RemoteXPC payloads,
+/// including optional Command-A + Delete clear and iOS auto-capitalization standalone Shift guard.
+pub fn encode_hid_type_text_xpc(text: str, clear: bool) -> Vec<Vec<u8>> fails { TransportError } {
+    let scalars: Vec<u32> = []
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let d = std.text.decode_char(text, pos)
+        let norm = normalize_hid_scalar(d.c)
+        if hid_key_usage_for_char(norm).is_none() {
+            fail TransportError { message: "no HID key mapping for Unicode scalar U+${norm}; nothing encoded" }
+        }
+        scalars.push(norm)
+        pos += d.len
+    }
+
+    let events: Vec<Vec<u8>> = []
+    if clear {
+        events.push(encode_hid_keyboard_xpc(HID_USAGE_GUI, true)?)
+        events.push(encode_hid_keyboard_xpc(HID_USAGE_A, true)?)
+        events.push(encode_hid_keyboard_xpc(HID_USAGE_A, false)?)
+        events.push(encode_hid_keyboard_xpc(HID_USAGE_GUI, false)?)
+        events.push(encode_hid_keyboard_xpc(HID_USAGE_BACKSPACE, true)?)
+        events.push(encode_hid_keyboard_xpc(HID_USAGE_BACKSPACE, false)?)
+    }
+
+    let idx: u64 = 0
+    while idx < scalars.len() {
+        let cp = scalars[idx]
+        let .Some((usage, shift)) = hid_key_usage_for_char(cp) else {
+            fail TransportError { message: "no HID key mapping for scalar $cp" }
+        }
+        let is_lower = cp >= 97u32 && cp <= 122u32
+        if is_lower && hid_needs_autocap_guard(scalars, idx) {
+            // INVARIANT: standalone Shift tap clears iOS Auto-Capitalization without moving caret.
+            events.push(encode_hid_keyboard_xpc(HID_USAGE_SHIFT, true)?)
+            events.push(encode_hid_keyboard_xpc(HID_USAGE_SHIFT, false)?)
+            events.push(encode_hid_keyboard_xpc(usage, true)?)
+            events.push(encode_hid_keyboard_xpc(usage, false)?)
+        } else if shift {
+            events.push(encode_hid_keyboard_xpc(HID_USAGE_SHIFT, true)?)
+            events.push(encode_hid_keyboard_xpc(usage, true)?)
+            events.push(encode_hid_keyboard_xpc(usage, false)?)
+            events.push(encode_hid_keyboard_xpc(HID_USAGE_SHIFT, false)?)
+        } else {
+            events.push(encode_hid_keyboard_xpc(usage, true)?)
+            events.push(encode_hid_keyboard_xpc(usage, false)?)
+        }
+        idx += 1
+    }
+    events
+}
+
+/// Builds a DTX `_requestChannelWithCode:identifier:` message opening a named DVT service channel.
+pub fn build_dvt_make_channel_message(
+    identifier: u32,
+    channel_code: u32,
+    service_name: str,
+) -> DtxMessage fails { TransportError } {
+    let selector = encode_nska_string("_requestChannelWithCode:identifier:")?
+    let svc_archive = encode_nska_string(service_name)?
+    DtxMessage {
+        header: DtxMessageHeader {
+            identifier,
+            conversation_index: 0,
+            channel: 0,
+            expects_reply: true,
+        },
+        payload_header: DtxPayloadHeader {
+            msg_type: DTX_MSG_TYPE_DISPATCH,
+        },
+        aux: [
+            DtxAuxValue.U32 { value: channel_code },
+            DtxAuxValue.Array { bytes: svc_archive },
+        ],
+        raw_data: selector,
+    }
+}
+
+/// Builds a DVT screenshot (`com.apple.instruments.server.services.screenshot`) `takeScreenshot` DTX request.
+pub fn build_dvt_screenshot_request_message(
+    identifier: u32,
+    channel: i32,
+) -> DtxMessage fails { TransportError } {
+    let selector = encode_nska_string(DVT_SCREENSHOT_METHOD)?
+    DtxMessage {
+        header: DtxMessageHeader {
+            identifier,
+            conversation_index: 0,
+            channel,
+            expects_reply: true,
+        },
+        payload_header: DtxPayloadHeader {
+            msg_type: DTX_MSG_TYPE_DISPATCH,
+        },
+        aux: [],
+        raw_data: selector,
+    }
+}
+
+priv fn validate_dvt_screenshot_png_bounded(bytes: [u8], max_bytes: u64) -> Vec<u8> fails { TransportError } {
+    if bytes.is_empty() {
+        fail TransportError { message: "DVT screenshot response payload is empty" }
+    }
+    if bytes.len() > max_bytes {
+        fail TransportError { message: "DVT screenshot payload (${bytes.len()} bytes) exceeds maximum limit ($max_bytes bytes)" }
+    }
+    if !is_valid_png(bytes) {
+        fail TransportError { message: "DVT screenshot payload missing valid PNG magic header (${bytes.len()} bytes)" }
+    }
+    bytes.to_vec()
+}
+
+/// Validates PNG magic header and bounded payload size for a DVT/CoreDevice screenshot buffer.
+pub fn validate_dvt_screenshot_png(bytes: [u8]) -> Vec<u8> fails { TransportError } {
+    validate_dvt_screenshot_png_bounded(bytes, DVT_SCREENSHOT_MAX_BYTES)?
+}
+
+priv fn extract_png_from_blob(raw: [u8]) -> Vec<u8> fails { TransportError } {
+    if raw.is_empty() {
+        fail TransportError { message: "DVT screenshot payload is empty" }
+    }
+    if raw.len() > DVT_SCREENSHOT_MAX_BYTES {
+        fail TransportError { message: "DVT screenshot blob (${raw.len()} bytes) exceeds maximum limit ($DVT_SCREENSHOT_MAX_BYTES bytes)" }
+    }
+    if is_valid_png(raw) {
+        return validate_dvt_screenshot_png(raw)?
+    }
+
+    let plist = decode_plist(raw)?
+    if plist is PlistValue.Data { bytes } {
+        return validate_dvt_screenshot_png(bytes.view_of())?
+    }
+    if plist_dict_data(plist, "image") is .Some(img) {
+        return validate_dvt_screenshot_png(img.view_of())?
+    }
+    if plist_dict_array(plist, "$$objects").is_some() {
+        let resolved = decode_nska_root(raw)?
+        if resolved is NskaValue.Data { bytes } {
+            return validate_dvt_screenshot_png(bytes.view_of())?
+        }
+        fail TransportError { message: "DVT screenshot NSKeyedArchiver root is not NSData" }
+    }
+    fail TransportError { message: "DVT screenshot response does not contain PNG image data" }
+}
+
+/// Extracts and validates a PNG screenshot from a DVT `takeScreenshot` DTX reply message
+/// (supporting NSKeyedArchiver `NSData`, plain bplist `Data`, raw PNG, or aux-carried `NSData`).
+pub fn extract_dvt_screenshot_png(msg: DtxMessage) -> Vec<u8> fails { TransportError } {
+    if !msg.raw_data.is_empty() {
+        return extract_png_from_blob(msg.raw_data.view_of())?
+    }
+    for v in msg.aux {
+        if v is DtxAuxValue.Array { bytes } {
+            if !bytes.is_empty() {
+                return extract_png_from_blob(bytes.view_of())?
+            }
+        }
+    }
+    fail TransportError { message: "DVT screenshot response missing image data" }
+}
+
+/// Deterministic in-memory self-check for pure-Blood CoreDevice service codecs (NSKeyedArchiver AX,
+/// CoreDevice IOHIDEvent tap/swipe/keyboard, and DVT screenshot), linked into `blood-phone doctor`.
+pub fn apple_services_self_check() -> bool {
+    let res: Result<bool, TransportError> = try {
+        let cls_resp: Vec<PlistEntry> = []
+        plist_dict_set(mut cls_resp, "$$classname", PlistValue.String { value: "AXPTranslatorResponse" })
+        let cls_obj: Vec<PlistEntry> = []
+        plist_dict_set(mut cls_obj, "$$classname", PlistValue.String { value: "AXPTranslationObject" })
+        let cls_dict: Vec<PlistEntry> = []
+        plist_dict_set(mut cls_dict, "$$classname", PlistValue.String { value: "NSDictionary" })
+        let cls_val: Vec<PlistEntry> = []
+        plist_dict_set(mut cls_val, "$$classname", PlistValue.String { value: "NSValue" })
+        let cls_arr: Vec<PlistEntry> = []
+        plist_dict_set(mut cls_arr, "$$classname", PlistValue.String { value: "NSArray" })
+
+        let btn_obj: Vec<PlistEntry> = []
+        plist_dict_set(mut btn_obj, "$$class", PlistValue.Uid { value: 2 })
+        plist_dict_set(mut btn_obj, "objectID", PlistValue.Int { value: 101 })
+        plist_dict_set(mut btn_obj, "pid", PlistValue.Int { value: 55 })
+
+        let rect_val: Vec<PlistEntry> = []
+        plist_dict_set(mut rect_val, "$$class", PlistValue.Uid { value: 4 })
+        plist_dict_set(mut rect_val, "NS.rectval", PlistValue.Uid { value: 9 })
+
+        let roles_arr: Vec<PlistEntry> = []
+        plist_dict_set(mut roles_arr, "$$class", PlistValue.Uid { value: 5 })
+        plist_dict_set(mut roles_arr, "NS.objects", PlistValue.Array { items: [PlistValue.Uid { value: 10 }] })
+
+        let rd_dict: Vec<PlistEntry> = []
+        plist_dict_set(mut rd_dict, "$$class", PlistValue.Uid { value: 3 })
+        plist_dict_set(mut rd_dict, "NS.keys", PlistValue.Array {
+            items: [PlistValue.Uid { value: 11 }, PlistValue.Uid { value: 12 }, PlistValue.Uid { value: 13 }],
+        })
+        plist_dict_set(mut rd_dict, "NS.objects", PlistValue.Array {
+            items: [PlistValue.Uid { value: 14 }, PlistValue.Uid { value: 7 }, PlistValue.Uid { value: 8 }],
+        })
+
+        let resp_dict: Vec<PlistEntry> = []
+        plist_dict_set(mut resp_dict, "$$class", PlistValue.Uid { value: 1 })
+        plist_dict_set(mut resp_dict, "attribute", PlistValue.Int { value: 0 })
+        plist_dict_set(mut resp_dict, "associatedTranslationObject", PlistValue.Uid { value: 6 })
+        plist_dict_set(mut resp_dict, "resultData", PlistValue.Uid { value: 15 })
+
+        let top_e: Vec<PlistEntry> = []
+        plist_dict_set(mut top_e, "root", PlistValue.Uid { value: 16 })
+        let arch_e: Vec<PlistEntry> = []
+        plist_dict_set(mut arch_e, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+        plist_dict_set(mut arch_e, "$$version", PlistValue.Int { value: 100_000 })
+        plist_dict_set(mut arch_e, "$$top", PlistValue.Dict { entries: top_e })
+        plist_dict_set(mut arch_e, "$$objects", PlistValue.Array {
+            items: [
+                PlistValue.String { value: "$$null" },
+                PlistValue.Dict { entries: cls_resp },
+                PlistValue.Dict { entries: cls_obj },
+                PlistValue.Dict { entries: cls_dict },
+                PlistValue.Dict { entries: cls_val },
+                PlistValue.Dict { entries: cls_arr },
+                PlistValue.Dict { entries: btn_obj },
+                PlistValue.Dict { entries: rect_val },
+                PlistValue.Dict { entries: roles_arr },
+                PlistValue.String { value: "{{16, 120}, {360, 44}}" },
+                PlistValue.String { value: "Button" },
+                PlistValue.String { value: AX_ATTR_LABEL },
+                PlistValue.String { value: AX_ATTR_FRAME_SCREEN },
+                PlistValue.String { value: AX_ATTR_ROLE_DESC },
+                PlistValue.String { value: "Wi-Fi" },
+                PlistValue.Dict { entries: rd_dict },
+                PlistValue.Dict { entries: resp_dict },
+            ],
+        })
+        let ax_bplist = encode_bplist(PlistValue.Dict { entries: arch_e })?
+        let ax_screen = decode_ax_archive_to_screen([move ax_bplist])
+        if ax_screen.elements.len() != 1 || ax_screen.elements[0].text != .Some("Wi-Fi") {
+            return false
+        }
+
+        let tap = encode_hid_tap(16_384u16, 32_768u16, HID_TAP_DEFAULT_HOLD_MS, 1_000_000u64)
+        if tap.len() != 2 || tap[0].report.len() != HID_TOUCHSCREEN_REPORT_SIZE {
+            return false
+        }
+        let uhid_xpc = encode_uhid_send_report_xpc(HID_SURFACE_MAIN_TOUCHSCREEN, tap[0].report.clone())?
+        if uhid_xpc.len() < 16 { return false }
+        let dig = encode_hid_digitizer_report(100, 200, 1_000u64)
+        if dig.len() != HID_DIGITIZER_REPORT_SIZE { return false }
+        let mt = encode_hid_multitouch_report([
+            HidTouchContact { identity: 0u8, touching: true, x: 100u16, y: 200u16 },
+        ], 1_000u64)?
+        if mt.len() != HID_TOUCHSCREEN_REPORT_SIZE { return false }
+        let swipe = encode_hid_swipe(100u16, 400u16, 100u16, 100u16, 100.0, 0.0, 0u64)
+        if swipe.len() < 5 { return false }
+        let kbd_rep = encode_hid_main_keyboard_report([0x04u8], 100u64)?
+        if kbd_rep.len() != HID_MAIN_KEYBOARD_REPORT_SIZE { return false }
+        let typed_ev = encode_hid_type_text_xpc("Hi", false)?
+        if typed_ev.len() < 4 { return false }
+        let btn_ev = encode_hid_button_xpc(HidHardwareButton.Home, true)?
+        if btn_ev.len() < 16 { return false }
+        if hid_named_key_usage("enter") != .Some(0x28u64) { return false }
+
+        let ch_msg = build_dvt_make_channel_message(1u32, 1u32, DVT_SCREENSHOT_SERVICE)?
+        if encode_dtx_message(ch_msg).len() < 48 { return false }
+        let shot_req = build_dvt_screenshot_request_message(2u32, 1i32)?
+        if encode_dtx_message(shot_req).len() < 48 { return false }
+        let sample_png: Vec<u8> = [
+            0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        ]
+        let shot_top: Vec<PlistEntry> = []
+        plist_dict_set(mut shot_top, "root", PlistValue.Uid { value: 1 })
+        let shot_arch: Vec<PlistEntry> = []
+        plist_dict_set(mut shot_arch, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+        plist_dict_set(mut shot_arch, "$$version", PlistValue.Int { value: 100_000 })
+        plist_dict_set(mut shot_arch, "$$top", PlistValue.Dict { entries: shot_top })
+        plist_dict_set(mut shot_arch, "$$objects", PlistValue.Array {
+            items: [PlistValue.String { value: "$$null" }, PlistValue.Data { bytes: sample_png.clone() }],
+        })
+        let shot_resp_data = encode_bplist(PlistValue.Dict { entries: shot_arch })?
+        let extracted = extract_dvt_screenshot_png(DtxMessage {
+            header: DtxMessageHeader { identifier: 2u32, conversation_index: 1, channel: 1, expects_reply: false },
+            payload_header: DtxPayloadHeader { msg_type: DTX_MSG_TYPE_OBJECT },
+            aux: [],
+            raw_data: shot_resp_data,
+        })?
+        extracted == sample_png
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}

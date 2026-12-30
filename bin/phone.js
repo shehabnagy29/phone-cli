@@ -2,17 +2,17 @@
 "use strict";
 
 const { spawnSync } = require("node:child_process");
-const { createHash } = require("node:crypto");
+const { createHash, randomBytes } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const pkg = require("../package.json");
 const RAW_VERSION_OVERRIDE =
   process.env.PHONE_CLI_VERSION && process.env.PHONE_CLI_VERSION.trim();
 const RAW_BASE_URL_OVERRIDE =
   process.env.PHONE_CLI_BASE_URL && process.env.PHONE_CLI_BASE_URL.trim();
-const VERSION = RAW_VERSION_OVERRIDE || pkg.version || "0.6.1";
+const DEFAULT_BINARY_VERSION = "0.7.2";
+const VERSION = RAW_VERSION_OVERRIDE || DEFAULT_BINARY_VERSION;
 const REPO_BASE =
   RAW_BASE_URL_OVERRIDE ||
   "https://github.com/lusor-ai/phone-cli/releases/download";
@@ -68,6 +68,109 @@ function dirExists(p) {
     return fs.statSync(p).isDirectory();
   } catch {
     return false;
+  }
+}
+
+function findSafeExtractedFile(rootDir, segments) {
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(rootDir);
+  } catch {
+    return null;
+  }
+
+  let cur = rootDir;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\")) {
+      return null;
+    }
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      return null;
+    }
+    if (st.isSymbolicLink()) {
+      return null;
+    }
+    const isLast = i === segments.length - 1;
+    if (isLast ? !st.isFile() : !st.isDirectory()) {
+      return null;
+    }
+  }
+
+  let realFile;
+  try {
+    realFile = fs.realpathSync(cur);
+  } catch {
+    return null;
+  }
+  const expectedRel = path.join(...segments);
+  const actualRel = path.relative(realRoot, realFile);
+  if (actualRel !== expectedRel || actualRel.startsWith("..") || path.isAbsolute(actualRel)) {
+    return null;
+  }
+  return cur;
+}
+
+function installOptionalAndroidDex(tmpDir, cacheRoot) {
+  const extractedDex = findSafeExtractedFile(tmpDir, ["android-engine", "classes.dex"]);
+  if (!extractedDex) {
+    return;
+  }
+
+  const dexDir = path.join(cacheRoot, "android-engine");
+  let dexDirExists = false;
+  try {
+    const st = fs.lstatSync(dexDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing to install android-engine into non-directory or symlink: ${dexDir}`);
+    }
+    dexDirExists = true;
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  if (!dexDirExists) {
+    fs.mkdirSync(dexDir, { recursive: true, mode: 0o755 });
+  }
+  const data = fs.readFileSync(extractedDex);
+  const tmpPath = path.join(dexDir, `.classes.dex.${randomBytes(6).toString("hex")}.tmp`);
+  const destPath = path.join(dexDir, "classes.dex");
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  let createdTmp = false;
+  try {
+    fd = fs.openSync(tmpPath, flags, 0o644);
+    createdTmp = true;
+    fs.writeFileSync(fd, data);
+    if (process.platform !== "win32") {
+      fs.fchmodSync(fd, 0o644);
+    }
+    fs.closeSync(fd);
+    fd = undefined;
+    const destDirStat = fs.lstatSync(dexDir);
+    if (destDirStat.isSymbolicLink() || !destDirStat.isDirectory()) {
+      throw new Error(`Refusing to install android-engine into non-directory or symlink: ${dexDir}`);
+    }
+    fs.renameSync(tmpPath, destPath);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    if (createdTmp) {
+      fs.rmSync(tmpPath, { force: true });
+    }
+    throw err;
   }
 }
 
@@ -192,14 +295,15 @@ async function ensureDownloadedBinary(target) {
     fs.writeFileSync(archivePath, archiveBuf);
     extractArchive(archivePath, tmpDir, target.ext);
 
-    const extractedBin = path.join(tmpDir, target.bin);
-    if (!fileExists(extractedBin)) {
+    const extractedBin = findSafeExtractedFile(tmpDir, [target.bin]);
+    if (!extractedBin) {
       throw new Error(`Archive ${archiveName} did not contain ${target.bin}`);
     }
-    fs.renameSync(extractedBin, cachedBin);
+    installOptionalAndroidDex(tmpDir, cacheRoot);
     if (process.platform !== "win32") {
-      fs.chmodSync(cachedBin, 0o755);
+      fs.chmodSync(extractedBin, 0o755);
     }
+    fs.renameSync(extractedBin, cachedBin);
     return cachedBin;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

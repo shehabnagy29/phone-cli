@@ -7,7 +7,8 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use idevice::services::core_device::{
-    ButtonState, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
+    ButtonState, DigitizerEdge, DigitizerEventType, DigitizerTarget, TOUCHSCREEN_STATE_CONTACT,
+    TOUCHSCREEN_STATE_RELEASE, build_touchscreen_report,
 };
 
 use idevice::tcp::adapter::{Acked, Counts};
@@ -68,6 +69,7 @@ fn err(what: String) -> impl FnOnce(idevice::IdeviceError) -> Error {
 /// false the release goes out right after the press. Returns the send gap.
 async fn touch_pair(
     u: &mut Hid,
+    service_id: u64,
     x: u16,
     y: u16,
     hold_ms: u64,
@@ -76,18 +78,24 @@ async fn touch_pair(
     let ts0 = now_ns();
     let t0 = Instant::now();
     u.xpc
-        .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, Some(ts0))
+        .send_report(
+            service_id,
+            build_touchscreen_report(TOUCHSCREEN_STATE_CONTACT, x, y, Some(ts0)),
+        )
         .await?;
     let hold = Duration::from_millis(hold_ms);
     if sleep && t0.elapsed() < hold {
         tokio::time::sleep(hold - t0.elapsed()).await;
     }
     u.xpc
-        .send_touchscreen(
-            TOUCHSCREEN_STATE_RELEASE,
-            x,
-            y,
-            Some(ts0 + hold_ms * 1_000_000),
+        .send_report(
+            service_id,
+            build_touchscreen_report(
+                TOUCHSCREEN_STATE_RELEASE,
+                x,
+                y,
+                Some(ts0 + hold_ms * 1_000_000),
+            ),
         )
         .await?;
     Ok(t0.elapsed())
@@ -98,8 +106,8 @@ const TAP_LONG_PRESS_RISK: Duration = Duration::from_millis(350);
 
 /// Press and release back to back, stamped 50 ms apart; fails only if the
 /// release went out past 350 ms after the press, and warns past 80 ms.
-pub(crate) async fn tap(u: &mut Hid, x: u16, y: u16) -> Result<()> {
-    let gap = touch_pair(u, x, y, 50, false)
+pub(crate) async fn tap(u: &mut Hid, service_id: u64, x: u16, y: u16) -> Result<()> {
+    let gap = touch_pair(u, service_id, x, y, 50, false)
         .await
         .map_err(err(format!("tap ({x},{y})")))?;
     let ms = gap.as_millis();
@@ -117,11 +125,139 @@ pub(crate) async fn tap(u: &mut Hid, x: u16, y: u16) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn long_press(u: &mut Hid, x: u16, y: u16, ms: u32) -> Result<()> {
-    touch_pair(u, x, y, ms.clamp(300, 3000) as u64, true)
+pub(crate) async fn long_press(
+    u: &mut Hid,
+    service_id: u64,
+    x: u16,
+    y: u16,
+    ms: u32,
+) -> Result<()> {
+    touch_pair(u, service_id, x, y, ms.clamp(300, 3000) as u64, true)
         .await
         .map(|_| ())
         .map_err(err(format!("long press ({x},{y})")))
+}
+
+/// Tap via `IndigoHidClient::send_digitizer` targeting a specific display.
+pub(crate) async fn indigo_tap(
+    i: &mut Indigo,
+    point: (f64, f64),
+    target: DigitizerTarget,
+) -> Result<()> {
+    let r = async {
+        i.xpc
+            .send_digitizer(
+                point,
+                None,
+                DigitizerEventType::Start,
+                DigitizerEdge::None,
+                target,
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        i.xpc
+            .send_digitizer(
+                point,
+                None,
+                DigitizerEventType::End,
+                DigitizerEdge::None,
+                target,
+            )
+            .await
+    };
+    r.await
+        .map_err(err(format!("indigo tap ({:.1},{:.1})", point.0, point.1)))
+}
+
+/// Long press via `IndigoHidClient::send_digitizer` targeting a specific display.
+pub(crate) async fn indigo_long_press(
+    i: &mut Indigo,
+    point: (f64, f64),
+    ms: u32,
+    target: DigitizerTarget,
+) -> Result<()> {
+    let hold = Duration::from_millis(u64::from(ms.clamp(300, 3000)));
+    let r = async {
+        i.xpc
+            .send_digitizer(
+                point,
+                None,
+                DigitizerEventType::Start,
+                DigitizerEdge::None,
+                target,
+            )
+            .await?;
+        tokio::time::sleep(hold).await;
+        i.xpc
+            .send_digitizer(
+                point,
+                None,
+                DigitizerEventType::End,
+                DigitizerEdge::None,
+                target,
+            )
+            .await
+    };
+    r.await.map_err(err(format!(
+        "indigo long press ({:.1},{:.1})",
+        point.0, point.1
+    )))
+}
+
+/// Paced drag via `IndigoHidClient::send_digitizer` targeting a specific display.
+pub(crate) async fn indigo_drag(
+    i: &mut Indigo,
+    a: (f64, f64),
+    b: (f64, f64),
+    spec: &Spec,
+    target: DigitizerTarget,
+) -> Result<()> {
+    let steps = ((spec.duration_ms / swipe::STEP_MS).round() as usize).max(2);
+    let step_delay = Duration::from_micros(((spec.duration_ms / steps as f64) * 1000.0) as u64);
+    let r = async {
+        i.xpc
+            .send_digitizer(
+                a,
+                None,
+                DigitizerEventType::Start,
+                DigitizerEdge::None,
+                target,
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(swipe::REST_MS as u64)).await;
+        for idx in 1..=steps {
+            let t = idx as f64 / steps as f64;
+            let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            i.xpc
+                .send_digitizer(
+                    p,
+                    None,
+                    DigitizerEventType::Position,
+                    DigitizerEdge::None,
+                    target,
+                )
+                .await?;
+            if idx < steps && !step_delay.is_zero() {
+                tokio::time::sleep(step_delay).await;
+            }
+        }
+        if spec.hold_ms > 0.0 {
+            tokio::time::sleep(Duration::from_millis(spec.hold_ms.round() as u64)).await;
+        }
+        i.xpc
+            .send_digitizer(
+                b,
+                None,
+                DigitizerEventType::End,
+                DigitizerEdge::None,
+                target,
+            )
+            .await
+    };
+    r.await.map_err(err(format!(
+        "indigo drag ({:.1},{:.1})->({:.1},{:.1})",
+        a.0, a.1, b.0, b.1
+    )))
 }
 
 /// How long a held drag waits after its lift for the phone's ACK (one round trip, bounded).
@@ -288,7 +424,12 @@ trait Touch {
     fn counts(&self) -> impl Future<Output = Option<Counts>> + Send + 'static;
 }
 
-impl Touch for Hid {
+struct SurfaceHid<'a> {
+    hid: &'a mut Hid,
+    service_id: u64,
+}
+
+impl Touch for SurfaceHid<'_> {
     async fn send(
         &mut self,
         down: bool,
@@ -301,15 +442,21 @@ impl Touch for Hid {
         } else {
             TOUCHSCREEN_STATE_RELEASE
         };
-        self.xpc.send_touchscreen(state, x, y, Some(ts)).await
+        self.hid
+            .xpc
+            .send_report(
+                self.service_id,
+                build_touchscreen_report(state, x, y, Some(ts)),
+            )
+            .await
     }
 
     fn acked(&mut self) -> impl Future<Output = Option<Acked>> + Send + 'static {
-        self.acks.acked()
+        self.hid.acks.acked()
     }
 
     fn counts(&self) -> impl Future<Output = Option<Counts>> + Send + 'static {
-        self.acks.counts()
+        self.hid.acks.counts()
     }
 }
 
@@ -319,12 +466,14 @@ impl Touch for Hid {
 /// up to [`LIFT_ACK_WAIT`] for the lift ACK and returns [`Hold`] diagnostics.
 pub(crate) async fn drag(
     u: &mut Hid,
+    service_id: u64,
     a: (u16, u16),
     b: (u16, u16),
     spec: &Spec,
 ) -> Result<Option<Hold>> {
     let evs = swipe::swipe_events(a, b, spec);
-    let d = play(u, &evs, spec)
+    let mut surface = SurfaceHid { hid: u, service_id };
+    let d = play(&mut surface, &evs, spec)
         .await
         .map_err(err(format!("drag ({},{})->({},{})", a.0, a.1, b.0, b.1)))?;
     Ok(d.map(|d| {

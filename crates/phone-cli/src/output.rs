@@ -1,7 +1,7 @@
 //! Compact text and structured JSON output helpers plus base64 utilities.
 
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 
 use lusor_drivers::interact::{InteractElement, SnapshotScreen, StaleRefError};
 use lusor_format::trim_js_whitespace;
@@ -212,6 +212,150 @@ pub fn write_json_stdout<T: Serialize>(value: &T, exit_code: u8) -> u8 {
     }
 }
 
+/// Environment and terminal signals evaluated by [`should_emit_interactive_notice_with`]
+/// to keep optional update banners and interactive stderr notices silent for coding agents,
+/// piped subprocesses, CI runs, JSON mode, and MCP sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct InteractiveNoticeContext {
+    /// Whether stdout is attached to an interactive terminal.
+    pub stdout_is_terminal: bool,
+    /// Whether stderr is attached to an interactive terminal.
+    pub stderr_is_terminal: bool,
+    /// Whether JSON output (`--json` or `--format json`) was requested.
+    pub json_mode: bool,
+    /// Whether the command is running in MCP server mode (`phone mcp`).
+    pub mcp_mode: bool,
+}
+
+const INTERACTIVE_NOTICE_DISABLE_ENV_VARS: [&str; 3] =
+    ["CI", "NO_UPDATE_NOTIFIER", "PHONE_CLI_NO_UPDATE_NOTIFIER"];
+
+fn env_flag_truthy(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("0")
+        && !trimmed.eq_ignore_ascii_case("false")
+}
+
+/// Returns `true` when raw CLI arguments request JSON output (`--json`, `--format json`,
+/// or `--format=json`) before any `--` argument separator.
+#[must_use]
+pub fn args_request_json(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" || arg.eq_ignore_ascii_case("--format=json") {
+            return true;
+        }
+        if arg == "--format"
+            && args
+                .get(i + 1)
+                .is_some_and(|v| v.eq_ignore_ascii_case("json"))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when raw CLI arguments invoke `phone mcp` (skipping global flag values)
+/// before any `--` argument separator.
+#[must_use]
+pub fn args_request_mcp(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-d" | "--device"
+                | "--platform"
+                | "--ios-host"
+                | "--wda-url"
+                | "--vphone-sock"
+                | "--vphone-url"
+                | "--x86sim-bin"
+                | "--x86sim-url"
+                | "--x86sim-sock"
+                | "--daemon-sock"
+                | "--session"
+                | "--id"
+                | "--lease"
+                | "--wait-secs"
+                | "--format"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return arg.eq_ignore_ascii_case("mcp");
+    }
+    false
+}
+
+/// Pure, deterministic predicate deciding whether optional CLI update banners or
+/// interactive notices may be emitted to stderr.
+///
+/// Returns `true` only when both stdout and stderr are terminals, neither JSON nor MCP
+/// mode is active, and none of `CI`, `NO_UPDATE_NOTIFIER`, or
+/// `PHONE_CLI_NO_UPDATE_NOTIFIER` is set to a truthy value.
+#[must_use]
+pub fn should_emit_interactive_notice_with<F>(ctx: InteractiveNoticeContext, mut get_env: F) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if !ctx.stdout_is_terminal || !ctx.stderr_is_terminal || ctx.json_mode || ctx.mcp_mode {
+        return false;
+    }
+    for key in INTERACTIVE_NOTICE_DISABLE_ENV_VARS {
+        if get_env(key).as_deref().is_some_and(env_flag_truthy) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` only when the current process is an interactive human terminal where
+/// optional update banners or Ctrl-C hints are safe to emit on stderr.
+///
+/// Always returns `false` when stdout or stderr is non-TTY/piped, in JSON mode, in MCP
+/// mode, or when `CI`, `NO_UPDATE_NOTIFIER`, or `PHONE_CLI_NO_UPDATE_NOTIFIER` is set.
+#[must_use]
+pub fn should_emit_interactive_notice(json_mode: bool, mcp_mode: bool) -> bool {
+    let ctx = InteractiveNoticeContext {
+        stdout_is_terminal: io::stdout().is_terminal(),
+        stderr_is_terminal: io::stderr().is_terminal(),
+        json_mode,
+        mcp_mode,
+    };
+    should_emit_interactive_notice_with(ctx, |k| std::env::var(k).ok())
+}
+
+/// Evaluates [`should_emit_interactive_notice`] directly from raw CLI arguments (checking
+/// `--json`, `--format json`, and `mcp`) plus terminal and environment checks.
+#[must_use]
+pub fn should_emit_interactive_notice_for_args(args: &[String]) -> bool {
+    should_emit_interactive_notice(args_request_json(args), args_request_mcp(args))
+}
+
+/// Emits an optional interactive notice to stderr only when
+/// [`should_emit_interactive_notice`] returns `true`.
+pub fn emit_interactive_notice(text: &str, json_mode: bool, mcp_mode: bool) {
+    if should_emit_interactive_notice(json_mode, mcp_mode) {
+        write_stderr_line(text);
+    }
+}
+
 /// Emits a [`CommandOutput`] in either text or `--json` mode.
 #[must_use]
 pub fn emit_output(output: &CommandOutput, json_mode: bool) -> u8 {
@@ -246,6 +390,8 @@ pub fn is_element_interactive(el: &InteractElement) -> bool {
     if lower.contains("button")
         || lower.contains("edittext")
         || lower.contains("textfield")
+        || lower.contains("textarea")
+        || lower.contains("combobox")
         || lower.contains("securetextfield")
         || lower.contains("searchfield")
         || lower.contains("textinput")
@@ -263,6 +409,11 @@ pub fn is_element_interactive(el: &InteractElement) -> bool {
         || lower.contains("link")
         || lower.contains("tab")
         || lower.contains("menuitem")
+        || lower.contains("menubaritem")
+        || lower.contains("disclosuretriangle")
+        || lower.contains("incrementor")
+        || lower.contains("segmentedcontrol")
+        || lower.contains("colorwell")
         || lower.contains("cell")
     {
         return true;
@@ -328,6 +479,8 @@ pub fn short_role(class: &str) -> &'static str {
         "search"
     } else if lower.contains("edittext")
         || lower.contains("textfield")
+        || lower.contains("textarea")
+        || lower.contains("combobox")
         || lower.contains("textinput")
         || lower.contains("autocompletetextview")
         || lower.contains("xcuielementtypetextview")
@@ -344,8 +497,10 @@ pub fn short_role(class: &str) -> &'static str {
         "slider"
     } else if lower.contains("picker") {
         "picker"
-    } else if lower.contains("button") {
+    } else if lower.contains("button") || lower.contains("disclosuretriangle") {
         "button"
+    } else if lower.contains("menuitem") || lower.contains("menubaritem") {
+        "menu"
     } else if lower.contains("link") {
         "link"
     } else if lower.contains("tab") {

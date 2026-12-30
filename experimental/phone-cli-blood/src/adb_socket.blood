@@ -1,0 +1,653 @@
+namespace phone_cli_blood
+
+pub const ADB_DEFAULT_PORT: u16 = 5037
+priv const ADB_SOCKET_CONNECT_TIMEOUT_MS: u64 = 1_500
+priv const ADB_SOCKET_IO_TIMEOUT_MS: u64 = 20_000
+priv const ADB_SOCKET_MAX_PAYLOAD_BYTES: u64 = 33_554_432
+priv const ADB_EXIT_MARKER: str = "__BLOOD_ADB_EXIT="
+
+/// Resolved endpoint target for the native ADB TCP socket client.
+@derive(Eq)
+pub enum AdbSocketTarget {
+    Tcp { host: str, port: u16, is_v6: bool },
+    FallbackToBinary { reason: str },
+}
+
+/// Outcome of an ADB native TCP socket attempt distinguishing unreachable daemon from protocol errors.
+pub enum AdbSocketError {
+    Unreachable { message: str },
+    Protocol { message: str },
+}
+
+priv fn adb_socket_err_msg(e: AdbSocketError) -> str {
+    match e {
+        AdbSocketError.Unreachable { message } => message.clone(),
+        AdbSocketError.Protocol { message } => message.clone(),
+    }
+}
+
+/// Builds a 4-lowercase-hex-digit length-prefixed ADB wire packet (`<4hex><payload>`).
+pub fn encode_adb_packet(payload: str) -> std.bytes.Bytes fails { TransportError } {
+    let n = payload.len()
+    if n > 0xFFFF {
+        fail TransportError { message: "ADB packet payload exceeds 65535 bytes ($n)" }
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + n)
+    out.push_hex(n, 4, std.enc.Case.Lower)
+    out.push_str(payload)
+    out
+}
+
+/// Parses a 4-hex-digit ADB ASCII length prefix.
+pub fn parse_adb_hex_len(raw: [u8]) -> u64 fails { TransportError } {
+    if raw.len() != 4 {
+        fail TransportError { message: "ADB hex length header must be 4 bytes (got ${raw.len()})" }
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let .Some(nib) = std.enc.hex_nibble(raw[i]) else {
+            fail TransportError { message: "invalid hex digit in ADB length header" }
+        }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    val
+}
+
+/// Parses `ADB_SERVER_SOCKET` and `ANDROID_ADB_SERVER_PORT` into a TCP target or binary fallback.
+pub fn parse_adb_socket_spec(
+    server_socket: Option<str>,
+    server_port: Option<str>,
+) -> AdbSocketTarget {
+    if server_socket is .Some(raw_spec) {
+        let spec = raw_spec.trim()
+        if !spec.is_empty() {
+            if !spec.starts_with("tcp:") {
+                return AdbSocketTarget.FallbackToBinary {
+                    reason: "ADB_SERVER_SOCKET uses non-TCP transport",
+                }
+            }
+            let rest = spec[4..spec.len()].trim()
+            if rest.is_empty() {
+                return AdbSocketTarget.FallbackToBinary {
+                    reason: "ADB_SERVER_SOCKET tcp: target is empty",
+                }
+            }
+            if rest.starts_with("[") {
+                let close_opt: Option<u64> = try { .Some(rest.find("]")?) } catch { NotFound { .. } => .None }
+                let .Some(close_idx) = close_opt else {
+                    return AdbSocketTarget.FallbackToBinary {
+                        reason: "malformed IPv6 ADB_SERVER_SOCKET",
+                    }
+                }
+                let inner = rest[1..close_idx]
+                let _ip6 = std.sys.Ipv6Addr.parse(inner) catch {
+                    std.Malformed { .. } => {
+                        return AdbSocketTarget.FallbackToBinary {
+                            reason: "invalid IPv6 host in ADB_SERVER_SOCKET",
+                        }
+                    }
+                }
+                let after = rest[close_idx + 1..rest.len()]
+                if !after.starts_with(":") {
+                    return AdbSocketTarget.FallbackToBinary {
+                        reason: "missing port in IPv6 ADB_SERVER_SOCKET",
+                    }
+                }
+                let port = std.num.parse_u16(after[1..after.len()]) catch {
+                    std.Malformed { .. } => {
+                        return AdbSocketTarget.FallbackToBinary { reason: "invalid port in ADB_SERVER_SOCKET" }
+                    }
+                    std.Overflow { .. } => {
+                        return AdbSocketTarget.FallbackToBinary { reason: "port out of range in ADB_SERVER_SOCKET" }
+                    }
+                }
+                if port == 0 {
+                    return AdbSocketTarget.FallbackToBinary { reason: "port 0 in ADB_SERVER_SOCKET" }
+                }
+                return AdbSocketTarget.Tcp { host: inner.clone(), port, is_v6: true }
+            }
+
+            let colon_opt: Option<u64> = try { .Some(rest.rfind(":")?) } catch { NotFound { .. } => .None }
+            if colon_opt is .Some(c) {
+                let raw_host = rest[0..c].trim()
+                let p_str = rest[c + 1..rest.len()].trim()
+                let port = std.num.parse_u16(p_str) catch {
+                    std.Malformed { .. } => {
+                        return AdbSocketTarget.FallbackToBinary { reason: "invalid port in ADB_SERVER_SOCKET" }
+                    }
+                    std.Overflow { .. } => {
+                        return AdbSocketTarget.FallbackToBinary { reason: "port out of range in ADB_SERVER_SOCKET" }
+                    }
+                }
+                if port == 0 {
+                    return AdbSocketTarget.FallbackToBinary { reason: "port 0 in ADB_SERVER_SOCKET" }
+                }
+                if raw_host.is_empty() || std.text.ascii_lower_str(raw_host) == "localhost" {
+                    return AdbSocketTarget.Tcp { host: "127.0.0.1", port, is_v6: false }
+                }
+                let _ip4 = std.sys.Ipv4Addr.parse(raw_host) catch {
+                    std.Malformed { .. } => {
+                        return AdbSocketTarget.FallbackToBinary {
+                            reason: "non-IP hostname in ADB_SERVER_SOCKET",
+                        }
+                    }
+                }
+                return AdbSocketTarget.Tcp { host: raw_host.clone(), port, is_v6: false }
+            }
+
+            let port = std.num.parse_u16(rest) catch {
+                std.Malformed { .. } => {
+                    return AdbSocketTarget.FallbackToBinary { reason: "invalid tcp port in ADB_SERVER_SOCKET" }
+                }
+                std.Overflow { .. } => {
+                    return AdbSocketTarget.FallbackToBinary { reason: "tcp port out of range in ADB_SERVER_SOCKET" }
+                }
+            }
+            if port == 0 {
+                return AdbSocketTarget.FallbackToBinary { reason: "port 0 in ADB_SERVER_SOCKET" }
+            }
+            return AdbSocketTarget.Tcp { host: "127.0.0.1", port, is_v6: false }
+        }
+    }
+
+    if server_port is .Some(raw_port) {
+        let trimmed = raw_port.trim()
+        if !trimmed.is_empty() {
+            let port = std.num.parse_u16(trimmed) catch {
+                std.Malformed { .. } => {
+                    return AdbSocketTarget.FallbackToBinary { reason: "invalid ANDROID_ADB_SERVER_PORT" }
+                }
+                std.Overflow { .. } => {
+                    return AdbSocketTarget.FallbackToBinary { reason: "ANDROID_ADB_SERVER_PORT out of range" }
+                }
+            }
+            if port == 0 {
+                return AdbSocketTarget.FallbackToBinary { reason: "ANDROID_ADB_SERVER_PORT is 0" }
+            }
+            return AdbSocketTarget.Tcp { host: "127.0.0.1", port, is_v6: false }
+        }
+    }
+
+    AdbSocketTarget.Tcp { host: "127.0.0.1", port: ADB_DEFAULT_PORT, is_v6: false }
+}
+
+/// Resolves the ADB daemon TCP target from the current process environment.
+pub fn resolve_adb_socket_target() -> AdbSocketTarget needs { std.sys.Env } {
+    parse_adb_socket_spec(
+        std.sys.Env.var("ADB_SERVER_SOCKET"),
+        std.sys.Env.var("ANDROID_ADB_SERVER_PORT"),
+    )
+}
+
+/// Converts a resolved TCP target into a std.sys.SocketAddr.
+pub fn adb_target_to_socket_addr(host: str, port: u16, is_v6: bool) -> std.sys.SocketAddr fails { TransportError } {
+    if is_v6 {
+        let ip6 = std.sys.Ipv6Addr.parse(host) catch {
+            std.Malformed { .. } => fail TransportError { message: "invalid IPv6 ADB host '$host'" },
+        }
+        return std.sys.SocketAddr.v6(ip6, port)
+    }
+    if host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    let ip4 = std.sys.Ipv4Addr.parse(host) catch {
+        std.Malformed { .. } => fail TransportError { message: "invalid IPv4 ADB host '$host'" },
+    }
+    std.sys.SocketAddr.v4(ip4, port)
+}
+
+/// Reads exactly `exact_len` bytes from a stream socket within `timeout_ms`, without over-reading.
+pub fn socket_read_exact_timeout(
+    fd: std.os.Fd,
+    exact_len: u64,
+    timeout_ms: u64,
+    label: str,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    if exact_len == 0 {
+        return std.bytes.Bytes.new()
+    }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "$label poller open failed: ${kind.message()}" }
+        }
+    }
+    std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    ) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            fail TransportError { message: "$label poller register failed: ${kind.message()}" }
+        }
+    }
+
+    let timer = std.time.Timer.start()
+    let deadline_ns = timeout_ms * 1_000_000
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let out = std.bytes.Bytes.with_capacity(exact_len)
+    let err_msg: Option<str> = .None
+
+    while out.len() < exact_len {
+        let elapsed_ns = timer.elapsed_ns()
+        if elapsed_ns >= deadline_ns {
+            err_msg = .Some("$label timed out after ${timeout_ms}ms")
+            break
+        }
+        let rem_ns = deadline_ns - elapsed_ns
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            std.sys.IoError { kind, .. } => {
+                err_msg = .Some("$label poll failed: ${kind.message()}")
+                break
+            }
+        }
+        if ready == 0 {
+            if poller.was_interrupted() {
+                continue
+            }
+            err_msg = .Some("$label timed out after ${timeout_ms}ms")
+            break
+        }
+        let need = exact_len - out.len()
+        let chunk_max = std.num.min(need, 65_536u64)
+        let got_res: Result<u64, std.sys.IoKind> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut out, chunk_max)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match got_res {
+            .Ok(got) => {
+                if got == 0 {
+                    err_msg = .Some("$label closed unexpectedly (read ${out.len()} of $exact_len bytes)")
+                    break
+                }
+            }
+            .Err(kind) => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    continue
+                }
+                err_msg = .Some("$label recv failed: ${kind.message()}")
+                break
+            }
+        }
+    }
+
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    if err_msg is .Some(msg) {
+        fail TransportError { message: msg }
+    }
+    out
+}
+
+/// Reads from a stream socket until peer EOF within `timeout_ms` and `max_bytes`.
+pub fn socket_read_to_eof_timeout(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    timeout_ms: u64,
+    label: str,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "$label poller open failed: ${kind.message()}" }
+        }
+    }
+    std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    ) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            fail TransportError { message: "$label poller register failed: ${kind.message()}" }
+        }
+    }
+
+    let timer = std.time.Timer.start()
+    let deadline_ns = timeout_ms * 1_000_000
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let err_msg: Option<str> = .None
+
+    while out.len() < max_bytes {
+        let elapsed_ns = timer.elapsed_ns()
+        if elapsed_ns >= deadline_ns {
+            err_msg = .Some("$label timed out after ${timeout_ms}ms")
+            break
+        }
+        let rem_ns = deadline_ns - elapsed_ns
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            std.sys.IoError { kind, .. } => {
+                err_msg = .Some("$label poll failed: ${kind.message()}")
+                break
+            }
+        }
+        if ready == 0 {
+            if poller.was_interrupted() {
+                continue
+            }
+            err_msg = .Some("$label timed out after ${timeout_ms}ms")
+            break
+        }
+        let cap = max_bytes - out.len()
+        let chunk_max = std.num.min(cap, 65_536u64)
+        let got_res: Result<u64, std.sys.IoKind> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut out, chunk_max)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match got_res {
+            .Ok(got) => {
+                if got == 0 {
+                    break
+                }
+            }
+            .Err(kind) => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    continue
+                }
+                err_msg = .Some("$label recv failed: ${kind.message()}")
+                break
+            }
+        }
+    }
+
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    if err_msg is .Some(msg) {
+        fail TransportError { message: msg }
+    }
+    out
+}
+
+/// Sends an entire byte slice over a stream socket.
+pub fn socket_send_all(fd: std.os.Fd, data: [u8], label: str) needs { std.sys.Net } fails { TransportError } {
+    std.sys.Net.send(fd, data) catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "$label send failed: ${kind.message()}" }
+        }
+    }
+}
+
+priv fn adb_connect_tcp(
+    addr: std.sys.SocketAddr,
+    connect_timeout_ms: u64,
+) -> std.os.Fd needs { std.sys.Net } fails { AdbSocketError } {
+    let secs = (connect_timeout_ms / 1000).to_i64()
+    let nsecs = ((connect_timeout_ms % 1000) * 1_000_000).to_i64()
+    let timeout = std.os.Timespec { sec: secs, nsec: nsecs }
+    std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { kind, .. } => {
+            fail AdbSocketError.Unreachable {
+                message: "ADB daemon unreachable at ${addr.text()}: ${kind.message()}",
+            }
+        }
+    }
+}
+
+priv fn adb_send_and_expect_okay(
+    fd: std.os.Fd,
+    request: str,
+    timeout_ms: u64,
+    label: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSocketError } {
+    let frame = encode_adb_packet(request) catch {
+        TransportError { message } => fail AdbSocketError.Protocol { message },
+    }
+    socket_send_all(fd, frame.view_of(), label) catch {
+        TransportError { message } => fail AdbSocketError.Protocol { message },
+    }
+    let status = socket_read_exact_timeout(fd, 4, timeout_ms, "$label status") catch {
+        TransportError { message } => fail AdbSocketError.Protocol { message },
+    }
+    let sv = status.view_of()
+    if sv[0] == 'O' && sv[1] == 'K' && sv[2] == 'A' && sv[3] == 'Y' {
+        return
+    }
+    if sv[0] == 'F' && sv[1] == 'A' && sv[2] == 'I' && sv[3] == 'L' {
+        let len_bytes = socket_read_exact_timeout(fd, 4, timeout_ms, "$label FAIL length") catch {
+            TransportError { message } => fail AdbSocketError.Protocol { message },
+        }
+        let err_len = parse_adb_hex_len(len_bytes.view_of()) catch {
+            TransportError { message } => fail AdbSocketError.Protocol { message },
+        }
+        if err_len == 0 {
+            fail AdbSocketError.Protocol { message: "$label failed (empty ADB daemon error)" }
+        }
+        let err_bytes = socket_read_exact_timeout(fd, err_len, timeout_ms, "$label FAIL body") catch {
+            TransportError { message } => fail AdbSocketError.Protocol { message },
+        }
+        let err_text = std.text.from_utf8_lossy(err_bytes.view_of())
+        fail AdbSocketError.Protocol { message: "$label failed: $err_text" }
+    }
+    let got = std.text.from_utf8_lossy(sv)
+    fail AdbSocketError.Protocol { message: "$label unexpected ADB status '$got'" }
+}
+
+priv fn normalize_crlf(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == 13 && i + 1 < n && raw[i + 1] == 10 {
+            out.push_byte(10)
+            i += 2
+        } else {
+            out.push_byte(raw[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Queries `host:devices-l` directly over the ADB daemon TCP socket.
+pub fn adb_socket_list_devices(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSocketError } {
+    let connect_ms = std.num.min(timeout_ms, ADB_SOCKET_CONNECT_TIMEOUT_MS)
+    let fd = adb_connect_tcp(addr, connect_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    adb_send_and_expect_okay(fd, "host:devices-l", timeout_ms, "adb host:devices-l")?
+    let len_bytes = socket_read_exact_timeout(fd, 4, timeout_ms, "adb host:devices-l length") catch {
+        TransportError { message } => fail AdbSocketError.Protocol { message },
+    }
+    let payload_len = parse_adb_hex_len(len_bytes.view_of()) catch {
+        TransportError { message } => fail AdbSocketError.Protocol { message },
+    }
+    if payload_len == 0 {
+        return ""
+    }
+    let payload = socket_read_exact_timeout(fd, payload_len, timeout_ms, "adb host:devices-l body") catch {
+        TransportError { message } => fail AdbSocketError.Protocol { message },
+    }
+    std.text.from_utf8_lossy(payload.view_of())
+}
+
+/// Runs `host:transport:<serial>` followed by `shell:<command>` over the ADB daemon TCP socket.
+pub fn adb_socket_shell(
+    addr: std.sys.SocketAddr,
+    serial: str,
+    command: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSocketError } {
+    let connect_ms = std.num.min(timeout_ms, ADB_SOCKET_CONNECT_TIMEOUT_MS)
+    let fd = adb_connect_tcp(addr, connect_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    adb_send_and_expect_okay(fd, "host:transport:$serial", timeout_ms, "adb host:transport")?
+    adb_send_and_expect_okay(fd, "shell:$command", timeout_ms, "adb shell")?
+    let raw = socket_read_to_eof_timeout(fd, ADB_SOCKET_MAX_PAYLOAD_BYTES, timeout_ms, "adb shell output") catch {
+        TransportError { message } => fail AdbSocketError.Protocol { message },
+    }
+    normalize_crlf(raw.view_of())
+}
+
+/// Runs `host:transport:<serial>` followed by `exec:<command>` over the ADB daemon TCP socket,
+/// returning raw unmangled binary bytes (suitable for PNG screenshots and XML dumps).
+pub fn adb_socket_exec(
+    addr: std.sys.SocketAddr,
+    serial: str,
+    command: str,
+    timeout_ms: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSocketError } {
+    let connect_ms = std.num.min(timeout_ms, ADB_SOCKET_CONNECT_TIMEOUT_MS)
+    let fd = adb_connect_tcp(addr, connect_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    adb_send_and_expect_okay(fd, "host:transport:$serial", timeout_ms, "adb host:transport")?
+    adb_send_and_expect_okay(fd, "exec:$command", timeout_ms, "adb exec")?
+    let raw = socket_read_to_eof_timeout(fd, ADB_SOCKET_MAX_PAYLOAD_BYTES, timeout_ms, "adb exec output") catch {
+        TransportError { message } => fail AdbSocketError.Protocol { message },
+    }
+    raw.into_vec()
+}
+
+/// Strips a trailing `__BLOOD_ADB_EXIT=<code>` status line from shell output and returns `(stdout, exit_code)`.
+pub fn split_adb_shell_exit_marker(raw: str) -> (str, Option<i32>) {
+    let trimmed_end = raw.len()
+    while trimmed_end > 0 && (raw.byte(trimmed_end - 1) == '\n' || raw.byte(trimmed_end - 1) == '\r') {
+        trimmed_end -= 1
+    }
+    let slice = raw[0..trimmed_end]
+    let nl_opt: Option<u64> = try { .Some(slice.rfind("\n")?) } catch { NotFound { .. } => .None }
+    let line_start: u64 = if nl_opt is .Some(idx) { idx + 1 } else { 0 }
+    let last_line = slice[line_start..slice.len()].trim()
+    if !last_line.starts_with(ADB_EXIT_MARKER) {
+        return (raw.clone(), .None)
+    }
+    let code_str = last_line[ADB_EXIT_MARKER.len()..last_line.len()].trim()
+    let code = std.num.parse_i32(code_str) catch {
+        std.Malformed { .. } => return (raw.clone(), .None),
+        std.Overflow { .. } => return (raw.clone(), .None),
+    }
+    let body = if line_start == 0 {
+        ""
+    } else {
+        slice[0..line_start - 1].clone()
+    }
+    (body, .Some(code))
+}
+
+/// Outcome of probing the native ADB TCP daemon for diagnostics.
+@derive(Eq)
+pub enum AdbTransportMode {
+    NativeSocket { endpoint: str },
+    BinaryFallback { reason: str },
+}
+
+/// Resolves the configured ADB TCP SocketAddr if native socket transport applies.
+pub fn current_adb_socket_addr() -> Result<(std.sys.SocketAddr, str), str> needs { std.sys.Env } {
+    match resolve_adb_socket_target() {
+        AdbSocketTarget.FallbackToBinary { reason } => .Err(reason),
+        AdbSocketTarget.Tcp { host, port, is_v6 } => {
+            let addr_res: Result<std.sys.SocketAddr, TransportError> = try adb_target_to_socket_addr(host, port, is_v6)
+            match addr_res {
+                .Ok(addr) => {
+                    let ep = if is_v6 { "[$host]:$port" } else { "$host:$port" }
+                    .Ok((addr, ep))
+                }
+                .Err(TransportError { message }) => .Err(message),
+            }
+        }
+    }
+}
+
+/// Runs a checked Android shell command over the native ADB TCP socket, returning `.None` when the
+/// daemon is unreachable so the caller can fall back to the `adb` binary cleanly.
+pub fn try_adb_socket_shell_checked(
+    serial: str,
+    shell_args: Vec<str>,
+    label: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { TransportError } {
+    let addr = match current_adb_socket_addr() {
+        .Ok((a, _)) => a,
+        .Err(_) => return .None,
+    }
+    let joined = std.text.join(shell_args, " ")
+    let wrapped = "$joined; printf '\\n${ADB_EXIT_MARKER}%d\\n' $$?"
+    let raw_res: Result<str, AdbSocketError> = try adb_socket_shell(addr, serial, wrapped, ADB_SOCKET_IO_TIMEOUT_MS)
+    let raw = match raw_res {
+        .Ok(out) => out,
+        .Err(AdbSocketError.Unreachable { .. }) => return .None,
+        .Err(err) => fail TransportError { message: "adb $label failed: ${adb_socket_err_msg(err)}" },
+    }
+    let (stdout, code_opt) = split_adb_shell_exit_marker(raw)
+    let .Some(exit_code) = code_opt else {
+        let trimmed = stdout.trim()
+        let suffix = if trimmed.is_empty() {
+            ""
+        } else {
+            " (partial output: ${first_diag_line(stdout, "", std.sys.Exit.Unknown)})"
+        }
+        fail TransportError {
+            message: "adb $label failed: transport closed before exit status marker$suffix",
+        }
+    }
+    if exit_code != 0 || has_android_shell_error(stdout) {
+        let exit_st = std.sys.Exit.Code { code: std.num.clamp(exit_code, 0, 255).to_u8() }
+        let detail = first_diag_line(stdout, "", exit_st)
+        fail TransportError { message: "adb $label failed: $detail" }
+    }
+    .Some(stdout)
+}
+
+/// Lists attached Android devices via native ADB TCP socket, returning `.None` if unreachable.
+pub fn try_adb_socket_list_devices() -> Option<(Vec<AdbDevice>, str)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { TransportError } {
+    let (addr, ep) = match current_adb_socket_addr() {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let res: Result<str, AdbSocketError> = try adb_socket_list_devices(addr, ADB_SOCKET_IO_TIMEOUT_MS)
+    match res {
+        .Ok(raw) => .Some((parse_adb_devices(raw), ep)),
+        .Err(AdbSocketError.Unreachable { .. }) => .None,
+        .Err(AdbSocketError.Protocol { message }) => fail TransportError { message },
+    }
+}
+
+/// Runs `exec:<command>` via native ADB TCP socket, returning `.None` if unreachable.
+pub fn try_adb_socket_exec(
+    serial: str,
+    command: str,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { TransportError } {
+    let addr = match current_adb_socket_addr() {
+        .Ok((a, _)) => a,
+        .Err(_) => return .None,
+    }
+    let res: Result<Vec<u8>, AdbSocketError> = try adb_socket_exec(addr, serial, command, ADB_SOCKET_IO_TIMEOUT_MS)
+    match res {
+        .Ok(bytes) => .Some(bytes),
+        .Err(AdbSocketError.Unreachable { .. }) => .None,
+        .Err(AdbSocketError.Protocol { message }) => fail TransportError { message },
+    }
+}
+
+/// Runs `shell:<command>` via native ADB TCP socket without exit-code wrapping using an explicit timeout.
+pub fn try_adb_socket_shell_raw_timeout(
+    serial: str,
+    command: str,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { TransportError } {
+    let addr = match current_adb_socket_addr() {
+        .Ok((a, _)) => a,
+        .Err(_) => return .None,
+    }
+    let res: Result<str, AdbSocketError> = try adb_socket_shell(addr, serial, command, timeout_ms)
+    match res {
+        .Ok(out) => .Some(out),
+        .Err(AdbSocketError.Unreachable { .. }) => .None,
+        .Err(AdbSocketError.Protocol { message }) => fail TransportError { message },
+    }
+}
+
+/// Runs `shell:<command>` via native ADB TCP socket without exit-code wrapping, returning `.None` if unreachable.
+pub fn try_adb_socket_shell_raw(
+    serial: str,
+    command: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { TransportError } {
+    try_adb_socket_shell_raw_timeout(serial, command, ADB_SOCKET_IO_TIMEOUT_MS)?
+}

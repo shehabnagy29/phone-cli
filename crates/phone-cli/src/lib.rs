@@ -4,39 +4,53 @@
 //! `type`, `swipe`, `scroll`, `press`, `open`, `screenshot`, `browser` / `cdp`, `map`, `walk`,
 //! `live`, `record`, `watch`, `wda`, `skill`, `mcp`) across local Android (`adb`), built-in
 //! zero-Xcode iOS 27+ ([`ios_native::InProcessIosNativeDriver`] or `WebDriverAgent` via `phone wda`
-//! / `--wda-url`), local `vphone-cli` 3.x virtual Apple devices ([`vphone::VphoneBackend`]), and
-//! optional Lusor Cloud Phones (`--cloud`).
+//! / `--wda-url`), local `vphone-cli` 3.x virtual Apple devices ([`vphone::VphoneBackend`]),
+//! out-of-process Linux `x86sim` Apple Simulators ([`x86sim::X86simBackend`]), and optional
+//! Lusor Cloud Phones (`--cloud`).
 
+pub mod android_dex;
 pub mod backend;
 pub mod browser_bridge;
 pub mod cdp;
 pub mod cli;
 pub mod cloud;
+pub mod daemon;
 pub mod device_aliases;
+pub mod direct_adb;
 pub mod doctor;
 pub mod ios_native;
+pub mod lease;
 pub mod live;
+pub mod macos;
 pub mod map;
 pub mod mcp;
+pub mod no_thanks;
 pub mod output;
 pub mod record;
 pub mod session;
 pub mod skill;
+pub mod usbmux_embedded;
+pub mod vision;
 pub mod vphone;
 pub mod walk;
 pub mod watch;
 pub mod wda;
+pub mod x86sim;
 
+#[cfg(test)]
+mod permission_guard_tests;
 #[cfg(test)]
 mod tests;
 
 use serde_json::json;
 
 use crate::cli::{
-    parse_args, usage_for, CdpAction, Command, DevicesAction, GlobalOptions, MapAction,
-    OutputFormat, SkillAction, WdaAction, VERSION,
+    parse_args, usage_for, AndroidAction, CdpAction, Command, DaemonAction, DevicesAction,
+    GlobalOptions, LeaseAction, MapAction, McpAction, OutputFormat, SkillAction,
+    TargetPlatform, WdaAction, VERSION,
 };
-use crate::output::{emit_error, emit_output, CliError, CommandOutput};
+use crate::output::{args_request_json, emit_error, emit_output, CliError, CommandOutput};
+use crate::usbmux_embedded::EmbeddedUsbmuxScope;
 
 /// Entry point wired to `std::env::args()`.
 #[must_use]
@@ -54,7 +68,9 @@ pub fn run_with_args(args: &[String]) -> u8 {
         Err(err) => return emit_error(&err, json_hint),
     };
 
-    if matches!(parsed.command, Command::Mcp) {
+    if matches!(parsed.command, Command::Mcp(McpAction::Stdio)) {
+        let _usbmux_scope = (!parsed.global.cloud && parsed.global.ios_host.is_none())
+            .then(|| EmbeddedUsbmuxScope::maybe_activate(parsed.global.embedded_usbmuxd));
         return mcp::run_mcp_stdio(&parsed.global);
     }
 
@@ -66,25 +82,7 @@ pub fn run_with_args(args: &[String]) -> u8 {
 }
 
 fn has_json_hint(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--" {
-            break;
-        }
-        if arg == "--json" || arg.eq_ignore_ascii_case("--format=json") {
-            return true;
-        }
-        if arg == "--format"
-            && args
-                .get(i + 1)
-                .is_some_and(|v| v.eq_ignore_ascii_case("json"))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    args_request_json(args)
 }
 
 /// Returns `true` when `PHONE_CLI_READ_ONLY` is set to `1`/`true`/`yes` (case-insensitive).
@@ -113,7 +111,7 @@ pub fn command_is_mutating(command: &Command) -> bool {
         | Command::Screenshot { .. }
         | Command::Logcat(_)
         | Command::Watch(_)
-        | Command::Mcp => false,
+        | Command::Mcp(_) => false,
         Command::Devices(action) => !matches!(action, DevicesAction::List),
         Command::Cdp(action) => !matches!(action, CdpAction::Tabs { .. } | CdpAction::Ws { .. }),
         Command::Map(action) => matches!(
@@ -124,7 +122,13 @@ pub fn command_is_mutating(command: &Command) -> bool {
         Command::Live(spec) => !spec.read_only,
         Command::Skill(action) => matches!(action, SkillAction::Install { .. }),
         Command::Wda(action) => !matches!(action, WdaAction::Status(_)),
-        Command::Tap(_)
+        Command::Vision(action) => !matches!(action, crate::cli::VisionAction::Status { .. }),
+        Command::Android(_)
+        | Command::Lease(_)
+        | Command::Daemon(_)
+        | Command::NoThanks { .. }
+        | Command::LongTap(_)
+        | Command::Tap(_)
         | Command::Type(_)
         | Command::Swipe(_)
         | Command::Scroll { .. }
@@ -154,6 +158,53 @@ pub fn dispatch_command(
             "PHONE_CLI_READ_ONLY is set: mutating commands are refused",
         ));
     }
+    if !matches!(command, Command::Help(_) | Command::Version) {
+        backend::validate_effective_macos_target_conflicts(global)?;
+    }
+
+    if let Some(routed) = daemon::maybe_route_via_daemon(global, command)? {
+        return Ok(routed);
+    }
+
+    let targets_macos = global.platform == Some(TargetPlatform::MacOs)
+        || (global.platform.is_none()
+            && backend::device_resolves_to_macos(global.device.as_deref()));
+    let command_skips_usbmux = match command {
+        Command::Lease(
+            LeaseAction::Claim { device: None, .. }
+            | LeaseAction::Release {
+                device: None,
+                force: true,
+                ..
+            },
+        ) => global.device.is_some(),
+        Command::Help(_)
+        | Command::Version
+        | Command::Devices(
+            DevicesAction::PairRemote { usb: false, .. } | DevicesAction::UnpairRemote { .. },
+        )
+        | Command::Skill(_)
+        | Command::Vision(_)
+        | Command::Android(_)
+        | Command::Watch(_)
+        | Command::Lease(_)
+        | Command::Daemon(
+            DaemonAction::Start {
+                foreground: false, ..
+            }
+            | DaemonAction::Stop
+            | DaemonAction::Status,
+        ) => true,
+        _ => false,
+    };
+    let needs_local_usbmux = !global.cloud
+        && !targets_macos
+        && global.ios_host.is_none()
+        && !matches!(backend::resolve_effective_ios_host(global), Ok(Some(_)))
+        && !command_skips_usbmux;
+    let _usbmux_scope =
+        needs_local_usbmux.then(|| EmbeddedUsbmuxScope::maybe_activate(global.embedded_usbmuxd));
+
     match command {
         Command::Help(verb) => {
             let text = usage_for(verb.as_deref());
@@ -179,31 +230,77 @@ pub fn dispatch_command(
             }
             DevicesAction::Unname { target } => backend::run_devices_rename(global, target, None),
             DevicesAction::Wifi { target } => backend::run_devices_wifi(global, target.as_deref()),
+            DevicesAction::PairRemote {
+                host,
+                pin,
+                pin_env,
+                udid,
+                usb,
+            } => backend::run_devices_pair_remote(
+                global,
+                host.as_deref(),
+                pin.as_deref(),
+                pin_env.as_deref(),
+                udid.as_deref(),
+                *usb,
+            ),
+            DevicesAction::UnpairRemote { target } => {
+                backend::run_devices_unpair_remote(global, target)
+            }
         },
         Command::Doctor(target) => doctor::run_doctor(global, *target),
         Command::Snapshot {
             interactive,
+            read,
             screenshot,
+            som,
             diff,
         } => {
             if global.cloud {
                 if *diff {
                     Err(CliError::bad_request("unsupported", "snapshot --diff is local-only for now; --cloud is not supported"))
                 } else {
-                    cloud::run_cloud_snapshot(global, *interactive, screenshot.as_ref())
+                    cloud::run_cloud_snapshot(
+                        global,
+                        *interactive,
+                        *read,
+                        screenshot.as_ref(),
+                        som.as_ref(),
+                    )
                 }
             } else {
-                backend::run_local_snapshot(global, *interactive, screenshot.as_ref(), *diff)
+                backend::run_local_snapshot(
+                    global,
+                    *interactive,
+                    *read,
+                    screenshot.as_ref(),
+                    som.as_ref(),
+                    *diff,
+                )
             }
         }
         Command::Read {
             interactive,
+            read,
             screenshot,
+            som,
         } => {
             if global.cloud {
-                cloud::run_cloud_read(global, *interactive, screenshot.as_ref())
+                cloud::run_cloud_read(
+                    global,
+                    *interactive,
+                    *read,
+                    screenshot.as_ref(),
+                    som.as_ref(),
+                )
             } else {
-                backend::run_local_read(global, *interactive, screenshot.as_ref())
+                backend::run_local_read(
+                    global,
+                    *interactive,
+                    *read,
+                    screenshot.as_ref(),
+                    som.as_ref(),
+                )
             }
         }
         Command::Tap(spec) => {
@@ -211,6 +308,13 @@ pub fn dispatch_command(
                 cloud::run_cloud_tap(global, spec)
             } else {
                 backend::run_local_tap(global, spec)
+            }
+        }
+        Command::LongTap(spec) => {
+            if global.cloud {
+                cloud::run_cloud_long_tap(global, spec)
+            } else {
+                backend::run_local_long_tap(global, spec)
             }
         }
         Command::Type(spec) => {
@@ -317,10 +421,35 @@ pub fn dispatch_command(
         Command::Record(spec) => record::run_record(global, spec),
         Command::Watch(spec) => watch::run_watch(global, spec),
         Command::Wda(action) => wda::run_wda(global, action),
+        Command::Vision(action) => vision::run_vision_command(global, action),
+        Command::Android(action) => match action {
+            AndroidAction::Pair { host_port, code } => {
+                backend::run_android_pair(global, host_port, code)
+            }
+        },
         Command::Skill(action) => skill::run_skill(action),
-        Command::Mcp => Err(CliError::bad_request(
-            "bad_request",
-            "mcp must be invoked from the CLI entry point",
-        )),
+        Command::Lease(action) => lease::run_lease(global, action),
+        Command::Daemon(action) => daemon::run_daemon_command(global, action),
+        Command::NoThanks { direct } => no_thanks::run_no_thanks(global, *direct),
+        Command::Mcp(action) => match action {
+            McpAction::Stdio => Err(CliError::bad_request(
+                "bad_request",
+                "stdio mcp must be invoked from the CLI entry point",
+            )),
+            McpAction::Http {
+                bind,
+                bearer_token_env,
+            } => mcp::run_mcp_http(global, bind, bearer_token_env.as_deref()),
+            McpAction::Add {
+                client,
+                http_url,
+                bearer_token_env,
+            } => mcp::run_mcp_add(
+                global,
+                *client,
+                http_url.as_deref(),
+                bearer_token_env.as_deref(),
+            ),
+        },
     }
 }

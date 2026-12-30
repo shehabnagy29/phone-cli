@@ -1,0 +1,3225 @@
+namespace phone_cli_blood
+
+/// CLI version string printed by blood-phone --version.
+pub const VERSION: str = "0.3.0"
+
+/// Standard CLI exit codes matching phone-cli.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_RUNTIME_ERROR: u8 = 1
+pub const EXIT_BAD_REQUEST: u8 = 2
+
+priv const DEFAULT_WDA_URL: str = "http://127.0.0.1:8100"
+priv const WDA_PROBE_TIMEOUT_MS: u64 = 1500
+priv const DEFAULT_SWIPE_DURATION_MS: u32 = 300
+priv const DEFAULT_SCROLL_DURATION_MS: u32 = 350
+priv const MAX_SWIPE_MS: u32 = 60_000
+
+priv const ROOT_USAGE: str = "blood-phone 0.3.0: pure Blood phone control CLI and stdio MCP server\n\nUsage:\n  blood-phone [global options] <command> [args]\n\nCommands:\n  devices                      List local Android (adb), iOS 27+ (native helper), vphone (Unix socket), and iPhone (WDA) devices\n  doctor                       Check Blood runtime, Android adb, iOS 27+ helper, vphone.sock, and loopback iPhone WDA\n  snapshot (tree) [-i]         Read UI tree with generational seq + e0..eN refs\n  read [-i]                    Read current screen as Markdown with seq + e0..eN refs\n  tap <ref|x y|--text|...>     Tap by snapshot ref, coordinates, or selector (pass --long [--ms <n>] for long press)\n  long-tap <ref|x y|--text|..> Press and hold by snapshot ref, coordinates, or selector (--ms 50..10000, default 600)\n  type <text> [options]        Type text into focused field or target element\n  swipe <dir|x1 y1 x2 y2>      Swipe by direction or coordinates\n  scroll <up|down|left|right>  Scroll the screen by direction and amount\n  press <key>                  Press a mobile, TV, or Watch remote key\n  open <app-or-url>            Open an app alias, package/bundle ID, or URL\n  apps [--filter <mode>]       List guest apps on a vphone session (all|user|system|running)\n  screenshot [path] [--base64] Capture the screen as PNG\n  mcp                          Start stdio JSON-RPC 2.0 MCP server (12 phone_* tools)\n  format --file <xml> [opts]   Parse and format an Android uiautomator XML dump\n\nGlobal Options (accepted anywhere):\n  -d, --device <id-or-name>    Target Android serial, iOS 27+ UDID or name, vphone VM id, or loopback WDA URL\n  --vphone-sock <path>         Target a local vphone 3.x / vphone-blood Unix domain socket (vphone.sock)\n  --wda-url <url>              iPhone WebDriverAgent loopback http:// URL\n  --session, --id <name>       Session name (auto-defaults per device)\n  --format <fmt>               Output format: compact, markdown (md), or json\n  --json                       Output structured JSON on every command\n  -V, --version                Print version\n  -h, --help                   Show help\n\nAndroid devices (phones, tablets, Android TV, Fire TV, Wear OS) connect over Wi-Fi (adb connect or Wireless Debugging), USB adb, or Android Emulators.\niPhones on iOS 27+ connect with zero Xcode over USB, Wi-Fi, or Tailscale via the companion phone helper.\nLocal virtual Apple devices (iOS, iPadOS, tvOS, watchOS, visionOS) connect directly over vphone.sock (--vphone-sock or ~/.vphone/machines/*/vphone.sock).\nPre-iOS 27 iPhones and Simulators connect through WebDriverAgent over a loopback http:// tunnel (--wda-url) or USB iproxy.\nZero third-party dependencies, zero Unsafe, and zero Blood TLS/crypto.\n"
+
+/// Structured CLI error with exit code and optional fresh snapshot for stale_ref.
+pub struct CliError {
+    pub code: str,
+    pub detail: str,
+    pub exit_code: u8,
+    pub expected_seq: Option<u64> = .None,
+    pub current_seq: Option<u64> = .None,
+    pub screen: Option<SnapshotScreen> = .None,
+    pub hint: Option<str> = .None,
+}
+
+/// Structured output returned by device commands without writing directly to stdout.
+pub struct CommandResult {
+    pub text: str,
+    pub json: str,
+    pub exit_code: u8 = EXIT_OK,
+    pub image_base64: Option<str> = .None,
+    pub image_mime: Option<str> = .None,
+}
+
+/// Constructs a bad-request CliError (exit code 2).
+pub fn cli_bad_req(code: str, detail: str) -> CliError {
+    CliError { code: code.clone(), detail: detail.clone(), exit_code: EXIT_BAD_REQUEST }
+}
+
+/// Constructs a runtime CliError (exit code 1).
+pub fn cli_runtime_err(code: str, detail: str) -> CliError {
+    CliError { code: code.clone(), detail: detail.clone(), exit_code: EXIT_RUNTIME_ERROR }
+}
+
+priv fn bad_req(code: str, detail: str) -> CliError {
+    cli_bad_req(code, detail)
+}
+
+priv fn runtime_err(code: str, detail: str) -> CliError {
+    cli_runtime_err(code, detail)
+}
+
+/// Output format selected by global --format (or --json).
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Compact,
+    Markdown,
+    Json,
+}
+
+/// Parses a case-insensitive global --format value (compact, markdown, md, or json).
+pub fn parse_output_format(raw: str) -> OutputFormat fails { CliError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "compact" => OutputFormat.Compact,
+        "markdown" | "md" => OutputFormat.Markdown,
+        "json" => OutputFormat.Json,
+        other => fail bad_req("bad_request", "unknown --format \"$other\": expected compact, markdown (md), or json"),
+    }
+}
+
+/// Global options parsed from anywhere in argv.
+@derive(Eq)
+pub struct GlobalOptions {
+    pub device: Option<str> = .None,
+    pub wda_url: Option<str> = .None,
+    pub vphone_sock: Option<str> = .None,
+    pub session: Option<str> = .None,
+    pub format: Option<OutputFormat> = .None,
+    pub json: bool = false,
+}
+
+/// Cardinal direction for swipe and scroll.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Parses a case-insensitive direction token.
+pub fn parse_direction(raw: str) -> Direction fails { CliError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "up" => Direction.Up,
+        "down" => Direction.Down,
+        "left" => Direction.Left,
+        "right" => Direction.Right,
+        other => fail bad_req("bad_request", "unknown direction \"$other\": expected up, down, left, or right"),
+    }
+}
+
+/// Returns the lowercase direction label.
+pub fn Direction.as_str(d: Direction) -> str {
+    match d {
+        Direction.Up => "up",
+        Direction.Down => "down",
+        Direction.Left => "left",
+        Direction.Right => "right",
+    }
+}
+
+/// Parsed tap command arguments.
+@derive(Eq)
+pub struct TapSpec {
+    pub target: Target,
+}
+
+/// Parsed long-tap command arguments.
+@derive(Eq)
+pub struct LongTapSpec {
+    pub target: Target,
+    pub duration_ms: u32 = DEFAULT_LONG_TAP_MS,
+}
+
+/// Parsed type command arguments.
+@derive(Eq)
+pub struct TypeSpec {
+    pub text: str,
+    pub target: Option<Target>,
+    pub clear: bool,
+    pub submit: bool,
+}
+
+/// Parsed swipe command arguments.
+@derive(Copy, Eq)
+pub enum SwipeSpec {
+    Coords { start: Point, end: Point, duration_ms: u32 },
+    Directed { direction: Direction, duration_ms: u32 },
+}
+
+/// Parsed format command arguments.
+@derive(Eq)
+pub struct FormatSpec {
+    pub file_path: Option<str>,
+    pub fmt_mode: str,
+    pub only_mode: str,
+    pub width: u32,
+    pub height: u32,
+    pub seq: Option<u64>,
+    pub bench_iters: u64,
+    pub parity_json: bool,
+}
+
+/// Parsed flat CLI command.
+pub enum CliCommand {
+    Help { verb: Option<str> },
+    Version,
+    Devices,
+    Doctor,
+    Snapshot { interactive: bool },
+    Read { interactive: bool },
+    Tap { spec: TapSpec },
+    LongTap { spec: LongTapSpec },
+    Type { spec: TypeSpec },
+    Swipe { spec: SwipeSpec },
+    Scroll { direction: Direction, amount: f64 },
+    Press { key: str },
+    Open { target: str },
+    Apps { filter: Option<str> },
+    Screenshot { path: Option<str>, base64: bool },
+    Mcp,
+    Format { spec: FormatSpec },
+}
+
+/// Fully parsed CLI invocation.
+pub struct ParsedCli {
+    pub global: GlobalOptions,
+    pub command: CliCommand,
+}
+
+/// Computes (start, end) swipe points for a cardinal direction on screen.
+pub fn swipe_points_for_direction(direction: Direction, screen: ScreenSize, amount: f64) -> (Point, Point) {
+    let frac = std.num.clamp(amount, 0.05, 0.95)
+    let w = std.num.max(screen.width, 10u32).to_f64()
+    let h = std.num.max(screen.height, 10u32).to_f64()
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let dx = std.num.clamp(w * frac * 0.5, 2.0, w * 0.45)
+    let dy = std.num.clamp(h * frac * 0.5, 2.0, h * 0.45)
+
+    let (x1, y1, x2, y2) = match direction {
+        Direction.Up => (cx, cy + dy, cx, cy - dy),
+        Direction.Down => (cx, cy - dy, cx, cy + dy),
+        Direction.Left => (cx + dx, cy, cx - dx, cy),
+        Direction.Right => (cx - dx, cy, cx + dx, cy),
+    }
+    (
+        Point { x: std.f64.round(x1).to_i64(), y: std.f64.round(y1).to_i64() },
+        Point { x: std.f64.round(x2).to_i64(), y: std.f64.round(y2).to_i64() },
+    )
+}
+
+/// Computes (start, end) finger swipe points for scrolling content in direction.
+pub fn scroll_points_for_direction(direction: Direction, screen: ScreenSize, amount: f64) -> (Point, Point) {
+    let finger_dir = match direction {
+        Direction.Down => Direction.Up,
+        Direction.Up => Direction.Down,
+        Direction.Right => Direction.Left,
+        Direction.Left => Direction.Right,
+    }
+    swipe_points_for_direction(finger_dir, screen, amount)
+}
+
+/// Normalizes a `press <key>` argument into its canonical CLI key name.
+pub fn normalize_press_key_name(raw: str) -> str fails { CliError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "home" => "home",
+        "back" => "back",
+        "enter" | "return" | "confirm" => "enter",
+        "backspace" | "delete" | "del" => "backspace",
+        "tab" => "tab",
+        "space" => "space",
+        "escape" | "esc" => "escape",
+        "up" | "arrow-up" | "arrow_up" | "arrowup" | "dpad_up" | "dpad-up" => "up",
+        "down" | "arrow-down" | "arrow_down" | "arrowdown" | "dpad_down" | "dpad-down" => "down",
+        "left" | "arrow-left" | "arrow_left" | "arrowleft" | "dpad_left" | "dpad-left" => "left",
+        "right" | "arrow-right" | "arrow_right" | "arrowright" | "dpad_right" | "dpad-right" => "right",
+        "dpad_center" | "dpad-center" | "dpadcenter" | "select" | "ok" => "dpad-center",
+        "menu" => "menu",
+        "recent" | "recents" | "app_switcher" | "app-switcher" => "recent",
+        "search" | "search_key" | "search-key" => "search",
+        "volume-up" | "volume_up" | "volumeup" | "vol-up" | "vol_up" | "volup" => "volume-up",
+        "volume-down" | "volume_down" | "volumedown" | "vol-down" | "vol_down" | "voldown" => "volume-down",
+        "mute" | "volume_mute" | "volume-mute" => "mute",
+        "power" | "lock" => "power",
+        "play_pause" | "play-pause" | "playpause" | "media_play_pause" | "media-play-pause" => "play-pause",
+        "media_play" | "media-play" | "play" => "media-play",
+        "media_pause" | "media-pause" | "pause" => "media-pause",
+        "media_next" | "media-next" | "next" => "media-next",
+        "media_prev" | "media-prev" | "media_previous" | "media-previous" | "prev" | "previous" => "media-prev",
+        "rewind" | "media_rewind" | "media-rewind" => "rewind",
+        "fast_forward" | "fast-forward" | "fastforward" | "ff" | "media_fast_forward" | "media-fast-forward" => "fast-forward",
+        "channel_up" | "channel-up" | "ch_up" | "ch-up" => "channel-up",
+        "channel_down" | "channel-down" | "ch_down" | "ch-down" => "channel-down",
+        "captions" | "cc" | "subtitles" => "captions",
+        "guide" | "tv_guide" | "tv-guide" => "guide",
+        "info" => "info",
+        "stem_primary" | "stem-primary" | "crown" | "watch_button" | "watch-button" => "stem-primary",
+        "stem_1" | "stem-1" => "stem-1",
+        "stem_2" | "stem-2" => "stem-2",
+        "stem_3" | "stem-3" => "stem-3",
+        "sleep" => "sleep",
+        "wakeup" | "wake_up" | "wake-up" | "wake" => "wakeup",
+        other => fail bad_req(
+            "bad_request",
+            "unsupported key \"$other\": expected home, back, enter, backspace, tab, space, escape, up, down, left, right, dpad-center, menu, recent, search, volume-up, volume-down, mute, power, play-pause, media-play, media-pause, media-next, media-prev, rewind, fast-forward, channel-up, channel-down, captions, guide, info, stem-primary, stem-1, stem-2, stem-3, sleep, or wakeup",
+        ),
+    }
+}
+
+/// Encodes raw bytes as standard RFC 4648 base64.
+pub fn encode_base64(input: [u8]) -> str {
+    let n = input.len()
+    if n == 0 {
+        return ""
+    }
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.text.Builder.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = input[i].to_u64()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { input[i + 1].to_u64() } else { 0u64 }
+        let b2 = if has2 { input[i + 2].to_u64() } else { 0u64 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(table.byte((triple >> 18) & 63) & 127)
+        out.push_byte(table.byte((triple >> 12) & 63) & 127)
+        if has1 {
+            out.push_byte(table.byte((triple >> 6) & 63) & 127)
+        } else {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(table.byte(triple & 63) & 127)
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.finish()
+}
+
+priv fn usage_for(verb: Option<str>) -> str {
+    match verb {
+        .Some("devices") => "Usage: blood-phone devices [--vphone-sock <path>] [--wda-url <url>] [--format compact|markdown|json] [--json]\n",
+        .Some("doctor") => "Usage: blood-phone doctor [--vphone-sock <path>] [--wda-url <url>] [--format compact|markdown|json] [--json]\n",
+        .Some("snapshot") | .Some("tree") => "Usage: blood-phone snapshot [-i|--interactive] [--format compact|markdown|json] [--device <id>] [--vphone-sock <path>] [--wda-url <url>] [--session <name>] [--json]\n",
+        .Some("read") => "Usage: blood-phone read [-i|--interactive] [--format markdown|compact|json] [--device <id>] [--vphone-sock <path>] [--wda-url <url>] [--session <name>] [--json]\n",
+        .Some("tap") => "Usage: blood-phone tap <ref> [--seq <n>] [--long] [--ms <50..10000>]\n       blood-phone tap <x> <y> [--long] [--ms <50..10000>]\n       blood-phone tap --text|--desc|--res <val> [--index <n>] [--long] [--ms <50..10000>]\n",
+        .Some("long-tap") | .Some("long_tap") => "Usage: blood-phone long-tap <ref> [--seq <n>] [--ms <50..10000>]\n       blood-phone long-tap <x> <y> [--ms <50..10000>]\n       blood-phone long-tap --text|--desc|--res <val> [--index <n>] [--ms <50..10000>]\n",
+        .Some("type") => "Usage: blood-phone type <text> [--ref <eN> [--seq <n>] | --text|--desc|--res <val> [--index <n>]] [--clear] [--submit]\n",
+        .Some("swipe") => "Usage: blood-phone swipe <up|down|left|right> [--ms <n>]\n       blood-phone swipe <x1> <y1> <x2> <y2> [--ms <n>]\n",
+        .Some("scroll") => "Usage: blood-phone scroll <up|down|left|right> [--amount <0.05..0.95>]\n",
+        .Some("press") => "Usage: blood-phone press <home|back|enter|backspace|tab|space|escape|up|down|left|right|dpad-center|menu|recent|search|volume-up|volume-down|mute|power|play-pause|media-play|media-pause|media-next|media-prev|rewind|fast-forward|channel-up|channel-down|captions|guide|info|stem-primary|stem-1|stem-2|stem-3|sleep|wakeup>\n",
+        .Some("open") => "Usage: blood-phone open <app-or-url>\n",
+        .Some("apps") => "Usage: blood-phone apps [--filter all|user|system|running] [--vphone-sock <path>] [--json]\n",
+        .Some("screenshot") => "Usage: blood-phone screenshot [path] [--base64]\n",
+        .Some("mcp") => "Usage: blood-phone mcp [--device <id>] [--vphone-sock <path>] [--wda-url <url>] [--session <name>]\n",
+        .Some("format") => "Usage: blood-phone format --file <xml> [--format default|compact|full|markdown|md|json] [--only all|clickable|focused|editable] [--width <px>] [--height <px>] [--seq <n>] [--bench-iters <n>] [--parity-json]\n",
+        _ => ROOT_USAGE,
+    }
+}
+
+priv fn take_opt_value(args: Vec<str>, mut idx: u64, flag: str) -> str fails { CliError } {
+    let cur = args[idx]
+    let eq_prefix = "$flag="
+    if cur.starts_with(eq_prefix) {
+        let val = cur[eq_prefix.len()..cur.len()]
+        if val.trim().is_empty() {
+            fail bad_req("bad_request", "$flag requires a non-empty value")
+        }
+        idx += 1
+        return val.clone()
+    }
+    if idx + 1 >= args.len() {
+        fail bad_req("bad_request", "$flag requires a value")
+    }
+    let next = args[idx + 1]
+    if next.trim().is_empty() {
+        fail bad_req("bad_request", "$flag requires a non-empty value")
+    }
+    idx += 2
+    next.clone()
+}
+
+priv fn parse_coord_i64(raw: str, label: str) -> i64 fails { CliError } {
+    let val = std.num.parse_i64(raw.trim()) catch {
+        std.Malformed { .. } => fail bad_req("bad_request", "$label must be an integer (got \"$raw\")"),
+        std.Overflow { .. } => fail bad_req("bad_request", "$label is out of range (got \"$raw\")"),
+    }
+    if val < 0 {
+        fail bad_req("bad_request", "$label must be non-negative (got $val)")
+    }
+    val
+}
+
+priv fn is_negative_int_token(s: str) -> bool {
+    if !s.starts_with("-") || s.len() < 2 {
+        return false
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Validates snapshot ref syntax (and optional explicit seq consistency).
+pub fn validate_ref_syntax(raw: str, seq: Option<u64>) fails { CliError } {
+    let _ = parse_snapshot_ref(raw, seq) catch {
+        e => fail bad_req("invalid_ref", e.message()),
+    }
+}
+
+priv fn parse_snapshot_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    let interactive = false
+    for a in args {
+        if a == "-i" || a == "--interactive" {
+            interactive = true
+        } else {
+            fail bad_req("bad_request", "unexpected argument \"$a\" for snapshot")
+        }
+    }
+    CliCommand.Snapshot { interactive }
+}
+
+priv fn parse_read_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    let interactive = false
+    for a in args {
+        if a == "-i" || a == "--interactive" {
+            interactive = true
+        } else {
+            fail bad_req("bad_request", "unexpected argument \"$a\" for read")
+        }
+    }
+    CliCommand.Read { interactive }
+}
+
+priv fn parse_tap_or_long_tap_args(args: Vec<str>, default_long: bool) -> CliCommand fails { CliError } {
+    let text_sel: Option<str> = .None
+    let desc_sel: Option<str> = .None
+    let res_sel: Option<str> = .None
+    let index_opt: Option<u64> = .None
+    let seq_opt: Option<u64> = .None
+    let ref_flag: Option<str> = .None
+    let is_long = default_long
+    let duration_opt: Option<u32> = .None
+    let pos: Vec<str> = []
+    let idx: u64 = 0
+    let verb_name = if default_long { "long-tap" } else { "tap" }
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--" {
+            idx += 1
+            while idx < args.len() {
+                pos.push(args[idx].clone())
+                idx += 1
+            }
+            break
+        }
+        if a == "--long" {
+            is_long = true
+            idx += 1
+        } else if a == "--ms" || a.starts_with("--ms=") {
+            if duration_opt.is_some() { fail bad_req("bad_request", "--ms is given more than once") }
+            let v = take_opt_value(args, mut idx, "--ms")?
+            let parsed = std.num.parse_u32(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "--ms must be an integer between $MIN_LONG_TAP_MS and $MAX_LONG_TAP_MS"),
+                std.Overflow { .. } => fail bad_req("bad_request", "--ms must be an integer between $MIN_LONG_TAP_MS and $MAX_LONG_TAP_MS"),
+            }
+            if parsed < MIN_LONG_TAP_MS || parsed > MAX_LONG_TAP_MS {
+                fail bad_req("bad_request", "--ms must be an integer between $MIN_LONG_TAP_MS and $MAX_LONG_TAP_MS")
+            }
+            duration_opt = .Some(parsed)
+            is_long = true
+        } else if a == "--text" || a.starts_with("--text=") {
+            if text_sel.is_some() { fail bad_req("bad_request", "--text is given more than once") }
+            text_sel = .Some(take_opt_value(args, mut idx, "--text")?)
+        } else if a == "--desc" || a.starts_with("--desc=") {
+            if desc_sel.is_some() { fail bad_req("bad_request", "--desc is given more than once") }
+            desc_sel = .Some(take_opt_value(args, mut idx, "--desc")?)
+        } else if a == "--res" || a.starts_with("--res=") {
+            if res_sel.is_some() { fail bad_req("bad_request", "--res is given more than once") }
+            res_sel = .Some(take_opt_value(args, mut idx, "--res")?)
+        } else if a == "--ref" || a.starts_with("--ref=") {
+            if ref_flag.is_some() { fail bad_req("bad_request", "--ref is given more than once") }
+            ref_flag = .Some(take_opt_value(args, mut idx, "--ref")?)
+        } else if a == "--index" || a.starts_with("--index=") {
+            let v = take_opt_value(args, mut idx, "--index")?
+            let n = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "--index must be a non-negative integer"),
+                std.Overflow { .. } => fail bad_req("bad_request", "--index must be a non-negative integer"),
+            }
+            index_opt = .Some(n)
+        } else if a == "--seq" || a.starts_with("--seq=") {
+            let v = take_opt_value(args, mut idx, "--seq")?
+            let n = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "--seq must be a non-negative integer"),
+                std.Overflow { .. } => fail bad_req("bad_request", "--seq must be a non-negative integer"),
+            }
+            seq_opt = .Some(n)
+        } else if a.starts_with("-") && !is_negative_int_token(a) {
+            fail bad_req("unsupported_option", "unknown option \"$a\" for $verb_name")
+        } else {
+            pos.push(a.clone())
+            idx += 1
+        }
+    }
+
+    let sel_count: u64 = (if text_sel.is_some() { 1 } else { 0 })
+        + (if desc_sel.is_some() { 1 } else { 0 })
+        + (if res_sel.is_some() { 1 } else { 0 })
+    if sel_count > 1 {
+        fail bad_req("bad_request", "pass only one of --text, --desc, or --res")
+    }
+
+    let target: Target = if sel_count == 1 {
+        if !pos.is_empty() || ref_flag.is_some() || seq_opt.is_some() {
+            fail bad_req("bad_request", "do not combine --text/--desc/--res with positional ref/coords or --seq")
+        }
+        let sel = if text_sel is .Some(v) {
+            Selector.text(v)
+        } else if desc_sel is .Some(v) {
+            Selector.desc(v)
+        } else if res_sel is .Some(v) {
+            Selector.res(v)
+        } else {
+            Selector.text("")
+        }
+        if index_opt is .Some(i) {
+            sel = sel.with_index(i)
+        }
+        Target.Selector { selector: sel }
+    } else {
+        if index_opt.is_some() {
+            fail bad_req("bad_request", "--index requires --text, --desc, or --res")
+        }
+        if ref_flag is .Some(r) {
+            if !pos.is_empty() {
+                fail bad_req("bad_request", "do not combine --ref with positional arguments")
+            }
+            validate_ref_syntax(r, seq_opt)?
+            Target.Ref { ref_id: r, seq: seq_opt }
+        } else if pos.len() == 1 {
+            let r = pos[0].clone()
+            validate_ref_syntax(r, seq_opt)?
+            Target.Ref { ref_id: r, seq: seq_opt }
+        } else if pos.len() == 2 {
+            if seq_opt.is_some() {
+                fail bad_req("bad_request", "--seq cannot be combined with x y coordinates")
+            }
+            let x = parse_coord_i64(pos[0], "x")?
+            let y = parse_coord_i64(pos[1], "y")?
+            Target.Coords { point: Point { x, y } }
+        } else {
+            fail bad_req("bad_request", "$verb_name expects <ref>, <x> <y>, or --text|--desc|--res <val>")
+        }
+    }
+
+    if is_long {
+        CliCommand.LongTap {
+            spec: LongTapSpec {
+                target,
+                duration_ms: duration_opt ?? DEFAULT_LONG_TAP_MS,
+            },
+        }
+    } else {
+        CliCommand.Tap { spec: TapSpec { target } }
+    }
+}
+
+priv fn parse_type_args(args: Vec<str>) -> TypeSpec fails { CliError } {
+    let ref_flag: Option<str> = .None
+    let seq_opt: Option<u64> = .None
+    let sel_text: Option<str> = .None
+    let sel_desc: Option<str> = .None
+    let sel_res: Option<str> = .None
+    let index_opt: Option<u64> = .None
+    let clear = false
+    let submit = false
+    let pos: Vec<str> = []
+    let idx: u64 = 0
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--" {
+            idx += 1
+            while idx < args.len() {
+                pos.push(args[idx].clone())
+                idx += 1
+            }
+            break
+        }
+        if a == "--clear" {
+            clear = true
+            idx += 1
+        } else if a == "--submit" {
+            submit = true
+            idx += 1
+        } else if a == "--ref" || a.starts_with("--ref=") {
+            if ref_flag.is_some() { fail bad_req("bad_request", "--ref is given more than once") }
+            ref_flag = .Some(take_opt_value(args, mut idx, "--ref")?)
+        } else if a == "--seq" || a.starts_with("--seq=") {
+            let v = take_opt_value(args, mut idx, "--seq")?
+            let n = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "--seq must be a non-negative integer"),
+                std.Overflow { .. } => fail bad_req("bad_request", "--seq must be a non-negative integer"),
+            }
+            seq_opt = .Some(n)
+        } else if a == "--text" || a.starts_with("--text=") {
+            if sel_text.is_some() { fail bad_req("bad_request", "--text is given more than once") }
+            sel_text = .Some(take_opt_value(args, mut idx, "--text")?)
+        } else if a == "--desc" || a.starts_with("--desc=") {
+            if sel_desc.is_some() { fail bad_req("bad_request", "--desc is given more than once") }
+            sel_desc = .Some(take_opt_value(args, mut idx, "--desc")?)
+        } else if a == "--res" || a.starts_with("--res=") {
+            if sel_res.is_some() { fail bad_req("bad_request", "--res is given more than once") }
+            sel_res = .Some(take_opt_value(args, mut idx, "--res")?)
+        } else if a == "--index" || a.starts_with("--index=") {
+            let v = take_opt_value(args, mut idx, "--index")?
+            let n = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "--index must be a non-negative integer"),
+                std.Overflow { .. } => fail bad_req("bad_request", "--index must be a non-negative integer"),
+            }
+            index_opt = .Some(n)
+        } else if a.starts_with("-") {
+            fail bad_req("unsupported_option", "unknown option \"$a\" for type")
+        } else {
+            pos.push(a.clone())
+            idx += 1
+        }
+    }
+
+    if pos.len() != 1 {
+        fail bad_req("bad_request", "type requires a single <text> argument")
+    }
+    let text = pos[0].clone()
+    if text.is_empty() {
+        fail bad_req("bad_request", "type text must not be empty")
+    }
+    if contains_nul_byte(text) {
+        fail bad_req("bad_request", "type text must not contain NUL bytes")
+    }
+
+    let sel_count: u64 = (if sel_text.is_some() { 1 } else { 0 })
+        + (if sel_desc.is_some() { 1 } else { 0 })
+        + (if sel_res.is_some() { 1 } else { 0 })
+    if sel_count > 1 || (sel_count > 0 && ref_flag.is_some()) {
+        fail bad_req("bad_request", "pass at most one target (--ref, --text, --desc, or --res)")
+    }
+
+    let target: Option<Target> = if ref_flag is .Some(r) {
+        if index_opt.is_some() {
+            fail bad_req("bad_request", "--index cannot be combined with --ref")
+        }
+        validate_ref_syntax(r, seq_opt)?
+        .Some(Target.Ref { ref_id: r, seq: seq_opt })
+    } else if sel_count == 1 {
+        if seq_opt.is_some() {
+            fail bad_req("bad_request", "--seq cannot be combined with --text/--desc/--res")
+        }
+        let sel = if sel_text is .Some(v) {
+            Selector.text(v)
+        } else if sel_desc is .Some(v) {
+            Selector.desc(v)
+        } else if sel_res is .Some(v) {
+            Selector.res(v)
+        } else {
+            Selector.text("")
+        }
+        if index_opt is .Some(i) {
+            sel = sel.with_index(i)
+        }
+        .Some(Target.Selector { selector: sel })
+    } else {
+        if seq_opt.is_some() || index_opt.is_some() {
+            fail bad_req("bad_request", "--seq requires --ref and --index requires --text/--desc/--res")
+        }
+        .None
+    }
+
+    TypeSpec { text, target, clear, submit }
+}
+
+priv fn parse_swipe_args(args: Vec<str>) -> SwipeSpec fails { CliError } {
+    let duration_ms: u32 = DEFAULT_SWIPE_DURATION_MS
+    let pos: Vec<str> = []
+    let idx: u64 = 0
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--ms" || a.starts_with("--ms=") {
+            let v = take_opt_value(args, mut idx, "--ms")?
+            let parsed = std.num.parse_u32(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "--ms must be an integer between 1 and $MAX_SWIPE_MS"),
+                std.Overflow { .. } => fail bad_req("bad_request", "--ms must be an integer between 1 and $MAX_SWIPE_MS"),
+            }
+            if parsed < 1 || parsed > MAX_SWIPE_MS {
+                fail bad_req("bad_request", "--ms must be an integer between 1 and $MAX_SWIPE_MS")
+            }
+            duration_ms = parsed
+        } else if a.starts_with("-") && !is_negative_int_token(a) {
+            fail bad_req("unsupported_option", "unknown option \"$a\" for swipe")
+        } else {
+            pos.push(a.clone())
+            idx += 1
+        }
+    }
+
+    if pos.len() == 1 {
+        let direction = parse_direction(pos[0])?
+        return SwipeSpec.Directed { direction, duration_ms }
+    }
+    if pos.len() == 4 {
+        let x1 = parse_coord_i64(pos[0], "x1")?
+        let y1 = parse_coord_i64(pos[1], "y1")?
+        let x2 = parse_coord_i64(pos[2], "x2")?
+        let y2 = parse_coord_i64(pos[3], "y2")?
+        return SwipeSpec.Coords {
+            start: Point { x: x1, y: y1 },
+            end: Point { x: x2, y: y2 },
+            duration_ms,
+        }
+    }
+    fail bad_req("bad_request", "swipe expects <up|down|left|right> or <x1> <y1> <x2> <y2>")
+}
+
+priv fn parse_scroll_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    let amount: f64 = 0.6
+    let pos: Vec<str> = []
+    let idx: u64 = 0
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--amount" || a.starts_with("--amount=") {
+            let v = take_opt_value(args, mut idx, "--amount")?
+            let parsed = std.num.parse_f64(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "--amount must be a finite number in [0.05, 0.95]"),
+            }
+            if !std.f64.is_finite(parsed) || parsed < 0.05 || parsed > 0.95 {
+                fail bad_req("bad_request", "--amount must be a finite number in [0.05, 0.95]")
+            }
+            amount = parsed
+        } else if a.starts_with("-") {
+            fail bad_req("unsupported_option", "unknown option \"$a\" for scroll")
+        } else {
+            pos.push(a.clone())
+            idx += 1
+        }
+    }
+
+    if pos.len() != 1 {
+        fail bad_req("bad_request", "scroll expects a single direction: up, down, left, or right")
+    }
+    let direction = parse_direction(pos[0])?
+    CliCommand.Scroll { direction, amount }
+}
+
+priv fn parse_press_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    if args.len() != 1 {
+        fail bad_req("bad_request", "press expects a single key name (e.g. home, back, enter, power)")
+    }
+    let key = normalize_press_key_name(args[0])?
+    CliCommand.Press { key }
+}
+
+priv fn parse_open_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    if args.len() != 1 || args[0].trim().is_empty() {
+        fail bad_req("bad_request", "open expects a single <app-or-url> argument")
+    }
+    CliCommand.Open { target: args[0].trim() }
+}
+
+priv fn parse_apps_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    let filter: Option<str> = .None
+    let idx: u64 = 0
+    while idx < args.len() {
+        let cur = args[idx]
+        if cur == "--filter" || cur.starts_with("--filter=") {
+            let v = take_opt_value(args, mut idx, "--filter")?
+            let low = std.text.ascii_lower_str(v.trim())
+            if low != "all" && low != "user" && low != "system" && low != "running" {
+                fail bad_req("bad_request", "invalid --filter \"$v\" (expected all, user, system, or running)")
+            }
+            filter = .Some(low)
+        } else if cur.starts_with("-") {
+            fail bad_req("unsupported_option", "unknown option \"$cur\" for apps")
+        } else {
+            fail bad_req("bad_request", "apps accepts no positional arguments (got \"$cur\")")
+        }
+    }
+    CliCommand.Apps { filter }
+}
+
+priv fn parse_screenshot_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    let base64 = false
+    let path: Option<str> = .None
+    for a in args {
+        if a == "--base64" {
+            base64 = true
+        } else if a.starts_with("-") {
+            fail bad_req("unsupported_option", "unknown option \"$a\" for screenshot")
+        } else {
+            if path.is_some() {
+                fail bad_req("bad_request", "screenshot accepts at most one output path")
+            }
+            path = .Some(a.clone())
+        }
+    }
+    CliCommand.Screenshot { path, base64 }
+}
+
+priv fn normalize_format_subcommand_mode(raw: str) -> str fails { CliError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "default" => "default",
+        "compact" => "compact",
+        "full" => "full",
+        "markdown" | "md" => "markdown",
+        "json" => "json",
+        other => fail bad_req("bad_request", "unknown --format \"$other\" (expected default, compact, full, markdown, md, or json)"),
+    }
+}
+
+priv fn parse_format_args(args: Vec<str>, global_format_raw: Option<str>) -> FormatSpec fails { CliError } {
+    let file_path: Option<str> = .None
+    let fmt_mode = if global_format_raw is .Some(rf) {
+        normalize_format_subcommand_mode(rf)?
+    } else {
+        "default"
+    }
+    let only_mode = "all"
+    let width: u32 = 1080
+    let height: u32 = 2400
+    let seq: Option<u64> = .None
+    let bench_iters: u64 = 0
+    let parity_json = false
+    let idx: u64 = 0
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--parity-json" {
+            parity_json = true
+            idx += 1
+        } else if a == "--file" || a.starts_with("--file=") {
+            file_path = .Some(take_opt_value(args, mut idx, "--file")?)
+        } else if a == "--format" || a.starts_with("--format=") {
+            let v = take_opt_value(args, mut idx, "--format")?
+            fmt_mode = normalize_format_subcommand_mode(v)?
+        } else if a == "--only" || a.starts_with("--only=") {
+            let v = take_opt_value(args, mut idx, "--only")?
+            if v != "all" && v != "clickable" && v != "focused" && v != "editable" {
+                fail bad_req("bad_request", "unknown --only \"$v\" (expected all, clickable, focused, or editable)")
+            }
+            only_mode = move v
+        } else if a == "--width" || a.starts_with("--width=") {
+            let v = take_opt_value(args, mut idx, "--width")?
+            width = std.num.parse_u32(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "invalid --width \"$v\""),
+                std.Overflow { .. } => fail bad_req("bad_request", "invalid --width \"$v\""),
+            }
+        } else if a == "--height" || a.starts_with("--height=") {
+            let v = take_opt_value(args, mut idx, "--height")?
+            height = std.num.parse_u32(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "invalid --height \"$v\""),
+                std.Overflow { .. } => fail bad_req("bad_request", "invalid --height \"$v\""),
+            }
+        } else if a == "--seq" || a.starts_with("--seq=") {
+            let v = take_opt_value(args, mut idx, "--seq")?
+            let parsed = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "invalid --seq \"$v\""),
+                std.Overflow { .. } => fail bad_req("bad_request", "invalid --seq \"$v\""),
+            }
+            seq = .Some(parsed)
+        } else if a == "--bench-iters" || a.starts_with("--bench-iters=") {
+            let v = take_opt_value(args, mut idx, "--bench-iters")?
+            bench_iters = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => fail bad_req("bad_request", "invalid --bench-iters \"$v\""),
+                std.Overflow { .. } => fail bad_req("bad_request", "invalid --bench-iters \"$v\""),
+            }
+        } else {
+            fail bad_req("bad_request", "unexpected argument \"$a\" for format")
+        }
+    }
+
+    FormatSpec {
+        file_path,
+        fmt_mode,
+        only_mode,
+        width,
+        height,
+        seq,
+        bench_iters,
+        parity_json,
+    }
+}
+
+/// Parses CLI arguments (excluding argv[0]) accepting global options anywhere in argv.
+pub fn parse_cli_args(args: Vec<str>) -> ParsedCli fails { CliError } {
+    let global = GlobalOptions {}
+    let raw_format: Option<str> = .None
+    let rest: Vec<str> = Vec.with_capacity(args.len())
+    let want_help = false
+    let want_version = false
+    let after_dd = false
+    let idx: u64 = 0
+
+    while idx < args.len() {
+        let a = args[idx]
+        if after_dd {
+            rest.push(a.clone())
+            idx += 1
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            rest.push(a.clone())
+            idx += 1
+            continue
+        }
+        if a == "-h" || a == "--help" {
+            want_help = true
+            idx += 1
+        } else if a == "-V" || a == "--version" {
+            want_version = true
+            idx += 1
+        } else if a == "--json" {
+            global.json = true
+            idx += 1
+        } else if a == "--format" || a.starts_with("--format=") {
+            if raw_format.is_some() { fail bad_req("bad_request", "--format is given more than once") }
+            raw_format = .Some(take_opt_value(args, mut idx, "--format")?)
+        } else if a == "-d" || a.starts_with("-d=") {
+            if global.device.is_some() { fail bad_req("bad_request", "--device is given more than once") }
+            global.device = .Some(take_opt_value(args, mut idx, "-d")?)
+        } else if a == "--device" || a.starts_with("--device=") {
+            if global.device.is_some() { fail bad_req("bad_request", "--device is given more than once") }
+            global.device = .Some(take_opt_value(args, mut idx, "--device")?)
+        } else if a == "--wda-url" || a.starts_with("--wda-url=") {
+            if global.wda_url.is_some() { fail bad_req("bad_request", "--wda-url is given more than once") }
+            global.wda_url = .Some(take_opt_value(args, mut idx, "--wda-url")?)
+        } else if a == "--vphone-sock" || a.starts_with("--vphone-sock=") {
+            if global.vphone_sock.is_some() { fail bad_req("bad_request", "--vphone-sock is given more than once") }
+            global.vphone_sock = .Some(take_opt_value(args, mut idx, "--vphone-sock")?)
+        } else if a == "--session" || a.starts_with("--session=") {
+            if global.session.is_some() { fail bad_req("bad_request", "--session is given more than once") }
+            global.session = .Some(take_opt_value(args, mut idx, "--session")?)
+        } else if a == "--id" || a.starts_with("--id=") {
+            if global.session.is_some() { fail bad_req("bad_request", "--session is given more than once") }
+            global.session = .Some(take_opt_value(args, mut idx, "--id")?)
+        } else {
+            rest.push(a.clone())
+            idx += 1
+        }
+    }
+
+    if want_version {
+        if raw_format is .Some(rf) {
+            let parsed_fmt = parse_output_format(rf)?
+            global.format = .Some(parsed_fmt)
+            if parsed_fmt == OutputFormat.Json {
+                global.json = true
+            }
+        }
+        return ParsedCli { global, command: CliCommand.Version }
+    }
+
+    let first_verb: Option<str> = if !rest.is_empty() && !rest[0].starts_with("-") {
+        .Some(rest[0].clone())
+    } else {
+        .None
+    }
+    if want_help || rest.is_empty() {
+        return ParsedCli { global, command: CliCommand.Help { verb: first_verb } }
+    }
+
+    let verb = rest[0].clone()
+    let tail = rest.slice(1, rest.len())
+
+    if verb != "format" {
+        if raw_format is .Some(rf) {
+            let parsed_fmt = parse_output_format(rf)?
+            global.format = .Some(parsed_fmt)
+            if parsed_fmt == OutputFormat.Json {
+                global.json = true
+            }
+        }
+    }
+
+    let command = if verb == "devices" {
+        if !tail.is_empty() {
+            fail bad_req("bad_request", "devices takes no arguments (got \"${tail[0]}\")")
+        }
+        CliCommand.Devices
+    } else if verb == "doctor" {
+        if !tail.is_empty() {
+            fail bad_req("bad_request", "doctor takes no positional arguments (got \"${tail[0]}\")")
+        }
+        CliCommand.Doctor
+    } else if verb == "snapshot" || verb == "tree" {
+        parse_snapshot_args(tail)?
+    } else if verb == "read" {
+        parse_read_args(tail)?
+    } else if verb == "tap" {
+        parse_tap_or_long_tap_args(tail, false)?
+    } else if verb == "long-tap" || verb == "long_tap" {
+        parse_tap_or_long_tap_args(tail, true)?
+    } else if verb == "type" {
+        CliCommand.Type { spec: parse_type_args(tail)? }
+    } else if verb == "swipe" {
+        CliCommand.Swipe { spec: parse_swipe_args(tail)? }
+    } else if verb == "scroll" {
+        parse_scroll_args(tail)?
+    } else if verb == "press" {
+        parse_press_args(tail)?
+    } else if verb == "open" {
+        parse_open_args(tail)?
+    } else if verb == "apps" {
+        parse_apps_args(tail)?
+    } else if verb == "screenshot" {
+        parse_screenshot_args(tail)?
+    } else if verb == "mcp" {
+        if !tail.is_empty() {
+            fail bad_req("bad_request", "mcp takes no positional arguments (got \"${tail[0]}\")")
+        }
+        CliCommand.Mcp
+    } else if verb == "format" {
+        CliCommand.Format { spec: parse_format_args(tail, raw_format)? }
+    } else if verb.starts_with("-") {
+        fail bad_req("unsupported_option", "unknown option \"$verb\"")
+    } else {
+        fail bad_req("unknown_command", "unknown command \"$verb\"; run `blood-phone --help` to list commands")
+    }
+
+    ParsedCli { global, command }
+}
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    let line = "$text\n"
+    std.sys.Stdio.write_out(line) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("blood-phone: stdout write failed: ${kind.message()}"),
+    }
+}
+
+priv fn write_stdout_raw(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("blood-phone: stdout write failed: ${kind.message()}"),
+    }
+}
+
+priv fn print_json_pretty(raw: str) needs { std.sys.Stdio } {
+    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw.clone() }
+    write_stdout_line(pretty)
+}
+
+/// Writes a SnapshotScreen in flat CLI JSON shape (preserving stamped refs under -i).
+pub fn write_snapshot_output_json(mut w: std.json.Writer, screen: SnapshotScreen, interactive_only: bool) {
+    w.begin_object()
+    w.field_u64("seq", screen.seq)
+    if screen.app is .Some(a) {
+        w.field_str("app", a)
+    }
+    if screen.size is .Some(sz) {
+        w.key("screen")
+        w.begin_object()
+        w.field_u64("width", sz.width.to_u64())
+        w.field_u64("height", sz.height.to_u64())
+        w.end_object()
+    }
+    w.key("elements")
+    w.begin_array()
+    let idx: u64 = 0
+    for el in screen.elements {
+        if interactive_only && !is_element_interactive(el) {
+            idx += 1
+            continue
+        }
+        let ref_tok = el.ref_id ?? "e$idx"
+        w.begin_object()
+        w.field_str("ref", ref_tok)
+        w.field_str("role", short_role(el.class_name))
+        w.field_str("class", el.class_name)
+        w.key("frame")
+        w.begin_array()
+        w.i64(el.frame.x)
+        w.i64(el.frame.y)
+        w.i64(el.frame.width)
+        w.i64(el.frame.height)
+        w.end_array()
+        if el.text is .Some(t) { w.field_str("text", t) }
+        if el.desc is .Some(d) { w.field_str("desc", d) }
+        if el.id is .Some(rid) { w.field_str("res", rid) }
+        if el.value is .Some(v) { w.field_str("value", v) }
+        if el.checked is .Some(c) { w.field_bool("checked", c) }
+        if el.selected is .Some(s) { w.field_bool("selected", s) }
+        if el.disabled is .Some(d) { w.field_bool("disabled", d) }
+        w.end_object()
+        idx += 1
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Writes a CliError as a structured JSON object (preserving StaleRef fresh screen context).
+pub fn write_cli_error_json(mut w: std.json.Writer, err: CliError) {
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", err.code)
+    w.field_str("error", err.detail)
+    if err.expected_seq is .Some(es) {
+        w.field_u64("expectedSeq", es)
+    }
+    if err.current_seq is .Some(cs) {
+        w.field_u64("currentSeq", cs)
+    }
+    if err.hint is .Some(h) {
+        w.field_str("hint", h)
+    }
+    if err.screen is .Some(sc) {
+        w.key("screen")
+        write_snapshot_output_json(mut w, sc, false)
+    }
+    w.end_object()
+}
+
+/// Formats a CliError as readable text (appending fresh snapshot text on StaleRef).
+pub fn format_cli_error_text(err: CliError) -> str {
+    let out = std.text.Builder.with_capacity(256)
+    out.push_str("error [")
+    out.push_str(err.code)
+    out.push_str("]: ")
+    out.push_str(err.detail)
+    if err.hint is .Some(h) {
+        out.push_str("\nhint: ")
+        out.push_str(h)
+    }
+    if err.screen is .Some(sc) {
+        out.push_byte('\n')
+        out.push_str(format_snapshot_compact(sc, false))
+    }
+    out.finish()
+}
+
+priv fn emit_cli_error(err: CliError, json_mode: bool) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let w = std.json.Writer.new()
+        write_cli_error_json(mut w, err)
+        print_json_pretty(w.finish())
+    } else {
+        std.sys.Stdio.eprintln(format_cli_error_text(err))
+    }
+    err.exit_code
+}
+
+priv fn probe_wda_ready(url: ParsedWdaUrl) -> Option<WdaStatus> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let st = wda_status(url, WDA_PROBE_TIMEOUT_MS) catch { TransportError { .. } => return .None }
+    if st.ready { .Some(st) } else { .None }
+}
+
+priv fn host_os_name() -> str {
+    if std.os.linux() {
+        "linux"
+    } else if std.os.macos() {
+        "macos"
+    } else if std.os.windows() {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
+
+priv fn write_adb_device_json(mut w: std.json.Writer, dev: AdbDevice) {
+    let (ff, dos) = classify_android_device_hint(dev.model, dev.product, dev.device)
+    w.begin_object()
+    w.field_str("id", dev.serial)
+    w.field_str("platform", "android")
+    w.field_str("formFactor", ff.as_str())
+    w.field_str("deviceOs", dos.as_str())
+    w.field_str("state", dev.state.as_str())
+    w.field_str("transport", dev.connection.as_str())
+    if dev.model is .Some(m) {
+        w.field_str("model", m)
+    } else if dev.device is .Some(d) {
+        w.field_str("model", d)
+    }
+    w.field_str("driver", "adb")
+    w.field_bool("ready", dev.state.is_authorized())
+    if !dev.state.is_authorized() {
+        w.field_str("recoveryHint", adb_recovery_hint(dev.state))
+    }
+    w.end_object()
+}
+
+priv fn write_ios_native_device_json(mut w: std.json.Writer, dev: IosNativeDevice) {
+    let classified = classify_apple_device(dev.model, .None, .None, dev.name)
+    let ff = if classified is .Some((f, _)) { f } else { FormFactor.Phone }
+    let dos = if classified is .Some((_, o)) { o } else { DeviceOs.Ios }
+    w.begin_object()
+    w.field_str("id", dev.id)
+    w.field_str("platform", "ios")
+    w.field_str("formFactor", ff.as_str())
+    w.field_str("deviceOs", dos.as_str())
+    w.field_str("state", dev.state)
+    if dev.transport is .Some(t) {
+        w.field_str("transport", t)
+    }
+    if dev.name is .Some(n) {
+        w.field_str("name", n)
+    }
+    if dev.model is .Some(m) {
+        w.field_str("model", m)
+    }
+    if dev.ios_version is .Some(v) {
+        w.field_str("iosVersion", v)
+    }
+    w.field_str("driver", "native")
+    w.field_bool("ready", dev.ready)
+    if dev.recovery_hint is .Some(h) {
+        w.field_str("recoveryHint", h)
+    }
+    w.end_object()
+}
+
+priv fn write_wda_device_json(mut w: std.json.Writer, url: ParsedWdaUrl, st: WdaStatus) {
+    let classified = classify_apple_device(st.model, .None, .None, .None)
+    let ff = if classified is .Some((f, _)) { f } else { FormFactor.Phone }
+    let dos = if classified is .Some((_, o)) { o } else { DeviceOs.Ios }
+    w.begin_object()
+    w.field_str("id", url.normalized)
+    w.field_str("platform", "ios")
+    w.field_str("formFactor", ff.as_str())
+    w.field_str("deviceOs", dos.as_str())
+    w.field_str("state", "device")
+    w.field_str("transport", "wda")
+    if st.model is .Some(m) {
+        w.field_str("model", m)
+    }
+    w.field_str("driver", "wda")
+    w.field_bool("ready", true)
+    w.field_str("wdaUrl", url.normalized)
+    if st.udid is .Some(u) {
+        w.field_str("udid", u)
+    }
+    if st.ios_version is .Some(v) {
+        w.field_str("iosVersion", v)
+    }
+    w.end_object()
+}
+
+priv fn write_usbmuxd_device_json(mut w: std.json.Writer, dev: UsbmuxdDevice, probe: Option<LockdownDeviceProbe>) {
+    let classified: Option<(FormFactor, DeviceOs)> = if probe is .Some(p) {
+        classify_apple_device(p.product_type, p.device_class, .None, p.device_name)
+    } else {
+        .None
+    }
+    let ff = if classified is .Some((f, _)) { f } else { FormFactor.Phone }
+    let dos = if classified is .Some((_, o)) { o } else { DeviceOs.Ios }
+    w.begin_object()
+    w.field_str("id", dev.udid)
+    w.field_str("platform", "ios")
+    w.field_str("formFactor", ff.as_str())
+    w.field_str("deviceOs", dos.as_str())
+    w.field_str("state", "discovered")
+    w.field_str("transport", dev.connection.as_str())
+    w.field_u64("deviceId", dev.device_id.to_u64())
+    if probe is .Some(p) {
+        if p.device_name is .Some(n) { w.field_str("name", n) }
+        if p.product_type is .Some(m) { w.field_str("model", m) }
+        if p.product_version is .Some(v) { w.field_str("iosVersion", v) }
+    }
+    w.field_str("driver", "usbmuxd")
+    w.field_bool("ready", false)
+    w.field_str(
+        "recoveryHint",
+        "Discovered via native usbmuxd; install the companion phone-cli helper for full iOS 27+ mTLS CoreDevice control (USB, Wi-Fi, or Tailscale)",
+    )
+    w.end_object()
+}
+
+priv fn write_vphone_device_json(mut w: std.json.Writer, dev: VphoneDeviceInfo) {
+    let ff = dev.form_factor ?? FormFactor.Phone
+    let dos = dev.device_os ?? DeviceOs.Ios
+    w.begin_object()
+    w.field_str("id", dev.id)
+    w.field_str("platform", "ios")
+    w.field_str("formFactor", ff.as_str())
+    w.field_str("deviceOs", dos.as_str())
+    w.field_str("state", "ready")
+    w.field_str("transport", "vphone")
+    if dev.name is .Some(n) {
+        w.field_str("name", n)
+    }
+    if dev.model is .Some(m) {
+        w.field_str("model", m)
+    }
+    if dev.ios_version is .Some(v) {
+        w.field_str("iosVersion", v)
+    }
+    if dev.udid is .Some(u) {
+        w.field_str("udid", u)
+    }
+    w.field_str("vphoneSock", dev.sock_path)
+    w.field_str("protocol", dev.protocol.as_str())
+    w.field_str("driver", "vphone")
+    w.field_bool("ready", true)
+    w.end_object()
+}
+
+priv fn usbmuxd_display_label(probe: Option<LockdownDeviceProbe>) -> str {
+    let .Some(p) = probe else { return "-" }
+    let base: str = if p.device_name is .Some(n) {
+        n.clone()
+    } else if p.product_type is .Some(m) {
+        m.clone()
+    } else if p.device_class is .Some(c) {
+        c.clone()
+    } else {
+        "-"
+    }
+    if p.product_version is .Some(v) {
+        if base == "-" {
+            return "iOS $v"
+        }
+        return "$base (iOS $v)"
+    }
+    base
+}
+
+/// Filters usbmuxd-discovered iOS devices to exclude UDIDs already surfaced by the companion iOS 27+ helper.
+pub fn filter_extra_usbmuxd_devices(
+    usbmuxd_devs: Vec<UsbmuxdDevice>,
+    ios_native_devs: Vec<IosNativeDevice>,
+) -> Vec<UsbmuxdDevice> {
+    let out: Vec<UsbmuxdDevice> = []
+    for ud in usbmuxd_devs {
+        let already = for nd in ios_native_devs {
+            if same_ios_udid(ud.udid, nd.id) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            out.push(ud.clone())
+        }
+    }
+    out
+}
+
+priv fn discover_ios_native_devices_for_cli() -> (Option<str>, Vec<IosNativeDevice>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let disc = discover_ios_native_helper() catch {
+        TransportError { message } => fail runtime_err("ios_helper_error", message),
+    }
+    match disc {
+        HelperDiscovery.NotInstalled => (.None, []),
+        HelperDiscovery.Found { path, explicit } => {
+            let devs: Vec<IosNativeDevice> = ios_native_list_devices(path) catch {
+                TransportError { message } => {
+                    if explicit {
+                        fail runtime_err("ios_helper_error", message)
+                    }
+                    []
+                }
+            }
+            (.Some(path), devs)
+        }
+    }
+}
+
+priv fn exec_devices(global: GlobalOptions) -> CommandResult needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if global.wda_url.is_some() && global.vphone_sock.is_some() {
+        fail bad_req("bad_request", "pass --wda-url or --vphone-sock, not both")
+    }
+    if global.vphone_sock is .Some(raw_sock) {
+        let norm_sock = validate_vphone_socket_path(raw_sock) catch {
+            TransportError { message } => fail bad_req("bad_request", message),
+        }
+        let vm_name = infer_vphone_vm_name(norm_sock)
+        let probed_opt: Option<VphoneDeviceInfo> = try {
+            .Some(probe_vphone_socket(norm_sock, vm_name)?)
+        } catch {
+            TransportError { .. } => .None,
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("mode", "local")
+        w.key("devices")
+        w.begin_array()
+        if probed_opt is .Some(vdev) {
+            write_vphone_device_json(mut w, vdev)
+        }
+        w.end_array()
+        w.end_object()
+        let text = if probed_opt is .Some(vdev) {
+            let dos = (vdev.device_os ?? DeviceOs.Ios).as_str()
+            let label = vphone_display_label(vdev)
+            "$dos  ${vdev.id}  ready  vphone  $label  (vphone)"
+        } else {
+            "no devices found"
+        }
+        return CommandResult { text, json: w.finish(), exit_code: EXIT_OK }
+    }
+
+    if global.wda_url is .Some(raw_wda) {
+        let parsed = parse_loopback_wda_url(raw_wda) catch {
+            TransportError { message } => fail bad_req("bad_request", message),
+        }
+        let st_opt = probe_wda_ready(parsed)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("mode", "local")
+        w.key("devices")
+        w.begin_array()
+        if st_opt is .Some(st) {
+            write_wda_device_json(mut w, parsed, st)
+        }
+        w.end_array()
+        w.end_object()
+        let text = if st_opt is .Some(st) {
+            let model = st.model ?? "-"
+            "ios  ${parsed.normalized}  device  wda  $model  (wda)"
+        } else {
+            "no devices found"
+        }
+        return CommandResult { text, json: w.finish(), exit_code: EXIT_OK }
+    }
+
+    let env_wda_str: str = if std.sys.Env.var("PHONE_CLI_WDA_URL") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { t } else { DEFAULT_WDA_URL }
+    } else if std.sys.Env.var("LUSOR_WDA_URL") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { t } else { DEFAULT_WDA_URL }
+    } else {
+        DEFAULT_WDA_URL
+    }
+    let wda_url = parse_loopback_wda_url(env_wda_str) catch {
+        TransportError { message } => fail bad_req("bad_request", "WDA URL: $message"),
+    }
+
+    let adb_devs: Vec<AdbDevice> = adb_list_devices() catch { TransportError { .. } => [] }
+    let (_, ios_native_devs) = discover_ios_native_devices_for_cli()?
+    let ux_addr_opt: Option<UsbmuxdAddr> = try { .Some(resolve_usbmuxd_addr()?) } catch { TransportError { .. } => .None }
+    let usbmuxd_raw: Vec<UsbmuxdDevice> = if ux_addr_opt is .Some(ua) {
+        usbmuxd_list_devices_at(ua, 1_500) catch { TransportError { .. } => [] }
+    } else {
+        []
+    }
+    let extra_usbmuxd = filter_extra_usbmuxd_devices(usbmuxd_raw, ios_native_devs)
+    let extra_probes: Vec<Option<LockdownDeviceProbe>> = Vec.with_capacity(extra_usbmuxd.len())
+    for ud in extra_usbmuxd {
+        let p_opt: Option<LockdownDeviceProbe> = if ux_addr_opt is .Some(ua) {
+            try { .Some(lockdown_probe_untrusted(ua, ud.device_id, 1_000)?) } catch { TransportError { .. } => .None }
+        } else {
+            .None
+        }
+        extra_probes.push(move p_opt)
+    }
+    let wda_opt = probe_wda_ready(wda_url)
+    let vphone_devs = discover_vphone_devices()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("mode", "local")
+    w.key("devices")
+    w.begin_array()
+    for dev in adb_devs {
+        write_adb_device_json(mut w, dev)
+    }
+    for ndev in ios_native_devs {
+        write_ios_native_device_json(mut w, ndev)
+    }
+    for vdev in vphone_devs {
+        write_vphone_device_json(mut w, vdev)
+    }
+    let ux_i: u64 = 0
+    while ux_i < extra_usbmuxd.len() {
+        write_usbmuxd_device_json(mut w, extra_usbmuxd[ux_i], extra_probes[ux_i])
+        ux_i += 1
+    }
+    if wda_opt is .Some(st) {
+        write_wda_device_json(mut w, wda_url, st)
+    }
+    w.end_array()
+    w.end_object()
+
+    let lines: Vec<str> = []
+    for dev in adb_devs {
+        let (_, dos) = classify_android_device_hint(dev.model, dev.product, dev.device)
+        let model: str = if dev.model is .Some(m) {
+            m.clone()
+        } else if dev.device is .Some(d) {
+            d.clone()
+        } else {
+            "-"
+        }
+        lines.push("${dos.as_str()}  ${dev.serial}  ${dev.state.as_str()}  ${dev.connection.as_str()}  $model  (adb)")
+    }
+    for ndev in ios_native_devs {
+        let classified = classify_apple_device(ndev.model, .None, .None, ndev.name)
+        let dos = if classified is .Some((_, o)) { o.as_str() } else { "ios" }
+        let transport = ndev.transport ?? "-"
+        let label = ios_native_display_label(ndev)
+        lines.push("$dos  ${ndev.id}  ${ndev.state}  $transport  $label  (native)")
+    }
+    for vdev in vphone_devs {
+        let dos = (vdev.device_os ?? DeviceOs.Ios).as_str()
+        let label = vphone_display_label(vdev)
+        lines.push("$dos  ${vdev.id}  ready  vphone  $label  (vphone)")
+    }
+    let ux_j: u64 = 0
+    while ux_j < extra_usbmuxd.len() {
+        let ud = extra_usbmuxd[ux_j]
+        let label = usbmuxd_display_label(extra_probes[ux_j])
+        lines.push("ios  ${ud.udid}  discovered  ${ud.connection.as_str()}  $label  (usbmuxd)")
+        ux_j += 1
+    }
+    if wda_opt is .Some(st) {
+        let model = st.model ?? "-"
+        lines.push("ios  ${wda_url.normalized}  device  wda  $model  (wda)")
+    }
+    let text = if lines.is_empty() {
+        "no devices found"
+    } else {
+        std.text.join(lines, "\n")
+    }
+    CommandResult { text, json: w.finish(), exit_code: EXIT_OK }
+}
+
+priv fn exec_doctor(global: GlobalOptions) -> CommandResult needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if global.wda_url.is_some() && global.vphone_sock.is_some() {
+        fail bad_req("bad_request", "pass --wda-url or --vphone-sock, not both")
+    }
+    let explicit_wda = global.wda_url.is_some()
+    let target_wda_raw: str = if global.wda_url is .Some(v) {
+        v
+    } else if std.sys.Env.var("PHONE_CLI_WDA_URL") is .Some(ev) {
+        let t = ev.trim()
+        if !t.is_empty() { t } else { DEFAULT_WDA_URL }
+    } else if std.sys.Env.var("LUSOR_WDA_URL") is .Some(ev) {
+        let t = ev.trim()
+        if !t.is_empty() { t } else { DEFAULT_WDA_URL }
+    } else {
+        DEFAULT_WDA_URL
+    }
+    let wda_url = parse_loopback_wda_url(target_wda_raw) catch {
+        TransportError { message } => fail bad_req("bad_request", "--wda-url: $message"),
+    }
+
+    let adb_available = true
+    let adb_err_msg: str = ""
+    let adb_mode_label = "adb binary"
+    let adb_devs: Vec<AdbDevice> = []
+    let adb_res: Result<(Vec<AdbDevice>, AdbTransportMode), TransportError> = try adb_list_devices_with_mode()
+    match adb_res {
+        .Ok((devs, mode)) => {
+            adb_devs = devs
+            adb_mode_label = match mode {
+                AdbTransportMode.NativeSocket { endpoint } => "native TCP socket $endpoint",
+                AdbTransportMode.BinaryFallback { .. } => "adb binary fallback",
+            }
+        }
+        .Err(TransportError { message }) => {
+            adb_available = false
+            adb_err_msg = message
+        }
+    }
+    let auth_count: u64 = 0
+    for d in adb_devs {
+        if d.state.is_authorized() {
+            auth_count += 1
+        }
+    }
+    let adb_status = if auth_count > 0 { "ok" } else { "warn" }
+    let adb_detail = if !adb_available {
+        adb_err_msg
+    } else if auth_count > 0 {
+        "$auth_count authorized Android device(s) connected via $adb_mode_label"
+    } else if !adb_devs.is_empty() {
+        "${adb_devs.len()} Android device(s) found via $adb_mode_label, none authorized"
+    } else {
+        "ADB ready via $adb_mode_label, no Android devices connected"
+    }
+
+    let ux_reachable = false
+    let ux_status = "warn"
+    let ux_endpoint = USBMUXD_UNIX_SOCKET
+    let ux_detail = "usbmuxd not reachable"
+    let ux_dev_count: u64 = 0
+    let ux_buid: Option<str> = .None
+    let ux_first_paired: Option<bool> = .None
+    let wire_codecs_ok = apple_wire_codec_self_check()
+    let ux_addr_res: Result<UsbmuxdAddr, TransportError> = try resolve_usbmuxd_addr()
+    match ux_addr_res {
+        .Err(TransportError { message }) => {
+            ux_detail = "invalid USBMUXD_SOCKET_ADDRESS: $message"
+        }
+        .Ok(ux_addr) => {
+            ux_endpoint = ux_addr.display()
+            let ux_list_res: Result<Vec<UsbmuxdDevice>, TransportError> = try usbmuxd_list_devices_at(ux_addr, 1_500)
+            match ux_list_res {
+                .Ok(udevs) => {
+                    ux_reachable = true
+                    ux_dev_count = udevs.len()
+                    ux_buid = try { .Some(usbmuxd_read_buid_at(ux_addr, 1_000)?) } catch { TransportError { .. } => .None }
+                    if ux_dev_count > 0 {
+                        ux_status = "ok"
+                        let first_probe: Option<LockdownDeviceProbe> = try {
+                            .Some(lockdown_probe_untrusted(ux_addr, udevs[0].device_id, 1_000)?)
+                        } catch {
+                            TransportError { .. } => .None,
+                        }
+                        let pr_opt: Option<UsbmuxdPairRecord> = try {
+                            .Some(usbmuxd_read_pair_record_at(ux_addr, udevs[0].udid, 1_000)?)
+                        } catch {
+                            TransportError { .. } => .None,
+                        }
+                        let is_paired = if pr_opt is .Some(pr) {
+                            pr.has_host_certificate && pr.has_host_private_key
+                        } else {
+                            false
+                        }
+                        ux_first_paired = .Some(is_paired)
+                        let first_label = usbmuxd_display_label(first_probe)
+                        let pair_note = if is_paired { "paired" } else { "unpaired" }
+                        if first_label == "-" {
+                            ux_detail = "usbmuxd reachable at $ux_endpoint ($ux_dev_count iOS device(s) discovered, $pair_note)"
+                        } else {
+                            ux_detail = "usbmuxd reachable at $ux_endpoint ($ux_dev_count iOS device(s), first: $first_label, $pair_note)"
+                        }
+                    } else {
+                        ux_detail = "usbmuxd reachable at $ux_endpoint, no USB or network iOS devices attached"
+                    }
+                }
+                .Err(TransportError { message }) => {
+                    ux_detail = message
+                }
+            }
+        }
+    }
+
+    let ios_native_ready = false
+    let ios_native_status = "warn"
+    let ios_native_detail = "Companion iOS 27+ helper not installed (~/.blood-phone/bin/phone, phone, or phone-cli on PATH)"
+    let ios_native_fix: Option<str> = .Some("Re-run install.sh, run npx blood-phone, or install phone-cli (https://github.com/lusor-ai/phone-cli) for zero-Xcode iOS 27+ control.")
+    let ios_native_path: Option<str> = .None
+    let ios_native_ver: Option<str> = .None
+
+    let helper_res: Result<HelperDiscovery, TransportError> = try discover_ios_native_helper()
+    match helper_res {
+        .Err(TransportError { message }) => {
+            ios_native_status = "fail"
+            ios_native_detail = message
+            ios_native_fix = .Some("Point BLOOD_PHONE_IOS_HELPER to an executable phone-cli binary or unset it.")
+        }
+        .Ok(HelperDiscovery.NotInstalled) => {}
+        .Ok(HelperDiscovery.Found { path, .. }) => {
+            ios_native_path = .Some(path.clone())
+            let doc_res: Result<IosNativeDoctor, TransportError> = try ios_native_doctor(path)
+            match doc_res {
+                .Ok(doc) => {
+                    ios_native_ready = doc.ok
+                    ios_native_status = doc.status
+                    ios_native_detail = doc.detail
+                    ios_native_fix = doc.fix
+                    ios_native_ver = doc.helper_version
+                }
+                .Err(TransportError { message }) => {
+                    ios_native_status = "warn"
+                    ios_native_detail = "Companion iOS 27+ helper check failed: $message"
+                    ios_native_fix = .Some("Verify that $path is a working phone-cli binary (`$path doctor ios`).")
+                }
+            }
+        }
+    }
+
+    let vphone_ready = false
+    let vphone_status = "warn"
+    let vphone_detail = "No running vphone Unix sockets found (~/.vphone/machines/*/vphone.sock or VPHONE_SOCK)"
+    let vphone_devs: Vec<VphoneDeviceInfo> = []
+    if global.vphone_sock is .Some(raw_vs) {
+        let norm_vs = validate_vphone_socket_path(raw_vs) catch {
+            TransportError { message } => fail bad_req("bad_request", "--vphone-sock: $message"),
+        }
+        match try probe_vphone_socket(norm_vs, infer_vphone_vm_name(norm_vs)) {
+            .Ok(vdev) => {
+                vphone_ready = true
+                vphone_status = "ok"
+                let lbl = vphone_display_label(vdev)
+                vphone_detail = "vphone ready at ${vdev.sock_path} (${vdev.protocol.as_str()}, $lbl)"
+                vphone_devs.push(move vdev)
+            }
+            .Err(TransportError { message }) => {
+                vphone_status = "fail"
+                vphone_detail = "vphone socket at $norm_vs is not ready: $message"
+            }
+        }
+    } else {
+        vphone_devs = discover_vphone_devices()
+        if !vphone_devs.is_empty() {
+            vphone_ready = true
+            vphone_status = "ok"
+            let first = vphone_devs[0]
+            let lbl = vphone_display_label(first)
+            vphone_detail = "${vphone_devs.len()} vphone virtual device(s) ready (first: ${first.id}, $lbl)"
+        }
+    }
+
+    let iproxy_avail = std.sys.which("iproxy", std.sys.WhichMode.BinaryOnly).is_some()
+    let wda_opt = probe_wda_ready(wda_url)
+    let wda_ready = wda_opt.is_some()
+    let wda_status = if wda_ready { "ok" } else if explicit_wda { "fail" } else { "warn" }
+    let iproxy_note = if iproxy_avail { "iproxy available" } else { "iproxy not found" }
+    let wda_detail = if wda_ready {
+        "WebDriverAgent ready at ${wda_url.normalized} ($iproxy_note)"
+    } else {
+        "No WebDriverAgent runner answered at ${wda_url.normalized} ($iproxy_note)"
+    }
+
+    let local_ready = auth_count > 0 || ios_native_ready || vphone_ready || wda_ready
+    let summary = if local_ready {
+        "Ready for deterministic local phone control."
+    } else {
+        "No local device ready: connect an iOS 27+ iPhone (USB, Wi-Fi, or Tailscale), start a local vphone guest (vphone.sock), connect Android (Wi-Fi, USB, or Android Emulator), or start a loopback iPhone WDA runner."
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", local_ready)
+    w.field_str("name", "blood-phone")
+    w.field_str("version", VERSION)
+    w.field_str("runtime", "blood")
+    w.field_str("platform", host_os_name())
+    w.field_str("summary", summary)
+    w.key("checks")
+    w.begin_array()
+
+    w.begin_object()
+    w.field_str("id", "runtime")
+    w.field_str("label", "Runtime")
+    w.field_str("status", "ok")
+    w.field_str("detail", "blood-phone $VERSION (pure Blood native binary, zero Unsafe, zero Blood TLS)")
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("id", "adb")
+    w.field_str("label", "Android (adb)")
+    w.field_str("status", adb_status)
+    w.field_str("detail", adb_detail)
+    w.field_str("transportMode", adb_mode_label)
+    let recovery = adb_recovery_steps(adb_devs)
+    if !recovery.is_empty() {
+        w.field_str("fix", "${std.text.join(recovery, ". ")}.")
+    }
+    w.key("authorizedCount")
+    w.u64(auth_count)
+    w.key("totalCount")
+    w.u64(adb_devs.len())
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("id", "ios_usbmuxd")
+    w.field_str("label", "iPhone (native usbmuxd)")
+    w.field_str("status", ux_status)
+    w.field_str("detail", ux_detail)
+    w.field_str("endpoint", ux_endpoint)
+    w.field_bool("reachable", ux_reachable)
+    w.field_u64("deviceCount", ux_dev_count)
+    w.field_bool("wireCodecsReady", wire_codecs_ok)
+    if ux_buid is .Some(b) {
+        w.field_str("systemBuid", b)
+    }
+    if ux_first_paired is .Some(p) {
+        w.field_bool("firstDevicePaired", p)
+    }
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("id", "ios_native")
+    w.field_str("label", "iPhone (zero-Xcode iOS 27+)")
+    w.field_str("status", ios_native_status)
+    w.field_str("detail", ios_native_detail)
+    if ios_native_fix is .Some(f) {
+        w.field_str("fix", f)
+    }
+    if ios_native_path is .Some(hp) {
+        w.field_str("helperPath", hp)
+    }
+    if ios_native_ver is .Some(hv) {
+        w.field_str("helperVersion", hv)
+    }
+    w.field_bool("ready", ios_native_ready)
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("id", "ios_vphone")
+    w.field_str("label", "Apple Virtual Device (vphone.sock)")
+    w.field_str("status", vphone_status)
+    w.field_str("detail", vphone_detail)
+    w.field_bool("ready", vphone_ready)
+    w.field_u64("deviceCount", vphone_devs.len())
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("id", "ios_wda")
+    w.field_str("label", "iPhone (WebDriverAgent loopback)")
+    w.field_str("status", wda_status)
+    w.field_str("detail", wda_detail)
+    w.field_str("url", wda_url.normalized)
+    w.field_bool("reachable", wda_ready)
+    w.field_bool("iproxyAvailable", iproxy_avail)
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+
+    let out = std.text.Builder.with_capacity(768)
+    out.push_str("runtime     [ok]    blood-phone ")
+    out.push_str(VERSION)
+    out.push_str(" (pure Blood, zero Unsafe, zero Blood TLS)\n")
+    out.push_str("android     [")
+    out.push_str(adb_status)
+    out.push_str("]  ")
+    out.push_str(adb_detail)
+    out.push_str("\nios_usbmuxd [")
+    out.push_str(ux_status)
+    out.push_str("]  ")
+    out.push_str(ux_detail)
+    out.push_str("\nios_native  [")
+    out.push_str(ios_native_status)
+    out.push_str("]  ")
+    out.push_str(ios_native_detail)
+    if ios_native_fix is .Some(f) {
+        out.push_str("\n            fix: ")
+        out.push_str(f)
+    }
+    out.push_str("\nios_vphone  [")
+    out.push_str(vphone_status)
+    out.push_str("]  ")
+    out.push_str(vphone_detail)
+    out.push_str("\nios_wda     [")
+    out.push_str(wda_status)
+    out.push_str("]  ")
+    out.push_str(wda_detail)
+    out.push_str("\n")
+    out.push_str(summary)
+
+    CommandResult {
+        text: out.finish(),
+        json: w.finish(),
+        exit_code: if local_ready { EXIT_OK } else { EXIT_RUNTIME_ERROR },
+    }
+}
+
+/// Resolved local transport target across Android (adb), zero-Xcode iOS 27+ (helper), local vphone.sock, and iOS WDA.
+@derive(Eq)
+pub enum ResolvedDevice {
+    Android { serial: str },
+    IosNative { udid: str, helper_bin: str },
+    Vphone { id: str, sock_path: str, protocol: VphoneProtocol },
+    IosWda { url: ParsedWdaUrl },
+}
+
+priv fn ResolvedDevice.platform(d: ResolvedDevice) -> Platform {
+    match d {
+        ResolvedDevice.Android { .. } => Platform.Android,
+        ResolvedDevice.IosNative { .. } | ResolvedDevice.Vphone { .. } | ResolvedDevice.IosWda { .. } => Platform.Ios,
+    }
+}
+
+priv fn ResolvedDevice.device_id(d: ResolvedDevice) -> str {
+    match d {
+        ResolvedDevice.Android { serial } => serial.clone(),
+        ResolvedDevice.IosNative { udid, .. } => udid.clone(),
+        ResolvedDevice.Vphone { id, .. } => id.clone(),
+        ResolvedDevice.IosWda { url } => url.normalized.clone(),
+    }
+}
+
+priv fn ResolvedDevice.session_key_seed(d: ResolvedDevice) -> str {
+    match d {
+        ResolvedDevice.Android { serial } => serial.clone(),
+        ResolvedDevice.IosNative { udid, .. } => udid.clone(),
+        ResolvedDevice.Vphone { sock_path, .. } => sock_path.clone(),
+        ResolvedDevice.IosWda { url } => url.normalized.clone(),
+    }
+}
+
+priv fn ResolvedDevice.wda_url_opt(d: ResolvedDevice) -> Option<str> {
+    match d {
+        ResolvedDevice.Android { .. } | ResolvedDevice.IosNative { .. } | ResolvedDevice.Vphone { .. } => .None,
+        ResolvedDevice.IosWda { url } => .Some(url.normalized.clone()),
+    }
+}
+
+priv fn ResolvedDevice.vphone_sock_opt(d: ResolvedDevice) -> Option<str> {
+    match d {
+        ResolvedDevice.Vphone { sock_path, .. } => .Some(sock_path.clone()),
+        _ => .None,
+    }
+}
+
+/// Smart bare-command device selection across Android (adb), zero-Xcode iOS 27+ (native helper), local vphone.sock, and loopback WDA.
+pub fn select_default_resolved_device(
+    adb_devs: Vec<AdbDevice>,
+    ios_helper: Option<str>,
+    ios_native_devs: Vec<IosNativeDevice>,
+    vphone_devs: Vec<VphoneDeviceInfo>,
+    wda_ready_url: Option<ParsedWdaUrl>,
+    wda_ready_udid: Option<str>,
+    ios_helper_error: Option<str>,
+) -> ResolvedDevice fails { CliError } {
+    let candidates: Vec<ResolvedDevice> = []
+    let labels: Vec<str> = []
+
+    for d in adb_devs {
+        if d.state.is_authorized() {
+            candidates.push(ResolvedDevice.Android { serial: d.serial.clone() })
+            labels.push("android:${d.serial}")
+        }
+    }
+
+    if ios_helper is .Some(hbin) {
+        for nd in ios_native_devs {
+            if nd.ready {
+                candidates.push(ResolvedDevice.IosNative { udid: nd.id.clone(), helper_bin: hbin.clone() })
+                let lbl = ios_native_display_label(nd)
+                if lbl == "-" {
+                    labels.push("ios:${nd.id}")
+                } else {
+                    labels.push("ios:${nd.id} ($lbl)")
+                }
+            }
+        }
+    }
+
+    for vd in vphone_devs {
+        candidates.push(ResolvedDevice.Vphone {
+            id: vd.id.clone(),
+            sock_path: vd.sock_path.clone(),
+            protocol: vd.protocol,
+        })
+        let lbl = vphone_display_label(vd)
+        if lbl == "-" {
+            labels.push(vd.id.clone())
+        } else {
+            labels.push("${vd.id} ($lbl)")
+        }
+    }
+
+    if wda_ready_url is .Some(wurl) {
+        let dup_with_ready_native = false
+        if wda_ready_udid is .Some(wu) {
+            for nd in ios_native_devs {
+                if nd.ready && same_ios_udid(nd.id, wu) {
+                    dup_with_ready_native = true
+                    break
+                }
+            }
+        }
+        if !dup_with_ready_native {
+            candidates.push(ResolvedDevice.IosWda { url: wurl.clone() })
+            labels.push("ios-wda:${wurl.normalized}")
+        }
+    }
+
+    if candidates.len() == 1 {
+        return candidates[0].clone()
+    }
+    if candidates.len() > 1 {
+        fail bad_req(
+            "device_ambiguous",
+            "multiple ready devices connected (${std.text.join(labels, ", ")}); pass --device <id-or-name>, --vphone-sock <path>, or --wda-url <url>",
+        )
+    }
+
+    let hints: Vec<str> = adb_recovery_steps(adb_devs)
+    for nd in ios_native_devs {
+        if !nd.ready {
+            let h: str = if nd.recovery_hint is .Some(rh) {
+                rh.clone()
+            } else {
+                "iOS device ${nd.id} is ${nd.state}"
+            }
+            if !hints.contains(h) {
+                hints.push(h)
+            }
+        }
+    }
+    if ios_helper_error is .Some(err_msg) {
+        if hints.is_empty() {
+            fail runtime_err("ios_helper_error", err_msg)
+        }
+        if !hints.contains(err_msg) {
+            hints.push(err_msg.clone())
+        }
+    }
+    if !hints.is_empty() {
+        fail runtime_err("device_unavailable", "no ready local device connected: ${std.text.join(hints, "; ")}")
+    }
+    fail runtime_err(
+        "device_unavailable",
+        "no local device connected over Android (Wi-Fi, USB, emulator), zero-Xcode iOS 27+ (USB, Wi-Fi, Tailscale), local vphone.sock, or loopback iPhone WDA",
+    )
+}
+
+priv fn resolve_local_device(global: GlobalOptions) -> ResolvedDevice needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let target_flags: u64 = (if global.device.is_some() { 1 } else { 0 })
+        + (if global.wda_url.is_some() { 1 } else { 0 })
+        + (if global.vphone_sock.is_some() { 1 } else { 0 })
+    if target_flags > 1 {
+        fail bad_req("bad_request", "pass only one of --device, --wda-url, or --vphone-sock")
+    }
+    if global.vphone_sock is .Some(raw_vs) {
+        let norm_sock = validate_vphone_socket_path(raw_vs) catch {
+            TransportError { message } => fail bad_req("bad_request", message),
+        }
+        let info = probe_vphone_socket(norm_sock, infer_vphone_vm_name(norm_sock)) catch {
+            TransportError { message } => fail runtime_err("device_unavailable", message),
+        }
+        return ResolvedDevice.Vphone {
+            id: info.id,
+            sock_path: info.sock_path,
+            protocol: info.protocol,
+        }
+    }
+    if global.wda_url is .Some(raw_wda) {
+        let parsed = parse_loopback_wda_url(raw_wda) catch {
+            TransportError { message } => fail bad_req("bad_request", message),
+        }
+        return ResolvedDevice.IosWda { url: parsed }
+    }
+    if global.device is .Some(raw_dev) {
+        let dev = raw_dev.trim()
+        let lower = std.text.ascii_lower_str(dev)
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let parsed = parse_loopback_wda_url(dev) catch {
+                TransportError { message } => fail bad_req("bad_request", message),
+            }
+            return ResolvedDevice.IosWda { url: parsed }
+        }
+
+        let adb_devs: Vec<AdbDevice> = adb_list_devices() catch { TransportError { .. } => [] }
+        for d in adb_devs {
+            if d.serial == dev {
+                if !d.state.is_authorized() {
+                    fail runtime_err(
+                        "device_unavailable",
+                        "Android device \"$dev\" is ${d.state.as_str()}; ${adb_recovery_hint(d.state)}",
+                    )
+                }
+                return ResolvedDevice.Android { serial: dev }
+            }
+        }
+
+        let (helper_opt, ios_devs) = discover_ios_native_devices_for_cli()?
+        if helper_opt is .Some(hbin) {
+            for nd in ios_devs {
+                if same_ios_udid(nd.id, dev) {
+                    if !nd.ready {
+                        let hint = nd.recovery_hint ?? "device state is ${nd.state}"
+                        fail runtime_err(
+                            "device_unavailable",
+                            "iOS device \"${nd.id}\" is not ready (${nd.state}); $hint",
+                        )
+                    }
+                    return ResolvedDevice.IosNative { udid: nd.id.clone(), helper_bin: hbin }
+                }
+            }
+            let name_matches: Vec<IosNativeDevice> = []
+            for nd in ios_devs {
+                if ios_native_device_matches_name(nd, dev) {
+                    name_matches.push(nd.clone())
+                }
+            }
+            if name_matches.len() == 1 {
+                let m = name_matches[0].clone()
+                if !m.ready {
+                    let hint = m.recovery_hint ?? "device state is ${m.state}"
+                    fail runtime_err(
+                        "device_unavailable",
+                        "iOS device \"${m.id}\" is not ready (${m.state}); $hint",
+                    )
+                }
+                return ResolvedDevice.IosNative { udid: m.id, helper_bin: hbin }
+            }
+            if name_matches.len() > 1 {
+                let ids: Vec<str> = []
+                for m in name_matches {
+                    ids.push(m.id.clone())
+                }
+                fail bad_req(
+                    "device_ambiguous",
+                    "device name \"$dev\" matches multiple iOS devices (${std.text.join(ids, ", ")}); pass the exact UDID with --device",
+                )
+            }
+        }
+
+        let vphone_devs = discover_vphone_devices()
+        let v_matches: Vec<VphoneDeviceInfo> = []
+        for vd in vphone_devs {
+            if vphone_device_matches_query(vd, dev) {
+                v_matches.push(vd.clone())
+            }
+        }
+        if v_matches.len() == 1 {
+            let m = v_matches[0].clone()
+            return ResolvedDevice.Vphone {
+                id: m.id,
+                sock_path: m.sock_path,
+                protocol: m.protocol,
+            }
+        }
+        if v_matches.len() > 1 {
+            let vids: Vec<str> = []
+            for m in v_matches {
+                vids.push(m.id.clone())
+            }
+            fail bad_req(
+                "device_ambiguous",
+                "device \"$dev\" matches multiple vphone guests (${std.text.join(vids, ", ")}); pass --vphone-sock <path>",
+            )
+        }
+
+        fail bad_req("device_not_found", "device \"$dev\" is not attached (checked Android adb, iOS 27+ native devices, and local vphone.sock); run `blood-phone devices`")
+    }
+
+    let adb_devs: Vec<AdbDevice> = adb_list_devices() catch { TransportError { .. } => [] }
+    let helper_opt: Option<str> = .None
+    let ios_devs: Vec<IosNativeDevice> = []
+    let ios_helper_err: Option<str> = .None
+    try {
+        let (h, devs) = discover_ios_native_devices_for_cli()?
+        helper_opt = h
+        ios_devs = devs
+    } catch {
+        CliError { detail, .. } => {
+            ios_helper_err = .Some(detail)
+        }
+    }
+    let vphone_devs = discover_vphone_devices()
+
+    let env_wda: str = if std.sys.Env.var("PHONE_CLI_WDA_URL") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { t } else { DEFAULT_WDA_URL }
+    } else if std.sys.Env.var("LUSOR_WDA_URL") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { t } else { DEFAULT_WDA_URL }
+    } else {
+        DEFAULT_WDA_URL
+    }
+    let wda_ready_url: Option<ParsedWdaUrl> = .None
+    let wda_ready_udid: Option<str> = .None
+    let wda_opt: Option<ParsedWdaUrl> = try {
+        .Some(parse_loopback_wda_url(env_wda)?)
+    } catch {
+        TransportError { .. } => .None,
+    }
+    if wda_opt is .Some(wurl) {
+        if probe_wda_ready(wurl) is .Some(st) {
+            wda_ready_url = .Some(wurl)
+            wda_ready_udid = st.udid
+        }
+    }
+
+    select_default_resolved_device(
+        adb_devs,
+        helper_opt,
+        ios_devs,
+        vphone_devs,
+        wda_ready_url,
+        wda_ready_udid,
+        ios_helper_err,
+    )?
+}
+
+priv fn map_interact_error(move err: InteractError) -> CliError {
+    match err {
+        InteractError.StaleRef { expected_seq, current_seq, screen, reason, .. } => CliError {
+            code: "stale_ref",
+            detail: reason,
+            exit_code: EXIT_RUNTIME_ERROR,
+            expected_seq,
+            current_seq: .Some(current_seq),
+            screen,
+            hint: .Some("reselect a ref from the fresh snapshot and retry"),
+        },
+        InteractError.InvalidRef { message } => bad_req("invalid_ref", message),
+        InteractError.InvalidTarget { message } => bad_req("bad_request", message),
+        InteractError.NotFound { message } => runtime_err("not_found", message),
+        InteractError.AmbiguousMatch { selector, count } => runtime_err(
+            "ambiguous_match",
+            "selector $selector matched $count elements; pass --index <n> or use a snapshot ref",
+        ),
+        InteractError.InvalidFrame { message } => runtime_err("invalid_frame", message),
+        InteractError.Unsupported { message } => runtime_err("unsupported", message),
+        InteractError.Driver { message } => runtime_err("driver_error", message),
+    }
+}
+
+priv fn active_or_default_screen(engine: InteractEngine) -> ScreenSize needs { DeviceTransport } {
+    if engine.active_snapshot is .Some(snap) {
+        if snap.size is .Some(sz) {
+            if sz.width > 0 && sz.height > 0 {
+                return sz
+            }
+        }
+    }
+    match DeviceTransport.platform() {
+        Platform.Android => ScreenSize { width: 1080, height: 2400 },
+        Platform.Ios => ScreenSize { width: 390, height: 844 },
+    }
+}
+
+priv fn resolve_open_target(raw: str, platform: Platform) -> str {
+    let trimmed = raw.trim()
+    if is_url_target(trimmed) {
+        return trimmed
+    }
+    if resolve_app_name(trimmed, platform) is .Some(mapped) {
+        return mapped
+    }
+    trimmed
+}
+
+priv fn resolve_snapshot_format(global: GlobalOptions, default_markdown: bool) -> OutputFormat {
+    if global.json {
+        return OutputFormat.Json
+    }
+    if global.format is .Some(fmt) {
+        return fmt
+    }
+    if default_markdown {
+        OutputFormat.Markdown
+    } else {
+        OutputFormat.Compact
+    }
+}
+
+priv fn build_snapshot_command_result(
+    snap: SnapshotScreen,
+    interactive: bool,
+    global: GlobalOptions,
+    default_markdown: bool,
+) -> CommandResult {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("seq", snap.seq)
+    if snap.app is .Some(a) { w.field_str("app", a) }
+    if snap.size is .Some(sz) {
+        w.key("screen")
+        w.begin_object()
+        w.field_u64("width", sz.width.to_u64())
+        w.field_u64("height", sz.height.to_u64())
+        w.end_object()
+    }
+    w.key("elements")
+    w.begin_array()
+    let idx: u64 = 0
+    for el in snap.elements {
+        if interactive && !is_element_interactive(el) {
+            idx += 1
+            continue
+        }
+        let ref_tok = el.ref_id ?? "e$idx"
+        w.begin_object()
+        w.field_str("ref", ref_tok)
+        w.field_str("role", short_role(el.class_name))
+        w.field_str("class", el.class_name)
+        w.key("frame")
+        w.begin_array()
+        w.i64(el.frame.x)
+        w.i64(el.frame.y)
+        w.i64(el.frame.width)
+        w.i64(el.frame.height)
+        w.end_array()
+        if el.text is .Some(t) { w.field_str("text", t) }
+        if el.desc is .Some(d) { w.field_str("desc", d) }
+        if el.id is .Some(rid) { w.field_str("res", rid) }
+        if el.value is .Some(v) { w.field_str("value", v) }
+        if el.checked is .Some(c) { w.field_bool("checked", c) }
+        if el.selected is .Some(s) { w.field_bool("selected", s) }
+        if el.disabled is .Some(d) { w.field_bool("disabled", d) }
+        w.end_object()
+        idx += 1
+    }
+    w.end_array()
+    w.end_object()
+    let json = w.finish()
+    let text = match resolve_snapshot_format(global, default_markdown) {
+        OutputFormat.Markdown => format_snapshot_markdown(snap, interactive),
+        OutputFormat.Compact => format_snapshot_compact(snap, interactive),
+        OutputFormat.Json => std.json.format_pretty(json) catch { std.json.Bad { .. } => json.clone() },
+    }
+    CommandResult { text, json, exit_code: EXIT_OK }
+}
+
+priv fn execute_engine_command(
+    mut engine: InteractEngine,
+    cmd: CliCommand,
+    global: GlobalOptions,
+) -> CommandResult needs { DeviceTransport } fails { CliError } {
+    match cmd {
+        CliCommand.Snapshot { interactive } => {
+            let snap = engine.state() catch { e => fail map_interact_error(e) }
+            build_snapshot_command_result(snap, interactive, global, false)
+        }
+        CliCommand.Read { interactive } => {
+            let snap = engine.state() catch { e => fail map_interact_error(e) }
+            build_snapshot_command_result(snap, interactive, global, true)
+        }
+        CliCommand.Tap { spec } => {
+            let res = engine.tap(spec.target) catch { e => fail map_interact_error(e) }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("action", "tap")
+            w.field_i64("x", res.point.x)
+            w.field_i64("y", res.point.y)
+            if res.ref_id is .Some(r) { w.field_str("ref", r) }
+            if res.semantic_label is .Some(lbl) { w.field_str("label", lbl) }
+            w.end_object()
+            let text = if res.ref_id is .Some(r) {
+                if res.semantic_label is .Some(lbl) {
+                    "ok: tapped $r (\"$lbl\") at (${res.point.x}, ${res.point.y})"
+                } else {
+                    "ok: tapped $r at (${res.point.x}, ${res.point.y})"
+                }
+            } else {
+                "ok: tapped (${res.point.x}, ${res.point.y})"
+            }
+            CommandResult { text, json: w.finish(), exit_code: EXIT_OK }
+        }
+        CliCommand.LongTap { spec } => {
+            let res = engine.long_tap(spec.target, spec.duration_ms) catch { e => fail map_interact_error(e) }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("action", "long-tap")
+            w.field_i64("x", res.point.x)
+            w.field_i64("y", res.point.y)
+            w.field_u64("durationMs", spec.duration_ms.to_u64())
+            if res.ref_id is .Some(r) { w.field_str("ref", r) }
+            if res.semantic_label is .Some(lbl) { w.field_str("label", lbl) }
+            w.end_object()
+            let text = if res.ref_id is .Some(r) {
+                if res.semantic_label is .Some(lbl) {
+                    "ok: long-tapped $r (\"$lbl\") at (${res.point.x}, ${res.point.y}) for ${spec.duration_ms}ms"
+                } else {
+                    "ok: long-tapped $r at (${res.point.x}, ${res.point.y}) for ${spec.duration_ms}ms"
+                }
+            } else {
+                "ok: long-tapped (${res.point.x}, ${res.point.y}) for ${spec.duration_ms}ms"
+            }
+            CommandResult { text, json: w.finish(), exit_code: EXIT_OK }
+        }
+        CliCommand.Type { spec } => {
+            if spec.target is .Some(target) {
+                let _ = engine.fill(target, spec.text, spec.clear) catch { e => fail map_interact_error(e) }
+            } else {
+                engine.type_text(spec.text, spec.clear) catch { e => fail map_interact_error(e) }
+            }
+            if spec.submit {
+                engine.key(.Some("Enter"), .None) catch { e => fail map_interact_error(e) }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("action", "type")
+            w.field_str("text", spec.text)
+            w.field_bool("clear", spec.clear)
+            w.field_bool("submit", spec.submit)
+            w.end_object()
+            CommandResult {
+                text: "ok: typed \"${escape_inline_text(spec.text)}\"",
+                json: w.finish(),
+                exit_code: EXIT_OK,
+            }
+        }
+        CliCommand.Swipe { spec } => {
+            let screen = active_or_default_screen(engine)
+            let (start, end, dur, desc) = match spec {
+                SwipeSpec.Coords { start, end, duration_ms } => (
+                    start,
+                    end,
+                    duration_ms,
+                    "(${start.x},${start.y})->(${end.x},${end.y}) in ${duration_ms}ms",
+                ),
+                SwipeSpec.Directed { direction, duration_ms } => {
+                    let (s, e) = swipe_points_for_direction(direction, screen, 0.65)
+                    (s, e, duration_ms, direction.as_str())
+                }
+            }
+            engine.swipe(start, end, dur) catch { e => fail map_interact_error(e) }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("action", "swipe")
+            w.key("start")
+            w.begin_object()
+            w.field_i64("x", start.x)
+            w.field_i64("y", start.y)
+            w.end_object()
+            w.key("end")
+            w.begin_object()
+            w.field_i64("x", end.x)
+            w.field_i64("y", end.y)
+            w.end_object()
+            w.field_u64("durationMs", dur.to_u64())
+            w.end_object()
+            CommandResult { text: "ok: swiped $desc", json: w.finish(), exit_code: EXIT_OK }
+        }
+        CliCommand.Scroll { direction, amount } => {
+            let screen = active_or_default_screen(engine)
+            let (start, end) = scroll_points_for_direction(direction, screen, amount)
+            engine.swipe(start, end, DEFAULT_SCROLL_DURATION_MS) catch { e => fail map_interact_error(e) }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("action", "scroll")
+            w.field_str("direction", direction.as_str())
+            w.field_f64("amount", amount)
+            w.key("start")
+            w.begin_object()
+            w.field_i64("x", start.x)
+            w.field_i64("y", start.y)
+            w.end_object()
+            w.key("end")
+            w.begin_object()
+            w.field_i64("x", end.x)
+            w.field_i64("y", end.y)
+            w.end_object()
+            w.end_object()
+            CommandResult { text: "ok: scrolled ${direction.as_str()}", json: w.finish(), exit_code: EXIT_OK }
+        }
+        CliCommand.Press { key } => {
+            if key == "home" {
+                engine.home() catch { e => fail map_interact_error(e) }
+            } else if key == "back" {
+                engine.back() catch { e => fail map_interact_error(e) }
+            } else if key == "recent" {
+                engine.recent() catch { e => fail map_interact_error(e) }
+            } else {
+                engine.key(.Some(key.clone()), .None) catch { e => fail map_interact_error(e) }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("action", "press")
+            w.field_str("key", key)
+            w.end_object()
+            CommandResult { text: "ok: pressed $key", json: w.finish(), exit_code: EXIT_OK }
+        }
+        CliCommand.Open { target } => {
+            let resolved = resolve_open_target(target, DeviceTransport.platform())
+            engine.open_app(resolved, .None) catch { e => fail map_interact_error(e) }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("action", "open")
+            w.field_str("target", resolved)
+            w.end_object()
+            CommandResult { text: "ok: opened $resolved", json: w.finish(), exit_code: EXIT_OK }
+        }
+        _ => fail runtime_err("internal_error", "unexpected command routed to device engine"),
+    }
+}
+
+priv fn is_http_url_like(raw: str) -> bool {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+priv fn resolve_session_target_from_saved(
+    existing: PersistedSession,
+    global: GlobalOptions,
+    canonical_vphone_sock: Option<str>,
+) -> ResolvedDevice needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    if existing.vphone_sock is .Some(saved_sock) {
+        let norm_saved_sock = validate_vphone_socket_path(saved_sock) catch {
+            TransportError { message } => fail bad_req("bad_request", message),
+        }
+        let canon_existing = PersistedSession {
+            id: existing.id.clone(),
+            platform: existing.platform,
+            device: existing.device.clone(),
+            wda_url: existing.wda_url.clone(),
+            vphone_sock: .Some(norm_saved_sock.clone()),
+            seq: existing.seq,
+            snapshot: .None,
+            stopped: existing.stopped,
+        }
+        validate_resume_target(canon_existing, global.device, global.wda_url, canonical_vphone_sock) catch {
+            SessionError { code, message, exit_code } => {
+                fail CliError { code, detail: message, exit_code }
+            }
+        }
+        let probed = probe_vphone_socket(norm_saved_sock, infer_vphone_vm_name(norm_saved_sock)) catch {
+            TransportError { message } => fail runtime_err("device_unavailable", message),
+        }
+        ResolvedDevice.Vphone {
+            id: existing.device.clone(),
+            sock_path: norm_saved_sock,
+            protocol: probed.protocol,
+        }
+    } else {
+        let is_saved_native_ios = existing.platform == Platform.Ios
+            && existing.wda_url.is_none()
+            && !is_http_url_like(existing.device)
+        let resume_device_arg = global.device.clone()
+        let native_helper_bin: Option<str> = .None
+        if is_saved_native_ios {
+            let hbin = match discover_ios_native_helper() catch {
+                TransportError { message } => fail runtime_err("ios_helper_error", message),
+            } {
+                HelperDiscovery.Found { path, .. } => path,
+                HelperDiscovery.NotInstalled => fail runtime_err(
+                    "ios_helper_missing",
+                    "session \"${existing.id}\" is bound to native iOS 27+ device \"${existing.device}\", but no companion phone helper was found (~/.blood-phone/bin/phone, phone, or phone-cli on PATH)",
+                ),
+            }
+            if resume_device_arg is .Some(raw_dev) {
+                if !is_http_url_like(raw_dev) && !same_ios_udid(raw_dev, existing.device) {
+                    let nds: Vec<IosNativeDevice> = ios_native_list_devices(hbin) catch { TransportError { .. } => [] }
+                    let matches: Vec<str> = []
+                    for nd in nds {
+                        if ios_native_device_matches_name(nd, raw_dev) {
+                            matches.push(nd.id.clone())
+                        }
+                    }
+                    if matches.len() == 1 {
+                        resume_device_arg = .Some(matches[0].clone())
+                    }
+                }
+            }
+            native_helper_bin = .Some(hbin)
+        }
+        validate_resume_target(existing, resume_device_arg, global.wda_url, canonical_vphone_sock) catch {
+            SessionError { code, message, exit_code } => {
+                fail CliError { code, detail: message, exit_code }
+            }
+        }
+        match existing.platform {
+            Platform.Android => ResolvedDevice.Android { serial: existing.device.clone() },
+            Platform.Ios => {
+                if is_saved_native_ios {
+                    let hbin = native_helper_bin ?? ""
+                    ResolvedDevice.IosNative { udid: existing.device.clone(), helper_bin: hbin }
+                } else {
+                    let raw_u = existing.wda_url ?? existing.device
+                    let parsed = parse_loopback_wda_url(raw_u) catch {
+                        TransportError { message } => fail bad_req("bad_request", message),
+                    }
+                    ResolvedDevice.IosWda { url: parsed }
+                }
+            }
+        }
+    }
+}
+
+priv fn exec_with_session(
+    global: GlobalOptions,
+    cmd: CliCommand,
+) -> CommandResult needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let sessions_dir = default_sessions_dir()
+    let explicit_session = global.session.is_some()
+    let canonical_vphone_sock: Option<str> = if global.vphone_sock is .Some(raw_vs) {
+        let canon = validate_vphone_socket_path(raw_vs) catch {
+            TransportError { message } => fail bad_req("bad_request", message),
+        }
+        .Some(canon)
+    } else {
+        .None
+    }
+
+    let (session_id, lock, resolved, loaded_opt): (str, SessionLock, ResolvedDevice, Option<PersistedSession>) = if explicit_session {
+        let sid = (global.session ?? "").clone()
+        if !validate_session_id(sid) {
+            fail bad_req("bad_request", "invalid --session \"$sid\"")
+        }
+        let locked = acquire_session_lock(sessions_dir, sid) catch {
+            SessionError { code, message, exit_code } => {
+                fail CliError { code, detail: message, exit_code }
+            }
+        }
+        let load_res: Result<Option<PersistedSession>, SessionError> = try load_session_optional(sessions_dir, sid)
+        let saved_opt = match load_res {
+            .Ok(opt) => opt,
+            .Err(SessionError { code, message, exit_code }) => {
+                release_session_lock(move locked)
+                fail CliError { code, detail: message, exit_code }
+            }
+        }
+        let res_dev_res: Result<ResolvedDevice, CliError> = if saved_opt is .Some(existing) {
+            try resolve_session_target_from_saved(existing, global, canonical_vphone_sock)
+        } else {
+            try resolve_local_device(global)
+        }
+        match res_dev_res {
+            .Ok(dev) => (sid, move locked, dev, saved_opt),
+            .Err(err) => {
+                release_session_lock(move locked)
+                fail err
+            }
+        }
+    } else {
+        let dev = resolve_local_device(global)?
+        let sid = default_session_key(dev.platform(), dev.session_key_seed())
+        let locked = acquire_session_lock(sessions_dir, sid) catch {
+            SessionError { code, message, exit_code } => {
+                fail CliError { code, detail: message, exit_code }
+            }
+        }
+        let load_res: Result<Option<PersistedSession>, SessionError> = try load_session_optional(sessions_dir, sid)
+        match load_res {
+            .Ok(saved_opt) => (sid, move locked, dev, saved_opt),
+            .Err(SessionError { code, message, exit_code }) => {
+                release_session_lock(move locked)
+                fail CliError { code, detail: message, exit_code }
+            }
+        }
+    }
+
+    let engine = InteractEngine.new()
+    if loaded_opt is .Some(saved) {
+        let canon_saved_sock: Option<str> = if saved.vphone_sock is .Some(raw_ss) {
+            let norm_ss_res: Result<str, TransportError> = try validate_vphone_socket_path(raw_ss)
+            match norm_ss_res {
+                .Ok(c) => .Some(c),
+                .Err(TransportError { message }) => {
+                    release_session_lock(move lock)
+                    fail bad_req("bad_request", message)
+                }
+            }
+        } else {
+            .None
+        }
+        let saved_for_check = PersistedSession {
+            id: saved.id.clone(),
+            platform: saved.platform,
+            device: saved.device.clone(),
+            wda_url: saved.wda_url.clone(),
+            vphone_sock: canon_saved_sock,
+            seq: saved.seq,
+            snapshot: .None,
+            stopped: saved.stopped,
+        }
+        let resume_check_device: Option<str> = if global.device.is_some() {
+            if resolved is ResolvedDevice.IosNative { udid, .. } {
+                .Some(udid.clone())
+            } else {
+                global.device.clone()
+            }
+        } else {
+            .None
+        }
+        let val_res: Result<(), SessionError> = try {
+            validate_resume_target(saved_for_check, resume_check_device, global.wda_url, canonical_vphone_sock)?
+            verify_resolved_session_binding(
+                saved_for_check,
+                resolved.platform(),
+                resolved.device_id(),
+                resolved.wda_url_opt(),
+                resolved.vphone_sock_opt(),
+            )?
+        }
+        if val_res is .Err(SessionError { code, message, exit_code }) {
+            release_session_lock(move lock)
+            fail CliError { code, detail: message, exit_code }
+        }
+        engine.restore_persisted(saved.seq, move saved.snapshot)
+    }
+
+    let exec_res: Result<CommandResult, CliError> = match resolved {
+        ResolvedDevice.Android { serial } => {
+            provide { AdbTransport(serial.clone()) } {
+                try execute_engine_command(mut engine, cmd, global)
+            }
+        }
+        ResolvedDevice.IosNative { udid, helper_bin } => {
+            let helper_sess = ios_native_helper_session_id(session_id)
+            provide { IosNativeTransport(helper_bin.clone(), udid.clone(), move helper_sess) } {
+                try execute_engine_command(mut engine, cmd, global)
+            }
+        }
+        ResolvedDevice.Vphone { sock_path, protocol, .. } => {
+            provide { VphoneTransport(sock_path.clone(), protocol) } {
+                try execute_engine_command(mut engine, cmd, global)
+            }
+        }
+        ResolvedDevice.IosWda { url } => {
+            provide { WdaTransport(url.clone()) } {
+                try execute_engine_command(mut engine, cmd, global)
+            }
+        }
+    }
+
+    let updated = PersistedSession {
+        id: session_id.clone(),
+        platform: resolved.platform(),
+        device: resolved.device_id(),
+        wda_url: resolved.wda_url_opt(),
+        vphone_sock: resolved.vphone_sock_opt(),
+        seq: engine.seq,
+        snapshot: engine.active_snapshot,
+        stopped: false,
+    }
+    let save_res: Result<(), SessionError> = try save_session(sessions_dir, updated)
+    release_session_lock(move lock)
+
+    if save_res is .Err(SessionError { code, message, exit_code }) {
+        if exec_res is .Ok(_) {
+            fail CliError { code, detail: message, exit_code }
+        }
+    }
+
+    match exec_res {
+        .Ok(out) => out,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn write_png_dest(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { CliError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound { .. } => .None }
+    if parent_opt is .Some(p) {
+        if !p.is_empty() && p != "." {
+            std.sys.Fs.make_dir_all(p) catch {
+                std.sys.IoError { kind, .. } => fail runtime_err("io_error", "failed to create directory $p: ${kind.message()}"),
+            }
+        }
+    }
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail runtime_err("io_error", "failed to write screenshot $path: ${kind.message()}"),
+    }
+}
+
+priv fn exec_screenshot(
+    global: GlobalOptions,
+    path_opt: Option<str>,
+    base64_flag: bool,
+) -> CommandResult needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let resolved = resolve_local_device(global)?
+    let png_bytes: Vec<u8> = match resolved {
+        ResolvedDevice.Android { serial } => adb_screenshot(serial) catch {
+            TransportError { message } => fail runtime_err("screenshot_error", message),
+        },
+        ResolvedDevice.IosNative { udid, helper_bin } => ios_native_screenshot(helper_bin, udid) catch {
+            TransportError { message } => fail runtime_err("screenshot_error", message),
+        },
+        ResolvedDevice.Vphone { sock_path, protocol, .. } => vphone_screenshot(sock_path, protocol) catch {
+            TransportError { message } => fail runtime_err("screenshot_error", message),
+        },
+        ResolvedDevice.IosWda { url } => wda_screenshot(url) catch {
+            TransportError { message } => fail runtime_err("screenshot_error", message),
+        },
+    }
+
+    let byte_count = png_bytes.len()
+    let b64_opt: Option<str> = if base64_flag {
+        .Some(encode_base64(png_bytes.view_of()))
+    } else {
+        .None
+    }
+
+    let written_path: Option<str> = if path_opt is .Some(dest) {
+        write_png_dest(dest, png_bytes)?
+        .Some(dest.clone())
+    } else if !base64_flag {
+        let ts_ms = std.sys.Clock.now() / 1_000_000
+        let auto_name = "phone-screenshot-$ts_ms.png"
+        write_png_dest(auto_name, png_bytes)?
+        .Some(auto_name)
+    } else {
+        .None
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("bytes", byte_count)
+    w.field_str("mimeType", "image/png")
+    if written_path is .Some(p) { w.field_str("path", p) }
+    if b64_opt is .Some(b) { w.field_str("base64", b) }
+    w.end_object()
+
+    let text = if written_path is .Some(p) {
+        if b64_opt is .Some(b) {
+            "ok: saved screenshot to $p ($byte_count bytes)\n$b"
+        } else {
+            "ok: saved screenshot to $p ($byte_count bytes)"
+        }
+    } else if b64_opt is .Some(b) {
+        b.clone()
+    } else {
+        "ok: captured screenshot ($byte_count bytes)"
+    }
+    let image_mime: Option<str> = if b64_opt.is_some() { .Some("image/png") } else { .None }
+    CommandResult {
+        text,
+        json: w.finish(),
+        exit_code: EXIT_OK,
+        image_base64: b64_opt,
+        image_mime,
+    }
+}
+
+priv fn exec_apps(
+    global: GlobalOptions,
+    filter: Option<str>,
+) -> CommandResult needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let resolved = resolve_local_device(global)?
+    let apps = match resolved {
+        ResolvedDevice.Vphone { sock_path, protocol, .. } => vphone_list_apps(sock_path, protocol, filter) catch {
+            TransportError { message } => fail runtime_err("apps_error", message),
+        },
+        _ => fail bad_req("unsupported", "apps listing is currently supported on vphone devices (--vphone-sock)"),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("count", apps.len())
+    w.key("apps")
+    w.begin_array()
+    let lines = std.text.Builder.new()
+    for a in apps {
+        w.begin_object()
+        w.field_str("bundleId", a.bundle_id)
+        if a.name is .Some(n) { w.field_str("name", n) }
+        if a.state is .Some(st) { w.field_str("state", st) }
+        w.end_object()
+        lines.push_str(a.bundle_id)
+        if a.name is .Some(n) {
+            lines.push_str(" (")
+            lines.push_str(n)
+            lines.push_str(")")
+        }
+        if a.state is .Some(st) {
+            lines.push_str(" [")
+            lines.push_str(st)
+            lines.push_str("]")
+        }
+        lines.push_str("\n")
+    }
+    w.end_array()
+    w.end_object()
+    let text = if apps.is_empty() { "No apps returned" } else { lines.finish().trim() }
+    CommandResult { text, json: w.finish(), exit_code: EXIT_OK }
+}
+
+/// Executes any device-facing command (shared by CLI and stdio MCP) without touching stdout.
+pub fn execute_device_command(
+    global: GlobalOptions,
+    cmd: CliCommand,
+) -> CommandResult needs { std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+    match cmd {
+        CliCommand.Devices => exec_devices(global)?,
+        CliCommand.Doctor => exec_doctor(global)?,
+        CliCommand.Apps { filter } => exec_apps(global, filter)?,
+        CliCommand.Screenshot { path, base64 } => exec_screenshot(global, path, base64)?,
+        other => exec_with_session(global, other)?,
+    }
+}
+
+priv fn json_to_structured_node(v: std.json.Value) -> StructuredNode {
+    let stable_id = if v.get_view("stable_id") is .Some(x) { x.as_str() ?? "" } else { "" }
+    let class_name = if v.get_view("class_name") is .Some(x) { x.as_str() ?? "" } else { "" }
+    let resource_id: Option<str> = if v.get_view("resource_id") is .Some(x) { x.as_str() } else { .None }
+    let text: Option<str> = if v.get_view("text") is .Some(x) { x.as_str() } else { .None }
+    let content_desc: Option<str> = if v.get_view("content_desc") is .Some(x) { x.as_str() } else { .None }
+
+    let left: i64 = 0
+    let top: i64 = 0
+    let right: i64 = 0
+    let bottom: i64 = 0
+    if v.get_view("bounds") is .Some(b) {
+        if b.get_view("left") is .Some(x) { left = x.as_i64() ?? 0 }
+        if b.get_view("top") is .Some(x) { top = x.as_i64() ?? 0 }
+        if b.get_view("right") is .Some(x) { right = x.as_i64() ?? 0 }
+        if b.get_view("bottom") is .Some(x) { bottom = x.as_i64() ?? 0 }
+    }
+    let depth = if v.get_view("depth") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+    let visibility_pct = if v.get_view("visibility_pct") is .Some(x) { x.as_f64() ?? 100.0 } else { 100.0 }
+
+    let clickable = false
+    let focusable = false
+    let checkable = false
+    let scrollable = false
+    let long_clickable = false
+    let focused = false
+    let enabled = false
+    let checked: Option<bool> = .None
+    let selected: Option<bool> = .None
+    let password: Option<bool> = .None
+
+    if v.get_view("flags") is .Some(f) {
+        if f.get_view("clickable") is .Some(x) { clickable = x.as_bool() ?? false }
+        if f.get_view("focusable") is .Some(x) { focusable = x.as_bool() ?? false }
+        if f.get_view("checkable") is .Some(x) { checkable = x.as_bool() ?? false }
+        if f.get_view("scrollable") is .Some(x) { scrollable = x.as_bool() ?? false }
+        if f.get_view("long_clickable") is .Some(x) { long_clickable = x.as_bool() ?? false }
+        if f.get_view("focused") is .Some(x) { focused = x.as_bool() ?? false }
+        if f.get_view("enabled") is .Some(x) { enabled = x.as_bool() ?? false }
+        if f.get_view("checked") is .Some(x) { checked = x.as_bool() }
+        if f.get_view("selected") is .Some(x) { selected = x.as_bool() }
+        if f.get_view("password") is .Some(x) { password = x.as_bool() }
+    }
+
+    let range: Option<NodeRange> = .None
+    if v.get_view("range") is .Some(r) {
+        if !r.is_null() {
+            let cur = if r.get_view("current") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+            let mn = if r.get_view("min") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+            let mx = if r.get_view("max") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+            range = .Some(NodeRange { current: cur, min: mn, max: mx })
+        }
+    }
+
+    StructuredNode {
+        stable_id,
+        class_name,
+        resource_id,
+        text,
+        content_desc,
+        bounds: Bounds { left, top, right, bottom },
+        depth,
+        visibility_pct,
+        flags: NodeFlags {
+            clickable,
+            focusable,
+            checkable,
+            scrollable,
+            long_clickable,
+            focused,
+            enabled,
+            checked,
+            selected,
+            password,
+        },
+        range,
+    }
+}
+
+priv fn json_to_nodes(arr: std.json.Value) -> Vec<StructuredNode> {
+    let n = arr.len()
+    let out: Vec<StructuredNode> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if arr.at_view(i) is .Some(item) {
+            out.push(json_to_structured_node(item.to_owned()))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_verbosity_str(s: str) -> Verbosity {
+    match s {
+        "compact" => Verbosity.Compact,
+        "full" => Verbosity.Full,
+        _ => Verbosity.Default,
+    }
+}
+
+priv fn parse_only_str(s: str) -> OnlyFilter {
+    match s {
+        "clickable" => OnlyFilter.Clickable,
+        "focused" => OnlyFilter.Focused,
+        "editable" => OnlyFilter.Editable,
+        _ => OnlyFilter.All,
+    }
+}
+
+priv fn write_interactive_json(mut w: std.json.Writer, items: Vec<InteractiveElement>) {
+    w.begin_array()
+    for it in items {
+        w.begin_object()
+        w.field_u64("index", it.index)
+        w.key("bounds")
+        w.begin_object()
+        w.field_i64("left", it.bounds.left)
+        w.field_i64("top", it.bounds.top)
+        w.field_i64("right", it.bounds.right)
+        w.field_i64("bottom", it.bounds.bottom)
+        w.end_object()
+        w.field_str("stable_id", it.stable_id)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn run_parity_json(input: str, json_mode: bool) -> u8 needs { std.sys.Stdio } {
+    let root = std.json.Value.parse(input) catch {
+        std.json.Bad { .. } => return emit_cli_error(bad_req("bad_request", "invalid JSON input for --parity-json"), json_mode),
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let count = root.len()
+    let i: u64 = 0
+    while i < count {
+        if root.at_view(i) is .Some(req_v) {
+            let req = req_v.to_owned()
+            let op = if req.get_view("op") is .Some(o) { o.as_str() ?? "" } else { "" }
+            if op == "format" {
+                let nodes = if req.get_view("nodes") is .Some(nv) { json_to_nodes(nv.to_owned()) } else { [] }
+                let verbosity = Verbosity.Default
+                let only = OnlyFilter.All
+                if req.get_view("opts") is .Some(ov) {
+                    if ov.get_view("verbosity") is .Some(vv) {
+                        if vv.as_str() is .Some(vs) { verbosity = parse_verbosity_str(vs) }
+                    }
+                    if ov.get_view("only") is .Some(fv) {
+                        if fv.as_str() is .Some(fs) { only = parse_only_str(fs) }
+                    }
+                }
+                let res = format_elements(nodes, FormatOptions { verbosity, only })
+                w.begin_object()
+                w.field_str("elements", res.elements)
+                w.field_u64("element_count", res.element_count)
+                w.key("interactive")
+                write_interactive_json(mut w, res.interactive)
+                w.end_object()
+            } else if op == "filter" {
+                let nodes = if req.get_view("nodes") is .Some(nv) { json_to_nodes(nv.to_owned()) } else { [] }
+                let only_s = if req.get_view("only") is .Some(fv) { fv.as_str() ?? "all" } else { "all" }
+                let filtered = filter_by_type(nodes, parse_only_str(only_s))
+                w.begin_array()
+                for n in filtered {
+                    w.str(n.stable_id)
+                }
+                w.end_array()
+            } else if op == "predicates" {
+                let node = if req.get_view("node") is .Some(nv) { json_to_structured_node(nv.to_owned()) } else { StructuredNode {} }
+                w.begin_object()
+                w.field_bool("is_interactive", is_interactive(node))
+                w.field_bool("is_actionable", is_actionable(node))
+                w.field_bool("is_editable", is_editable(node))
+                w.end_object()
+            } else if op == "sanitize" {
+                let inp = if req.get_view("input") is .Some(iv) { iv.as_str() ?? "" } else { "" }
+                w.str(sanitize_prompt_text(inp))
+            } else if op == "is_valid_app_id" {
+                let val = if req.get_view("value") is .Some(iv) { iv.as_str() ?? "" } else { "" }
+                w.bool(is_valid_app_id(val))
+            } else if op == "app_id_for" {
+                let host = if req.get_view("host") is .Some(hv) { hv.as_str() ?? "" } else { "" }
+                let plat_s = if req.get_view("platform") is .Some(pv) { pv.as_str() ?? "android" } else { "android" }
+                let plat = if plat_s == "ios" { Platform.Ios } else { Platform.Android }
+                if resolve_app_name(host, plat) is .Some(resolved) {
+                    w.str(resolved)
+                } else {
+                    w.null()
+                }
+            } else if op == "constants" {
+                w.begin_object()
+                w.field_str("state_markers_source", STATE_MARKERS_SOURCE)
+                w.field_u64("app_id_max_len", APP_ID_MAX_LEN)
+                w.key("press_keys")
+                w.begin_array()
+                for k in press_key_names() {
+                    w.str(k)
+                }
+                w.end_array()
+                w.key("app_names")
+                w.begin_array()
+                for entry in app_names_table() {
+                    w.begin_array()
+                    w.str(entry.name)
+                    w.str(entry.android)
+                    w.str(entry.ios)
+                    w.end_array()
+                }
+                w.end_array()
+                w.end_object()
+            } else if op == "js_number" {
+                let n = if req.get_view("value") is .Some(vv) { vv.as_f64() ?? 0.0 } else { 0.0 }
+                w.str(format_js_number(n))
+            } else {
+                w.null()
+            }
+        }
+        i += 1
+    }
+    w.end_array()
+    write_stdout_line(w.finish())
+    EXIT_OK
+}
+
+priv fn run_format(spec: FormatSpec, json_mode: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let raw_input: str = if spec.file_path is .Some(p) {
+        std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { kind, path } => return emit_cli_error(runtime_err("io_error", "failed to read $path: ${kind.message()}"), json_mode),
+            std.Malformed { .. } => return emit_cli_error(bad_req("bad_request", "input file is not valid UTF-8"), json_mode),
+        }
+    } else {
+        let bytes = std.sys.Stdio.read_all_bytes(67_108_864) catch {
+            std.sys.IoError { kind, .. } => return emit_cli_error(runtime_err("io_error", "failed to read stdin: ${kind.message()}"), json_mode),
+        }
+        bytes.to_str() catch {
+            std.Malformed { .. } => return emit_cli_error(bad_req("bad_request", "stdin is not valid UTF-8"), json_mode),
+        }
+    }
+
+    if spec.parity_json {
+        return run_parity_json(raw_input, json_mode)
+    }
+
+    let screen = ScreenSize { width: spec.width, height: spec.height }
+    let only = parse_only_str(spec.only_mode)
+    let verbosity = parse_verbosity_str(spec.fmt_mode)
+    let opts = FormatOptions { verbosity, only }
+
+    if spec.bench_iters > 0 {
+        let w_i: u64 = 0
+        while w_i < 3 {
+            let n0 = parse_uiautomator_xml(raw_input, screen)
+            let _ = format_elements(n0, opts)
+            w_i += 1
+        }
+        let samples_ns: Vec<u64> = Vec.with_capacity(spec.bench_iters)
+        let total_timer = std.time.Timer.start()
+        let last_nodes: u64 = 0
+        let last_interactive: u64 = 0
+        let last_bytes: u64 = 0
+        let total_bytes: u64 = 0
+        let iter: u64 = 0
+        while iter < spec.bench_iters {
+            let it_timer = std.time.Timer.start()
+            let nodes = parse_uiautomator_xml(raw_input, screen)
+            last_nodes = nodes.len()
+            let res = format_elements(nodes, opts)
+            let it_ns = it_timer.elapsed_ns()
+            samples_ns.push(it_ns)
+            last_interactive = res.element_count
+            last_bytes = res.elements.len()
+            total_bytes += last_bytes
+            iter += 1
+        }
+        let elapsed_ns = total_timer.elapsed_ns()
+        samples_ns.sort()
+        let n = samples_ns.len()
+        let p50_ns = samples_ns[(n - 1) / 2]
+        let p95_idx = ((n * 95 + 99) / 100) - 1
+        let p95_ns = samples_ns[std.num.min(p95_idx, n - 1)]
+        let per_iter_us = elapsed_ns.to_f64() / (spec.bench_iters.to_f64() * 1000.0)
+        let median_us = p50_ns.to_f64() / 1000.0
+        let p95_us = p95_ns.to_f64() / 1000.0
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("iterations", spec.bench_iters)
+        w.field_u64("elapsed_ns", elapsed_ns)
+        w.field_f64("per_iter_us", per_iter_us)
+        w.field_f64("median_us", median_us)
+        w.field_f64("p95_us", p95_us)
+        w.field_u64("node_count", last_nodes)
+        w.field_u64("element_count", last_interactive)
+        w.field_u64("output_bytes", last_bytes)
+        w.field_u64("total_bytes", total_bytes)
+        w.end_object()
+        write_stdout_line(w.finish())
+        return EXIT_OK
+    }
+
+    let nodes = parse_uiautomator_xml(raw_input, screen)
+
+    if spec.fmt_mode == "markdown" {
+        let pkg = uiautomator_package(raw_input, screen)
+        write_stdout_raw(format_screen_markdown(nodes, pkg, .Some(screen), spec.seq))
+        return EXIT_OK
+    }
+    if spec.fmt_mode == "json" || json_mode {
+        let pkg = uiautomator_package(raw_input, screen)
+        let res = format_elements(nodes, FormatOptions { verbosity, only })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        if pkg is .Some(p) { w.field_str("app", p) }
+        w.key("size")
+        w.begin_object()
+        w.field_u64("width", spec.width.to_u64())
+        w.field_u64("height", spec.height.to_u64())
+        w.end_object()
+        w.field_u64("nodeCount", nodes.len())
+        w.field_u64("elementCount", res.element_count)
+        w.field_str("elements", res.elements)
+        w.key("interactive")
+        write_interactive_json(mut w, res.interactive)
+        w.end_object()
+        print_json_pretty(w.finish())
+        return EXIT_OK
+    }
+
+    let res = if spec.fmt_mode == "compact" && spec.only_mode == "all" {
+        format_screen_compact(nodes)
+    } else {
+        format_screen_elements(nodes, opts)
+    }
+    write_stdout_line(res.elements)
+    EXIT_OK
+}
+
+priv fn has_json_hint(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            return false
+        }
+        if a == "--json" {
+            return true
+        }
+        if a.starts_with("--format=") {
+            if std.text.ascii_lower_str(a[9..a.len()].trim()) == "json" {
+                return true
+            }
+        } else if a == "--format" && i + 1 < args.len() {
+            if std.text.ascii_lower_str(args[i + 1].trim()) == "json" {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Top-level CLI dispatcher called by main() with std.os.args() (already excludes argv[0]).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let json_hint = has_json_hint(args)
+    let parsed = parse_cli_args(args) catch { e => return emit_cli_error(e, json_hint) }
+
+    match parsed.command {
+        CliCommand.Version => {
+            if parsed.global.json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("name", "blood-phone")
+                w.field_str("version", VERSION)
+                w.end_object()
+                print_json_pretty(w.finish())
+            } else {
+                write_stdout_line("blood-phone $VERSION")
+            }
+            EXIT_OK
+        }
+        CliCommand.Help { verb } => {
+            write_stdout_raw(usage_for(verb))
+            EXIT_OK
+        }
+        CliCommand.Mcp => run_mcp_stdio(parsed.global),
+        CliCommand.Format { spec } => run_format(spec, parsed.global.json),
+        other => {
+            let res = execute_device_command(parsed.global, other) catch {
+                e => return emit_cli_error(e, parsed.global.json),
+            }
+            if parsed.global.json {
+                print_json_pretty(res.json)
+            } else {
+                write_stdout_line(res.text)
+            }
+            res.exit_code
+        }
+    }
+}

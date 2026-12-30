@@ -9,16 +9,21 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::adb::{AdbClient, AdbError};
-use lusor_format::Platform;
 use lusor_ios_native::same_udid;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::backend::resolve_local_device_id;
+use crate::backend::{resolve_effective_ios_host, resolve_local_device_id};
 use crate::browser_bridge::{BrowserBridgeConfig, BrowserBridgeServer};
-use crate::cli::{BrowserProtocol, CdpAction, GlobalOptions, OutputFormat};
-use crate::ios_native::{IosCdpRequest, IosNativeBackend, IosNativeSessionScope, NativeIosDriver};
+use crate::cli::{BrowserProtocol, CdpAction, GlobalOptions, OutputFormat, TargetPlatform};
+use crate::device_aliases::canonical_device_key;
+use crate::ios_native::{
+    IosCdpRequest, IosDeviceInfo, IosNativeBackend, IosNativeSessionScope, NativeIosDriver,
+};
+use crate::lease::{
+    enforce_default_device_lease, enforce_device_lease_at, precheck_explicit_device_lease,
+};
 use crate::output::{encode_base64, write_stdout_line, CliError, CommandOutput};
 
 const CDP_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,18 +70,64 @@ pub fn run_local_cdp(
             "local vphone sockets do not expose WebInspector CDP directly; use a physical iOS 27+ iPhone or Android device for `phone browser`",
         ));
     }
+    if global.x86sim_bin.is_some() || global.x86sim_url.is_some() || global.x86sim_sock.is_some() {
+        return Err(CliError::runtime(
+            "ios_cdp_unavailable",
+            "x86sim targets do not expose WebInspector CDP directly via `phone browser`; use a physical iOS 27+ iPhone or Android device",
+        ));
+    }
+    if global.platform == Some(TargetPlatform::MacOs) {
+        if !crate::macos::is_macos_host() {
+            return Err(crate::macos::not_supported_on_host_error());
+        }
+        return Err(CliError::bad_request(
+            "unsupported_platform",
+            "phone browser / cdp targets mobile Safari/WebView or Android Chrome/WebView, not --platform macos",
+        ));
+    }
+    let effective_ios_host = resolve_effective_ios_host(global)?;
+    let prechecked_key = precheck_explicit_device_lease(global)?;
     let mut resolved_global = global.clone();
     if let Some(raw_device) = global.device.as_deref() {
-        resolved_global.device = Some(resolve_local_device_id(raw_device, global.platform)?);
+        let resolved_id = if effective_ios_host.is_some() {
+            let registry = crate::device_aliases::load_default_device_registry_best_effort();
+            registry
+                .resolve_alias(raw_device)
+                .map_or_else(|| raw_device.trim().to_string(), |entry| entry.id.clone())
+        } else {
+            resolve_local_device_id(raw_device, global.platform)?
+        };
+        let resolved_key = canonical_device_key(&resolved_id);
+        if prechecked_key.as_deref() != Some(resolved_key.as_str()) {
+            enforce_default_device_lease(&resolved_id, global)?;
+        }
+        resolved_global.device = Some(resolved_id);
     }
     let global = &resolved_global;
 
-    if global.platform == Some(Platform::Ios) {
-        return run_ios_cdp(global, action);
+    if let Some(ios_host) = effective_ios_host {
+        let store = lusor_ios_native::RemotePairingStore::from_env();
+        let record = store
+            .resolve_for_endpoint(&ios_host, global.device.as_deref())
+            .map_err(|err| CliError::runtime(err.code, err.message))?;
+        let driver = NativeIosDriver::discover_with_ios_host(Some(ios_host))
+            .map_err(|e| CliError::runtime("ios_cdp_unavailable", e))?;
+        let mut pinned = global.clone();
+        pinned.device = Some(record.udid);
+        return run_ios_cdp_with_driver(driver, &pinned, action, prechecked_key.as_deref(), None);
+    }
+
+    if global.platform == Some(TargetPlatform::Ios) {
+        return run_ios_cdp(global, action, prechecked_key.as_deref());
     }
 
     match choose_android_serial(global.device.as_deref()) {
-        Ok(serial) => run_android_cdp(&serial, action),
+        Ok(serial) => {
+            if prechecked_key.as_deref() != Some(canonical_device_key(&serial).as_str()) {
+                enforce_default_device_lease(&serial, global)?;
+            }
+            run_android_cdp(&serial, action)
+        }
         Err(android_err) => {
             if global.platform.is_none() {
                 if let Ok(driver) = NativeIosDriver::discover() {
@@ -86,7 +137,13 @@ pub fn run_local_cdp(
                         None => !ios_devices.is_empty(),
                     };
                     if has_match {
-                        return run_ios_cdp_with_driver(driver, global, action);
+                        return run_ios_cdp_with_driver(
+                            driver,
+                            global,
+                            action,
+                            prechecked_key.as_deref(),
+                            Some(&ios_devices),
+                        );
                     }
                 }
             }
@@ -95,17 +152,81 @@ pub fn run_local_cdp(
     }
 }
 
-fn run_ios_cdp(global: &GlobalOptions, action: &CdpAction) -> Result<CommandOutput, CliError> {
+pub(crate) fn select_ios_cdp_target_with_lease(
+    explicit: Option<&str>,
+    ios_devices: &[IosDeviceInfo],
+    leases_path: &std::path::Path,
+    prechecked_key: Option<&str>,
+    lease_token: Option<&str>,
+    wait_secs: u64,
+) -> Result<String, CliError> {
+    let selected = if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        raw.to_string()
+    } else {
+        match ios_devices.len() {
+            0 => {
+                return Err(CliError::runtime(
+                    "device_unavailable",
+                    "no connected iOS device found for `phone browser`",
+                ));
+            }
+            1 => ios_devices[0].id.clone(),
+            n => {
+                let ids: Vec<&str> = ios_devices.iter().map(|d| d.id.as_str()).collect();
+                return Err(CliError::bad_request(
+                    "device_required",
+                    format!(
+                        "{n} iOS devices connected ({}); pass --device <id-or-name> for `phone browser`",
+                        ids.join(", ")
+                    ),
+                ));
+            }
+        }
+    };
+    let selected_key = canonical_device_key(&selected);
+    if prechecked_key != Some(selected_key.as_str()) {
+        enforce_device_lease_at(leases_path, &selected, lease_token, wait_secs)?;
+    }
+    Ok(selected)
+}
+
+fn run_ios_cdp(
+    global: &GlobalOptions,
+    action: &CdpAction,
+    prechecked_key: Option<&str>,
+) -> Result<CommandOutput, CliError> {
     let driver =
         NativeIosDriver::discover().map_err(|e| CliError::runtime("ios_cdp_unavailable", e))?;
-    run_ios_cdp_with_driver(driver, global, action)
+    run_ios_cdp_with_driver(driver, global, action, prechecked_key, None)
 }
 
 fn run_ios_cdp_with_driver(
     mut driver: NativeIosDriver,
     global: &GlobalOptions,
     action: &CdpAction,
+    prechecked_key: Option<&str>,
+    discovered_ios: Option<&[IosDeviceInfo]>,
 ) -> Result<CommandOutput, CliError> {
+    let owned_ios;
+    let ios_list = if global.device.is_some() {
+        &[][..]
+    } else if let Some(list) = discovered_ios {
+        list
+    } else {
+        owned_ios = driver.list_devices_fast().unwrap_or_default();
+        &owned_ios[..]
+    };
+    let target_device_id = select_ios_cdp_target_with_lease(
+        global.device.as_deref(),
+        ios_list,
+        &crate::lease::default_leases_file(),
+        prechecked_key,
+        global.lease.as_deref(),
+        global.wait_secs.unwrap_or(0),
+    )?;
+    let mut pinned_global = global.clone();
+    pinned_global.device = Some(target_device_id);
+    let global = &pinned_global;
     if let CdpAction::Ws {
         port,
         tab,

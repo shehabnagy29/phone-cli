@@ -5,7 +5,7 @@ RAW_VERSION_OVERRIDE="${PHONE_CLI_VERSION:-}"
 RAW_BASE_URL_OVERRIDE="${PHONE_CLI_BASE_URL:-}"
 TRIMMED_VERSION_OVERRIDE=$(printf '%s' "$RAW_VERSION_OVERRIDE" | tr -d '[:space:]')
 TRIMMED_BASE_URL_OVERRIDE=$(printf '%s' "$RAW_BASE_URL_OVERRIDE" | tr -d '[:space:]')
-VERSION="${TRIMMED_VERSION_OVERRIDE:-0.6.1}"
+VERSION="${TRIMMED_VERSION_OVERRIDE:-0.7.2}"
 INSTALL_DIR="${PHONE_CLI_INSTALL_DIR:-$HOME/.local/bin}"
 BASE_URL="${TRIMMED_BASE_URL_OVERRIDE:-https://github.com/lusor-ai/phone-cli/releases/download}"
 SOURCE_BUILD_CMD="git clone https://github.com/lusor-ai/phone-cli && cd phone-cli/crates && cargo build --release -p phone-cli"
@@ -77,7 +77,14 @@ ARCHIVE_URL="${CLEAN_BASE}/${TAG}/${ARCHIVE}"
 CHECKSUMS_URL="${CLEAN_BASE}/${TAG}/SHA256SUMS.txt"
 
 TMPDIR=$(mktemp -d)
-trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+DEX_TMP=""
+cleanup() {
+  rm -rf "$TMPDIR"
+  if [ -n "$DEX_TMP" ]; then
+    rm -f "$DEX_TMP"
+  fi
+}
+trap cleanup EXIT INT TERM
 
 printf 'Downloading %s...\n' "$ARCHIVE"
 download "$ARCHIVE_URL" "$TMPDIR/$ARCHIVE"
@@ -90,13 +97,28 @@ ACTUAL=$(sha256_file "$TMPDIR/$ARCHIVE" | tr '[:upper:]' '[:lower:]')
 [ "$ACTUAL" = "$EXPECTED" ] || die "SHA-256 mismatch for $ARCHIVE (expected $EXPECTED, got $ACTUAL)"
 
 tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
-[ -f "$TMPDIR/phone" ] || die "archive did not contain phone binary"
+[ -f "$TMPDIR/phone" ] && [ ! -L "$TMPDIR/phone" ] || die "archive did not contain phone binary"
 
 mkdir -p "$INSTALL_DIR"
 cp "$TMPDIR/phone" "$INSTALL_DIR/phone"
 chmod 755 "$INSTALL_DIR/phone"
 cp "$TMPDIR/phone" "$INSTALL_DIR/phone-cli"
 chmod 755 "$INSTALL_DIR/phone-cli"
+
+if [ -d "$TMPDIR/android-engine" ] && [ ! -L "$TMPDIR/android-engine" ] \
+  && [ -f "$TMPDIR/android-engine/classes.dex" ] && [ ! -L "$TMPDIR/android-engine/classes.dex" ]; then
+  dex_dest_dir="$INSTALL_DIR/android-engine"
+  [ ! -L "$dex_dest_dir" ] || die "refusing to install into symlink: $dex_dest_dir"
+  mkdir -p "$dex_dest_dir"
+  [ -d "$dex_dest_dir" ] && [ ! -L "$dex_dest_dir" ] || die "refusing to install into non-directory or symlink: $dex_dest_dir"
+  chmod 755 "$dex_dest_dir"
+  DEX_TMP=$(mktemp "$dex_dest_dir/.classes.dex.XXXXXX")
+  cat "$TMPDIR/android-engine/classes.dex" > "$DEX_TMP"
+  chmod 644 "$DEX_TMP"
+  [ -d "$dex_dest_dir" ] && [ ! -L "$dex_dest_dir" ] || die "refusing to install into non-directory or symlink: $dex_dest_dir"
+  mv -f "$DEX_TMP" "$dex_dest_dir/classes.dex"
+  DEX_TMP=""
+fi
 
 printf 'Installed phone and phone-cli to %s\n' "$INSTALL_DIR"
 case ":${PATH:-}:" in

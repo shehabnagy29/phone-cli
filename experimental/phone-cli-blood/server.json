@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.lusor-ai/blood-phone",
+  "title": "blood-phone",
+  "description": "Pure-Blood single-binary CLI and stdio MCP server for controlling local Android (adb), zero-Xcode iOS 27+ iPhone (companion helper), and loopback iPhone (WDA) devices.",
+  "version": "0.3.0",
+  "websiteUrl": "https://github.com/lusor-ai/blood-phone",
+  "repository": {
+    "url": "https://github.com/lusor-ai/blood-phone",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "blood-phone",
+      "version": "0.3.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

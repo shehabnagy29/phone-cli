@@ -7,12 +7,15 @@ pub mod wda;
 
 pub use adb::{
     adb_install_hint, adb_recovery_hint, adb_recovery_steps, android_keycode_for_name,
-    android_keycode_for_press_key, classify_adb_connection, classify_android_form_factor,
-    classify_apple_device, clipboard_unsupported_reason, encode_adb_text_args, parse_adb_devices,
-    parse_android_form_factor_probe, parse_wm_size, resolve_android_app_alias,
-    validate_activity_name, validate_open_url, validate_package_name, validate_text, AdbClient,
-    AdbConnection, AdbDevice, AdbDeviceState, AdbError, AndroidDeviceProbe, AndroidDoctorReport,
-    AndroidUiCapture, DeviceOs, FormFactor, SwipeDirection, MAX_TEXT_CHARS,
+    android_keycode_for_press_key, android_permission_prompt_type_error, classify_adb_connection,
+    classify_android_form_factor, classify_apple_device, clipboard_unsupported_reason,
+    encode_adb_text_args, is_android_permission_prompt, parse_adb_devices,
+    parse_android_form_factor_probe, parse_current_display_size, parse_foreground_activity,
+    parse_foreground_package, parse_wm_size, resolve_android_app_alias, validate_activity_name,
+    validate_open_url, validate_package_name, validate_text, AdbClient, AdbConnection, AdbDevice,
+    AdbDeviceState, AdbError, AndroidDeviceProbe, AndroidDoctorReport, AndroidUiCapture, DeviceOs,
+    FormFactor, SwipeDirection, ANDROID_DISPLAY_SIZE_COMMAND, ANDROID_FOREGROUND_COMMAND,
+    ANDROID_PERMISSION_PROMPT_PACKAGES, MAX_TEXT_CHARS,
 };
 pub use interact::{
     is_picker_wheel, match_elements, parse_snapshot_ref, FillDispatch, Frame, InteractBackend,

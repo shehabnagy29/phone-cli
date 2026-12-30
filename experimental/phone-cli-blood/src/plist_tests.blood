@@ -1,0 +1,131 @@
+namespace phone_cli_blood
+
+test "bplist00 decodes golden Apple binary plist vector with ints bools floats data utf16be emoji uid array dict" {
+    // Generated with Python stdlib plistlib.dumps(..., fmt=plistlib.FMT_BINARY).
+    let hex_vec = "62706c6973743030db0102030405060708090a0b0c0d0e0f131415161718195642696755363459466c616746616c736558466c616754727565554974656d735b4d65737361676554797065534e6567525069535261775352656657556e69636f64655f10116b4c69625553424d757856657273696f6e14000000000000000090000000000000010809a310111210015374776fa10e5b4c6973744465766963657313ffffffffffffffd623400c000000000000440001feff80076600630061006600e9d83ddcf11003081f2630393f4b4f52565a62768788898d8f9395a1aab3b8bac70000000000000101000000000000001a000000000000000000000000000000c9"
+    let raw = std.enc.hex_decode_vec(hex_vec)?
+    assert raw.len() == 259
+
+    let decoded = decode_plist(raw.view_of())?
+    assert plist_dict_str(decoded, "MessageType") == .Some("ListDevices")
+    assert plist_dict_u64(decoded, "kLibUSBMuxVersion") == .Some(3)
+    assert plist_dict_bool(decoded, "FlagTrue") == .Some(true)
+    assert plist_dict_bool(decoded, "FlagFalse") == .Some(false)
+    assert plist_dict_i64(decoded, "Neg") == .Some(-42)
+    assert plist_dict_u64(decoded, "BigU64") == .Some(0x9000_0000_0000_0001u64)
+    assert plist_dict_data(decoded, "Raw") == .Some([0x00u8, 0x01u8, 0xFEu8, 0xFFu8])
+    assert plist_dict_str(decoded, "Unicode") == .Some("caf\u{00E9}\u{1F4F1}")
+
+    let .Some(PlistValue.Real { value: pi }) = plist_dict_get(decoded, "Pi") else { assert false }
+    assert pi == 3.5
+
+    let .Some(PlistValue.Uid { value: uid }) = plist_dict_get(decoded, "Ref") else { assert false }
+    assert uid == 7
+
+    let .Some(items) = plist_dict_array(decoded, "Items") else { assert false }
+    assert items.len() == 3
+    assert plist_eq(items[0], PlistValue.Int { value: 1 })
+    assert plist_eq(items[1], PlistValue.String { value: "two" })
+    assert plist_eq(items[2], PlistValue.Array { items: [PlistValue.Bool { value: true }] })
+
+    let reencoded = encode_bplist(decoded)?
+    assert reencoded.len() >= 40
+    let decoded2 = decode_bplist(reencoded.view_of())?
+    assert plist_eq(decoded, decoded2)
+}
+
+test "bplist00 decodes golden NSKeyedArchiver archive vector used by DVT-AX" {
+    let nska_hex = "62706c6973743030d4010203040506090c5924617263686976657258246f626a656374735424746f70582476657273696f6e5f100f4e534b657965644172636869766572a2070855246e756c6c5f1019636c69656e744e656564734163636573736962696c6974793ad10a0b54726f6f74800112000186a008111b24293244474d696c71730000000000000101000000000000000d00000000000000000000000000000078"
+    let raw = std.enc.hex_decode_vec(nska_hex)?
+    let decoded = decode_bplist(raw.view_of())?
+    assert plist_dict_str(decoded, "$$archiver") == .Some("NSKeyedArchiver")
+    assert plist_dict_u64(decoded, "$$version") == .Some(100_000)
+
+    let .Some(top) = plist_dict_dict(decoded, "$$top") else { assert false }
+    let .Some(PlistValue.Uid { value: root_uid }) = plist_dict_get(top, "root") else { assert false }
+    assert root_uid == 1
+
+    let .Some(objs) = plist_dict_array(decoded, "$$objects") else { assert false }
+    assert objs.len() == 2
+    assert plist_eq(objs[0], PlistValue.String { value: "$$null" })
+    assert plist_eq(objs[1], PlistValue.String { value: "clientNeedsAccessibility:" })
+}
+
+test "xml plist 1.0 round trips dicts arrays entities integers reals dates data and booleans" {
+    let entries: Vec<PlistEntry> = []
+    plist_dict_set(mut entries, "MessageType", PlistValue.String { value: "Connect" })
+    plist_dict_set(mut entries, "DeviceID", PlistValue.Int { value: 42 })
+    plist_dict_set(mut entries, "Negative", PlistValue.Int { value: -9876543210 })
+    plist_dict_set(mut entries, "UnsignedHi", PlistValue.UInt { value: 0xFFFF_FFFF_FFFF_FFFEu64 })
+    plist_dict_set(mut entries, "Enabled", PlistValue.Bool { value: true })
+    plist_dict_set(mut entries, "Disabled", PlistValue.Bool { value: false })
+    plist_dict_set(mut entries, "Ratio", PlistValue.Real { value: 12.25 })
+    plist_dict_set(mut entries, "When", PlistValue.Date { seconds: 0.0 })
+    plist_dict_set(mut entries, "Escaped", PlistValue.String { value: "a < b & c > d" })
+    plist_dict_set(mut entries, "Bytes", PlistValue.Data { bytes: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] })
+    plist_dict_set(mut entries, "List", PlistValue.Array {
+        items: [
+            PlistValue.String { value: "one" },
+            PlistValue.Array { items: [] },
+            PlistValue.Dict { entries: [] },
+        ],
+    })
+    let orig = PlistValue.Dict { entries }
+
+    let xml_bytes = encode_xml_plist(orig)?
+    let xml_str = std.text.from_utf8_slice(xml_bytes.view_of())?
+    assert xml_str.contains("<plist version=\"1.0\">")
+    assert xml_str.contains("a &lt; b &amp; c &gt; d")
+    assert xml_str.contains("<date>2001-01-01T00:00:00Z</date>")
+
+    let decoded = decode_plist(xml_bytes.view_of())?
+    assert plist_eq(orig, decoded)
+
+    let bin_bytes = encode_bplist(decoded)?
+    let decoded_bin = decode_plist(bin_bytes.view_of())?
+    assert plist_eq(orig, decoded_bin)
+}
+
+test "bplist00 encodes extended lengths and wide ref sizes and rejects malformed inputs" {
+    let items: Vec<PlistValue> = Vec.with_capacity(260)
+    let i: u64 = 0
+    while i < 260 {
+        items.push(PlistValue.Int { value: i.to_i64() })
+        i += 1
+    }
+    let big = PlistValue.Array { items }
+    let encoded = encode_bplist(big)?
+    let decoded = decode_bplist(encoded.view_of())?
+    assert plist_eq(big, decoded)
+
+    let bad_cases: Vec<Vec<u8>> = [
+        [],
+        std.bytes.of_str("bplist00short"),
+        std.bytes.of_str("notaplist0000000000000000000000000000000000000000"),
+    ]
+    for bad in bad_cases {
+        let res: Result<PlistValue, TransportError> = try decode_bplist(bad.view_of())
+        assert res.is_err()
+    }
+
+    let bad_xml: Result<PlistValue, TransportError> = try decode_xml_plist("<plist><dict><key>orphan</key></dict></plist>")
+    assert bad_xml.is_err()
+
+    let f32_bplist = std.bytes.Bytes.with_capacity(46)
+    f32_bplist.push_str("bplist00")
+    f32_bplist.push_byte(0x22u8)
+    f32_bplist.push_u32_be(0x3FC0_0000u32)
+    f32_bplist.push_byte(8u8)
+    let pad_i: u64 = 0
+    while pad_i < 6 {
+        f32_bplist.push_byte(0u8)
+        pad_i += 1
+    }
+    f32_bplist.push_byte(1u8)
+    f32_bplist.push_byte(1u8)
+    f32_bplist.push_u64_be(1u64)
+    f32_bplist.push_u64_be(0u64)
+    f32_bplist.push_u64_be(13u64)
+    let f32_val = decode_bplist(f32_bplist.view_of())?
+    assert plist_eq(f32_val, PlistValue.Real { value: 1.5 })
+}

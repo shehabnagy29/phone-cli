@@ -414,6 +414,85 @@ impl WdaClient {
         self.post_json("/inputs/kill", &json!({ "bundle_identifier": bundle_id }))
     }
 
+    /// Queries iOS app installation/running state via `POST /wda/apps/state`.
+    ///
+    /// Returns Apple's `XCUIApplicationState` integer (`0` = unknown / not installed,
+    /// `1` = not running, `2` = background suspended, `3` = background, `4` = foreground).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WdaError`] on transport, HTTP, or response-decoding failure.
+    pub fn app_state(&self, bundle_id: &str) -> Result<u32, WdaError> {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() {
+            return Err(WdaError::InvalidInput(
+                "bundle_id must not be empty".to_string(),
+            ));
+        }
+        let body = json!({ "bundleId": trimmed });
+        let resp = match self.post_json("/wda/apps/state", &body) {
+            Ok(val) => val,
+            Err(WdaError::HttpStatus { status: 404, .. }) => {
+                if let Ok(status) = self.status() {
+                    if let Some(sid) = status.session_id {
+                        self.post_json(&format!("/session/{sid}/wda/apps/state"), &body)?
+                    } else {
+                        return Err(WdaError::HttpStatus {
+                            status: 404,
+                            detail: "/wda/apps/state not supported by this WDA server".to_string(),
+                        });
+                    }
+                } else {
+                    return Err(WdaError::HttpStatus {
+                        status: 404,
+                        detail: "/wda/apps/state not supported by this WDA server".to_string(),
+                    });
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        let state = resp
+            .get("value")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                WdaError::InvalidResponse(
+                    "POST /wda/apps/state response missing integer value".to_string(),
+                )
+            })?;
+        Ok(state)
+    }
+
+    /// Removes an iOS app by bundle identifier via `POST /wda/apps/remove`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WdaError`] on invalid input, transport failure, or non-2xx HTTP status.
+    pub fn remove_app(&self, bundle_id: &str) -> Result<Value, WdaError> {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() {
+            return Err(WdaError::InvalidInput(
+                "bundle_id must not be empty".to_string(),
+            ));
+        }
+        let body = json!({ "bundleId": trimmed });
+        match self.post_json("/wda/apps/remove", &body) {
+            Ok(val) => Ok(val),
+            Err(WdaError::HttpStatus { status: 404, .. }) => {
+                if let Ok(status) = self.status() {
+                    if let Some(sid) = status.session_id {
+                        return self.post_json(&format!("/session/{sid}/wda/apps/remove"), &body);
+                    }
+                }
+                Err(WdaError::HttpStatus {
+                    status: 404,
+                    detail: "/wda/apps/remove not supported by this WDA server".to_string(),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Sends a named key or navigation gesture (`home`, `back`, `app_switcher`, `enter`,
     /// `backspace`, `volume_up`, `volume_down`, `lock`) via `POST /inputs/key`.
     ///
@@ -998,6 +1077,48 @@ Application, label: 'Settings'
         assert_eq!(
             normalize_wda_url("https://[2001:db8::1]:8443/prefix/").expect("valid ipv6 path"),
             "https://[2001:db8::1]:8443/prefix"
+        );
+    }
+
+    #[test]
+    fn wda_app_state_and_remove_app_post_exact_bundle_id() {
+        let server = MockServer::start(vec![
+            (200, r#"{"value":1}"#.to_string()),
+            (200, r#"{"value":true}"#.to_string()),
+            (200, r#"{"value":0}"#.to_string()),
+        ]);
+        let client = WdaClient::new(&server.url).expect("client");
+        assert_eq!(
+            client.app_state("com.anthropic.claude").expect("state 1"),
+            1
+        );
+        client
+            .remove_app("com.anthropic.claude")
+            .expect("remove app");
+        assert_eq!(
+            client.app_state("com.anthropic.claude").expect("state 0"),
+            0
+        );
+
+        let reqs = server.finish();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path, "/wda/apps/state");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[0].body).expect("json"),
+            json!({ "bundleId": "com.anthropic.claude" })
+        );
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(reqs[1].path, "/wda/apps/remove");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[1].body).expect("json"),
+            json!({ "bundleId": "com.anthropic.claude" })
+        );
+        assert_eq!(reqs[2].method, "POST");
+        assert_eq!(reqs[2].path, "/wda/apps/state");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[2].body).expect("json"),
+            json!({ "bundleId": "com.anthropic.claude" })
         );
     }
 }

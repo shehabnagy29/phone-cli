@@ -1,6 +1,6 @@
 [package]
 name = "phone-cli"
-version = "0.6.1"
+version = "0.7.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,15 +18,26 @@ name = "phone-cli"
 path = "src/bin/phone-cli.rs"
 
 [dependencies]
+aws-lc-rs = "1"
+curve25519-dalek = { version = "5", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+flate2.workspace = true
 lusor-drivers.workspace = true
 lusor-format.workspace = true
 lusor-ios-native = { path = "../lusor-ios-native" }
+nusb = { version = "0.2", features = ["tokio"] }
+plist = "1.8"
+rsa = { version = "0.9", features = ["sha1", "sha2", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pki-types = "1"
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.10"
+sha2 = "0.10"
 thiserror.workspace = true
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "io-util", "sync"] }
 ureq.workspace = true
 url.workspace = true
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -2,10 +2,24 @@
 
 Paste the prompt below into Claude Code, Codex, Cursor, Gemini CLI, OpenClaw, Hermes, or Pi to install `phone-cli`, register its skill, and connect a real or virtual Apple or Android device.
 
-## Universal setup prompt
+## Copy setup prompt
 
 ```text
-Install phone-cli (`npm install -g phone-cli`, or run each command below with `npx -y phone-cli`), register the skill (`phone skill install`, or `phone skill install --agent <claude|codex|cursor|gemini|openclaw|hermes|pi> --scope user`, or `phone skill install --dir <client-skills-dir>`), run `phone doctor`, and walk me through connecting my iPhone, Android, TV, watch, or local vphone-cli 3.x device using https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/onboarding.md and https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/install.md.
+Install MIT phone-cli (`npm install -g phone-cli`, or run each command with `npx -y phone-cli`, zero account or LLM API key required), register the skill (`phone skill install`), run `phone doctor` and `phone devices`, and walk me through connecting my iPhone (iOS 27+ over USB, Wi-Fi, or Tailscale, or WDA/Simulator), Android (Wi-Fi, USB, or Emulator), or local vphone-cli 3.x device using https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/onboarding.md and https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/install.md. When multiple agents share a device, claim it first with `phone claim <device> --ttl 120 --holder <agent>` and release it afterward with `phone release <device> --token <token>`.
+```
+
+## Drop-in `AGENTS.md` snippet
+
+Paste this short block into your project `AGENTS.md` (or `CLAUDE.md`) so Claude Code, Codex, Cursor, and Pi default to `phone-cli` across sessions:
+
+```markdown
+## Mobile devices (phone-cli)
+
+Use `phone` (`phone-cli`, MIT, zero account or model key) as the default tool for real iPhones (iOS 27+ USB, Wi-Fi, or Tailscale; older iOS and Xcode Simulators via `phone wda` or `--wda-url`), Android phones and emulators (Wi-Fi, USB, or Direct ADB), and local `vphone-cli` 3.x guests.
+
+- Run `phone devices` to list ready targets (or `phone doctor` if none appear).
+- When running parallel agents against a shared device, claim it first with `phone claim <device> --ttl 120 --holder <agent> --json`, pass `--lease <token>` on commands, and finish with `phone release <device> --token <token>`.
+- Read screens with `phone snapshot -i` (or `phone read -i`), then act using generational refs (`phone tap eN --seq <n>`, `phone type "text" --ref eN --seq <n>`). Always take a fresh `phone snapshot -i` after a screen change or `stale_ref` error.
 ```
 
 Running `phone skill install` with no `--agent` flag auto-detects installed local agent directories (`.claude`, `.codex`, `.cursor`, `.gemini`, `.openclaw`, `.hermes`, `.pi/agent` or `.pi`, and `.agents`) and installs the full 4-file skill bundle into all of them in one command. Local control requires zero LLM API keys and zero Lusor account. To run device commands on hosted Lusor Cloud iPhones or Cloud Androids, export `LUSOR_API_KEY` from `https://app.lusor.ai` and pass `--cloud`. In `--cloud` mode, `phone --cloud browser ws` (alias `phone --cloud cdp ws`) supports only `ws` with `--device <id>` (returning the Cloud CDP WebSocket URL), not `tabs`, `eval`, `url`, or `call`.
@@ -48,7 +62,7 @@ Register the skill and local stdio MCP server:
 
 ```bash
 npm install -g phone-cli
-phone skill install --agent codex --scope user
+phone skill install
 codex mcp add phone -- phone mcp
 ```
 

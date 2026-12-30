@@ -1,0 +1,775 @@
+namespace phone_cli_blood
+
+test "ipv6 header tcp segment and ipv6 pseudo-header checksum verify golden vectors and detect corruption" {
+    let src = parse_ipv6_octets("fd12:3456:789a::1")?
+    let dst = parse_ipv6_octets("fd12:3456:789a::2")?
+    assert format_ipv6_octets(src) == "fd12:3456:789a::1"
+    assert format_ipv6_octets(dst) == "fd12:3456:789a::2"
+
+    let seg = TcpSegment {
+        src_port: 49152u16,
+        dst_port: 58783u16,
+        seq: 0x1234_5678u32,
+        ack: 0x9ABC_DEF0u32,
+        flags: TcpFlags { ack: true, psh: true },
+        window: 32_768u16,
+        options: [TCP_OPT_MSS, 4u8, 0x05u8, 0xA0u8],
+        payload: [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8],
+    }
+    let pkt = encode_ipv6_tcp_packet(src, dst, seg)?
+    assert pkt.len() == IPV6_HEADER_LEN + 24 + 5
+
+    let (ip6, dec, used) = decode_ipv6_tcp_packet(pkt.view_of())?
+    assert used == pkt.len()
+    assert ip6.header.next_header == IP_PROTO_TCP
+    assert ip6.header.hop_limit == IPV6_DEFAULT_HOP_LIMIT
+    assert ip6.header.src == src
+    assert ip6.header.dst == dst
+    assert dec.src_port == 49152u16
+    assert dec.dst_port == 58783u16
+    assert dec.seq == 0x1234_5678u32
+    assert dec.ack == 0x9ABC_DEF0u32
+    assert dec.flags.ack && dec.flags.psh && !dec.flags.syn
+    assert dec.data_offset_bytes == 24u8
+    assert dec.payload == [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8]
+
+    let raw_tcp = pkt[IPV6_HEADER_LEN..pkt.len()]
+    let check_sum: u32 = 0u32
+    let i: u64 = 0
+    while i < 16 {
+        check_sum += (src[i].to_u32() << 8) | src[i + 1].to_u32()
+        check_sum += (dst[i].to_u32() << 8) | dst[i + 1].to_u32()
+        i += 2
+    }
+    check_sum += raw_tcp.len().to_u32()
+    check_sum += IP_PROTO_TCP.to_u32()
+    let k: u64 = 0
+    while k < raw_tcp.len() {
+        let hi = raw_tcp[k].to_u32()
+        let lo = if k + 1 < raw_tcp.len() { raw_tcp[k + 1].to_u32() } else { 0u32 }
+        check_sum += (hi << 8) | lo
+        k += 2
+    }
+    while (check_sum >> 16) != 0u32 {
+        check_sum = (check_sum & 0xFFFFu32) + (check_sum >> 16)
+    }
+    assert check_sum == 0xFFFFu32
+
+    let corrupted = pkt.clone()
+    corrupted[corrupted.len() - 1] = corrupted[corrupted.len() - 1] ^ 0x01u8
+    let bad_csum = false
+    try {
+        let _ = decode_ipv6_tcp_packet(corrupted.view_of())?
+    } catch {
+        TransportError { message } => { bad_csum = message.contains("checksum mismatch") }
+    }
+    assert bad_csum
+
+    let bad_src = pkt.clone()
+    bad_src[23] = bad_src[23] ^ 0x02u8
+    let bad_pseudo = false
+    try {
+        let _ = decode_ipv6_tcp_packet(bad_src.view_of())?
+    } catch {
+        TransportError { message } => { bad_pseudo = message.contains("checksum mismatch") }
+    }
+    assert bad_pseudo
+
+    let bad_ver = pkt.clone()
+    bad_ver[0] = 0x45u8
+    let ver_rejected = false
+    try {
+        let _ = decode_ipv6_packet(bad_ver.view_of())?
+    } catch {
+        TransportError { message } => { ver_rejected = message.contains("IPv6 version 6") }
+    }
+    assert ver_rejected
+}
+
+test "tcp sequence arithmetic and connection handle 32-bit wrap-around cleanly" {
+    assert tcp_seq_add(0xFFFF_FFF0u32, 0x20u32) == 0x0000_0010u32
+    assert tcp_seq_sub(0x0000_0010u32, 0xFFFF_FFF0u32) == 0x20u32
+    assert tcp_seq_lt(0xFFFF_FFFEu32, 0x0000_0002u32)
+    assert tcp_seq_gt(0x0000_0002u32, 0xFFFF_FFFEu32)
+    assert !tcp_seq_lt(0x0000_0002u32, 0xFFFF_FFFEu32)
+    assert tcp_seq_le(0xFFFF_FFFFu32, 0x0000_0000u32)
+    assert tcp_seq_ge(0x0000_0000u32, 0xFFFF_FFFFu32)
+
+    let client_ip = parse_ipv6_octets("fd00::1")?
+    let server_ip = parse_ipv6_octets("fd00::2")?
+    let conn = TcpV6Conn.new(client_ip, server_ip, 51_000u16, 58_783u16, 0xFFFF_FFF8u32, 1500u16)
+    let syn_pkt = conn.connect()?
+    let (_, syn_seg, _) = decode_ipv6_tcp_packet(syn_pkt.view_of())?
+    assert syn_seg.seq == 0xFFFF_FFF8u32
+    assert conn.snd_nxt == 0xFFFF_FFF9u32
+
+    let srv_irs: u32 = 0xFFFF_FFFAu32
+    let syn_ack = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 58_783u16,
+        dst_port: 51_000u16,
+        seq: srv_irs,
+        ack: 0xFFFF_FFF9u32,
+        flags: TcpFlags { syn: true, ack: true },
+        window: 4096u16,
+    })?
+    let acks = conn.on_ipv6_packet(syn_ack.view_of())?
+    assert acks.len() == 1
+    assert conn.state == TcpState.Established
+    assert conn.rcv_nxt == 0xFFFF_FFFBu32
+
+    let tx_data = std.bytes.of_str("0123456789abcdef")
+    let tx_pkts = conn.send_data(tx_data.view_of())?
+    assert tx_pkts.len() == 1
+    assert conn.snd_nxt == 0x0000_0009u32
+
+    let seg2 = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 58_783u16,
+        dst_port: 51_000u16,
+        seq: 0x0000_0001u32,
+        ack: 0x0000_0009u32,
+        flags: TcpFlags { ack: true, psh: true, fin: true },
+        window: 4096u16,
+        payload: std.bytes.of_str("WORLD"),
+    })?
+    let _ = conn.on_ipv6_packet(seg2.view_of())?
+    assert conn.available_rx() == 0
+    assert conn.snd_una == 0x0000_0009u32
+    assert !conn.peer_closed
+    assert conn.state == TcpState.Established
+
+    let seg1 = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 58_783u16,
+        dst_port: 51_000u16,
+        seq: 0xFFFF_FFFBu32,
+        ack: 0x0000_0009u32,
+        flags: TcpFlags { ack: true },
+        window: 4096u16,
+        payload: std.bytes.of_str("HELLO_"),
+    })?
+    let gap_acks = conn.on_ipv6_packet(seg1.view_of())?
+    assert gap_acks.len() == 1
+    assert conn.peer_closed
+    assert conn.state == TcpState.CloseWait
+    assert conn.rcv_nxt == 0x0000_0007u32
+    let received = conn.take_rx(64)
+    assert std.text.from_utf8_slice(received.view_of())? == "HELLO_WORLD"
+
+    let fin_pkts = conn.close()?
+    assert fin_pkts.len() == 1
+    assert conn.state == TcpState.LastAck
+    let final_ack = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 58_783u16,
+        dst_port: 51_000u16,
+        seq: conn.rcv_nxt,
+        ack: conn.snd_nxt,
+        flags: TcpFlags { ack: true },
+        window: 4096u16,
+    })?
+    let _ = conn.on_ipv6_packet(final_ack.view_of())?
+    assert conn.state == TcpState.Closed
+}
+
+test "tcp enforces send window backpressure bounded recv buffer overlap trim and RST teardown" {
+    let client_ip = parse_ipv6_octets("fd00::10")?
+    let server_ip = parse_ipv6_octets("fd00::20")?
+    let conn = TcpV6Conn.new(client_ip, server_ip, 52_000u16, 60_000u16, 1000u32, 1500u16)
+    conn.set_max_recv_buf(1024u64)
+
+    let _ = conn.connect()?
+    let syn_ack = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 60_000u16,
+        dst_port: 52_000u16,
+        seq: 5000u32,
+        ack: 1001u32,
+        flags: TcpFlags { syn: true, ack: true },
+        window: 600u16,
+        options: [TCP_OPT_MSS, 4u8, 0x02u8, 0x18u8, TCP_OPT_WSCALE, 3u8, 1u8],
+    })?
+    let _ = conn.on_ipv6_packet(syn_ack.view_of())?
+    assert conn.state == TcpState.Established
+    assert conn.peer_mss == 536u16
+    assert conn.snd_wscale == 0u8
+
+    let bulk = std.bytes.Bytes.with_capacity(1200)
+    let b: u64 = 0
+    while b < 1200 {
+        bulk.push_byte((65 + (b % 26)).to_u8())
+        b += 1
+    }
+    let first_burst = conn.send_data(bulk.view_of())?
+    assert first_burst.len() == 2
+    let (_, seg_a, _) = decode_ipv6_tcp_packet(first_burst[0].view_of())?
+    let (_, seg_b, _) = decode_ipv6_tcp_packet(first_burst[1].view_of())?
+    assert seg_a.payload.len() == 536
+    assert seg_b.payload.len() == 64
+    assert conn.pending_tx() == 600
+
+    let win_open = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 60_000u16,
+        dst_port: 52_000u16,
+        seq: 5001u32,
+        ack: 1601u32,
+        flags: TcpFlags { ack: true },
+        window: 1000u16,
+    })?
+    let flushed = conn.on_ipv6_packet(win_open.view_of())?
+    assert flushed.len() == 2
+    assert conn.pending_tx() == 0
+    assert conn.snd_nxt == 2201u32
+
+    let rx1 = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 60_000u16,
+        dst_port: 52_000u16,
+        seq: 5001u32,
+        ack: 2201u32,
+        flags: TcpFlags { ack: true },
+        window: 1000u16,
+        payload: std.bytes.of_str("ABCDEF"),
+    })?
+    let _ = conn.on_ipv6_packet(rx1.view_of())?
+    let rx_overlap = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 60_000u16,
+        dst_port: 52_000u16,
+        seq: 5004u32,
+        ack: 2201u32,
+        flags: TcpFlags { ack: true },
+        window: 1000u16,
+        payload: std.bytes.of_str("DEFGHI"),
+    })?
+    let _ = conn.on_ipv6_packet(rx_overlap.view_of())?
+    assert conn.available_rx() == 9
+
+    let big_fill = std.bytes.Bytes.zeroed(1500).into_vec()
+    let rx_big = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 60_000u16,
+        dst_port: 52_000u16,
+        seq: 5010u32,
+        ack: 2201u32,
+        flags: TcpFlags { ack: true },
+        window: 1000u16,
+        payload: big_fill,
+    })?
+    let _ = conn.on_ipv6_packet(rx_big.view_of())?
+    assert conn.available_rx() == 1024
+    let prefix = conn.take_rx(9)
+    assert std.text.from_utf8_slice(prefix.view_of())? == "ABCDEFGHI"
+
+    let rst_pkt = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 60_000u16,
+        dst_port: 52_000u16,
+        seq: conn.rcv_nxt,
+        ack: conn.snd_nxt,
+        flags: TcpFlags { rst: true, ack: true },
+        window: 0u16,
+    })?
+    let _ = conn.on_ipv6_packet(rst_pkt.view_of())?
+    assert conn.state == TcpState.Reset
+    assert conn.rst_received
+    let send_after_rst = false
+    try {
+        let _ = conn.send_data(std.bytes.of_str("nope").view_of())?
+    } catch {
+        TransportError { .. } => { send_after_rst = true }
+    }
+    assert send_after_rst
+}
+
+/// Deterministic in-memory mock CDTunnel + TCP/IPv6 + HTTP/2 + RemoteXPC RSD server for end-to-end integration testing.
+priv struct MockCdTunnelRsdServer {
+    pub client_ip: [u8; 16],
+    pub server_ip: [u8; 16],
+    pub rsd_port: u16,
+    pub client_port: u16 = 0u16,
+    pub srv_seq: u32 = 0x7000_0000u32,
+    pub srv_ack: u32 = 0u32,
+    pub established: bool = false,
+    pub client_stream: Vec<u8> = [],
+    pub rsd_replied: bool = false,
+    pub fin_seen: bool = false,
+    pub packets_seen: u64 = 0,
+}
+
+priv fn mock_cdtunnel_handle_handshake(req_wire: [u8]) -> Vec<u8> fails { TransportError } {
+    if req_wire.len() < 10 || std.bytes.cmp(req_wire[0..8], std.bytes.of_str(CDTUNNEL_MAGIC).view_of()) != std.Ordering.Equal {
+        fail TransportError { message: "mock CDTunnel received invalid handshake magic" }
+    }
+    let body_len = (req_wire[8].to_u64() << 8) | req_wire[9].to_u64()
+    if 10 + body_len != req_wire.len() {
+        fail TransportError { message: "mock CDTunnel handshake length mismatch" }
+    }
+    let req_text = std.text.from_utf8_slice(req_wire[10..req_wire.len()]) catch {
+        std.Malformed { .. } => fail TransportError { message: "mock CDTunnel request not UTF-8" },
+    }
+    if !req_text.contains("clientHandshakeRequest") {
+        fail TransportError { message: "mock CDTunnel missing clientHandshakeRequest" }
+    }
+    let resp_json = "{\"clientParameters\":{\"address\":\"fd88:1122:3344::1\",\"netmask\":\"ffff:ffff:ffff:ffff::\",\"mtu\":16000},\"serverAddress\":\"fd88:1122:3344::2\",\"serverRSDPort\":58783}"
+    let out = std.bytes.Bytes.with_capacity(10 + resp_json.len())
+    out.push_str(CDTUNNEL_MAGIC)
+    out.push_u16_be(resp_json.len().to_u16())
+    out.push_str(resp_json)
+    out.into_vec()
+}
+
+priv fn mock_build_rsd_response_h2() -> Vec<u8> fails { TransportError } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let srv_settings = encode_h2_frame(H2Frame.Settings {
+        stream_id: 0,
+        flags: 0,
+        settings: [H2Setting.MaxConcurrentStreams { value: 100u32 }],
+    })?
+    out.push_bytes(srv_settings.view_of())
+    let srv_settings_ack = encode_h2_frame(H2Frame.Settings {
+        stream_id: 0,
+        flags: 0x01u8,
+        settings: [],
+    })?
+    out.push_bytes(srv_settings_ack.view_of())
+    let srv_hdrs = encode_h2_frame(H2Frame.Headers { stream_id: 1, flags: 0x04u8 })?
+    out.push_bytes(srv_hdrs.view_of())
+
+    let keepalive = encode_xpc_message(XpcMessage {
+        flags: XPC_FLAG_ALWAYS_SET,
+        message_id: 0,
+        body: .Some(XpcValue.Dict { entries: [] }),
+    })?
+    out.push_bytes(encode_h2_frame(H2Frame.Data { stream_id: 1, payload: keepalive, end_stream: false })?.view_of())
+
+    let rsd_dict = XpcValue.Dict {
+        entries: [
+            XpcEntry { key: "MessagingProtocolVersion", value: XpcValue.Int64 { value: 7 } },
+            XpcEntry { key: "UUID", value: XpcValue.String { value: "00008140-MOCK-IOS27" } },
+            XpcEntry {
+                key: "Services",
+                value: XpcValue.Dict {
+                    entries: [
+                        XpcEntry {
+                            key: AX_AUDIT_RSD_SERVICE,
+                            value: XpcValue.Dict {
+                                entries: [
+                                    XpcEntry { key: "Entitlement", value: XpcValue.String { value: "com.apple.private.ax" } },
+                                    XpcEntry { key: "Port", value: XpcValue.String { value: "59001" } },
+                                    XpcEntry {
+                                        key: "Properties",
+                                        value: XpcValue.Dict {
+                                            entries: [
+                                                XpcEntry { key: "UsesRemoteXPC", value: XpcValue.Bool { value: false } },
+                                                XpcEntry { key: "ServiceVersion", value: XpcValue.Int64 { value: 2 } },
+                                            ],
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                        XpcEntry {
+                            key: "com.apple.coredevice.hid.indigo",
+                            value: XpcValue.Dict {
+                                entries: [
+                                    XpcEntry { key: "Entitlement", value: XpcValue.String { value: "com.apple.private.hid" } },
+                                    XpcEntry { key: "Port", value: XpcValue.String { value: "59002" } },
+                                    XpcEntry {
+                                        key: "Properties",
+                                        value: XpcValue.Dict {
+                                            entries: [
+                                                XpcEntry { key: "UsesRemoteXPC", value: XpcValue.Bool { value: true } },
+                                            ],
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    ],
+                },
+            },
+        ],
+    }
+    let rsd_xpc = encode_xpc_message(XpcMessage {
+        flags: XPC_FLAG_DATA | XPC_FLAG_ALWAYS_SET,
+        message_id: 1,
+        body: .Some(rsd_dict),
+    })?
+    let mid = rsd_xpc.len() / 2
+    let p1 = rsd_xpc[0..mid].to_vec()
+    let p2 = rsd_xpc[mid..rsd_xpc.len()].to_vec()
+    out.push_bytes(encode_h2_frame(H2Frame.Data { stream_id: 1, payload: move p1, end_stream: false })?.view_of())
+    out.push_bytes(encode_h2_frame(H2Frame.Data { stream_id: 1, payload: move p2, end_stream: false })?.view_of())
+    out.into_vec()
+}
+
+priv fn mock_server_feed_packet(
+    mut srv: MockCdTunnelRsdServer,
+    pkt: [u8],
+) -> Vec<Vec<u8>> fails { TransportError } {
+    srv.packets_seen += 1
+    let (ip6, tcp, _) = decode_ipv6_tcp_packet(pkt)?
+    assert ip6.header.src == srv.client_ip
+    assert ip6.header.dst == srv.server_ip
+    assert tcp.dst_port == srv.rsd_port
+
+    if tcp.flags.syn && !tcp.flags.ack {
+        srv.client_port = tcp.src_port
+        srv.srv_ack = tcp_seq_add(tcp.seq, 1u32)
+        let syn_ack = encode_ipv6_tcp_packet(srv.server_ip, srv.client_ip, TcpSegment {
+            src_port: srv.rsd_port,
+            dst_port: srv.client_port,
+            seq: srv.srv_seq,
+            ack: srv.srv_ack,
+            flags: TcpFlags { syn: true, ack: true },
+            window: 65_535u16,
+            options: [TCP_OPT_MSS, 4u8, 0x02u8, 0x18u8],
+        })?
+        srv.srv_seq = tcp_seq_add(srv.srv_seq, 1u32)
+        return [move syn_ack]
+    }
+
+    if tcp.flags.ack && !srv.established && tcp.ack == srv.srv_seq {
+        srv.established = true
+    }
+
+    let replies: Vec<Vec<u8>> = []
+
+    if !tcp.payload.is_empty() {
+        assert tcp.seq == srv.srv_ack
+        let i: u64 = 0
+        while i < tcp.payload.len() {
+            srv.client_stream.push(tcp.payload[i])
+            i += 1
+        }
+        srv.srv_ack = tcp_seq_add(srv.srv_ack, tcp.payload.len().to_u32())
+
+        let preface_len = HTTP2_CLIENT_PREFACE.len()
+        if !srv.rsd_replied && srv.client_stream.len() > preface_len {
+            let view = srv.client_stream.view_of()
+            assert std.bytes.cmp(view[0..preface_len], std.bytes.of_str(HTTP2_CLIENT_PREFACE).view_of()) == std.Ordering.Equal
+            let pos = preface_len
+            let got_client_hs = false
+            let xpc_root = std.bytes.Bytes.new()
+            while pos < view.len() {
+                let .Some((f, used)) = parse_h2_frame(view[pos..view.len()])? else {
+                    break
+                }
+                pos += used
+                if f is H2Frame.Data { stream_id, payload, .. } {
+                    if stream_id == 1u32 {
+                        xpc_root.push_bytes(payload.view_of())
+                    }
+                }
+            }
+            let xv = xpc_root.view_of()
+            let xp: u64 = 0
+            while xp < xv.len() {
+                let .Some((xm, xused)) = decode_xpc_message(xv[xp..xv.len()])? else {
+                    break
+                }
+                xp += xused
+                if xm.body is .Some(obj) {
+                    if obj is XpcValue.Dict { entries } {
+                        if !entries.is_empty() {
+                            let parsed_client = parse_rsd_handshake_xpc(obj)?
+                            assert parsed_client.protocol_version == 7
+                            got_client_hs = true
+                        }
+                    }
+                }
+            }
+
+            if got_client_hs {
+                srv.rsd_replied = true
+                let resp_h2 = mock_build_rsd_response_h2()?
+                let split = resp_h2.len() / 2
+                let seq_part1 = srv.srv_seq
+                let seq_part2 = tcp_seq_add(srv.srv_seq, split.to_u32())
+                srv.srv_seq = tcp_seq_add(srv.srv_seq, resp_h2.len().to_u32())
+
+                let pkt2 = encode_ipv6_tcp_packet(srv.server_ip, srv.client_ip, TcpSegment {
+                    src_port: srv.rsd_port,
+                    dst_port: srv.client_port,
+                    seq: seq_part2,
+                    ack: srv.srv_ack,
+                    flags: TcpFlags { ack: true, psh: true },
+                    window: 65_535u16,
+                    payload: resp_h2[split..resp_h2.len()].to_vec(),
+                })?
+                let pkt1 = encode_ipv6_tcp_packet(srv.server_ip, srv.client_ip, TcpSegment {
+                    src_port: srv.rsd_port,
+                    dst_port: srv.client_port,
+                    seq: seq_part1,
+                    ack: srv.srv_ack,
+                    flags: TcpFlags { ack: true },
+                    window: 65_535u16,
+                    payload: resp_h2[0..split].to_vec(),
+                })?
+                replies.push(move pkt2)
+                replies.push(move pkt1)
+            }
+        }
+    }
+
+    if tcp.flags.fin {
+        srv.fin_seen = true
+        srv.srv_ack = tcp_seq_add(srv.srv_ack, 1u32)
+        let fin_ack = encode_ipv6_tcp_packet(srv.server_ip, srv.client_ip, TcpSegment {
+            src_port: srv.rsd_port,
+            dst_port: srv.client_port,
+            seq: srv.srv_seq,
+            ack: srv.srv_ack,
+            flags: TcpFlags { fin: true, ack: true },
+            window: 65_535u16,
+        })?
+        srv.srv_seq = tcp_seq_add(srv.srv_seq, 1u32)
+        replies.push(move fin_ack)
+    }
+
+    replies
+}
+
+test "end-to-end mock CDTunnel handshake userspace IPv6 TCP and HTTP2 RemoteXPC RSD exchange" {
+    let cd_req = encode_cdtunnel_handshake_req(CDTUNNEL_DEFAULT_MTU)
+    let cd_resp = mock_cdtunnel_handle_handshake(cd_req.view_of())?
+    let info = decode_cdtunnel_handshake_resp(cd_resp.view_of())?
+    assert info.client_address == "fd88:1122:3344::1"
+    assert info.server_address == "fd88:1122:3344::2"
+    assert info.server_rsd_port == 58783u16
+
+    let client_ip = parse_ipv6_octets(info.client_address)?
+    let server_ip = parse_ipv6_octets(info.server_address)?
+
+    let srv = MockCdTunnelRsdServer {
+        client_ip,
+        server_ip,
+        rsd_port: info.server_rsd_port,
+    }
+    let client = TcpV6Conn.new(client_ip, server_ip, 53_210u16, info.server_rsd_port, 0x0102_0304u32, info.mtu)
+
+    let syn = client.connect()?
+    assert client.state == TcpState.SynSent
+    let syn_replies = mock_server_feed_packet(mut srv, syn.view_of())?
+    assert syn_replies.len() == 1
+    let hs_acks = client.on_ipv6_packet(syn_replies[0].view_of())?
+    assert client.state == TcpState.Established
+    assert hs_acks.len() == 1
+    let _ = mock_server_feed_packet(mut srv, hs_acks[0].view_of())?
+    assert srv.established
+
+    let host_uuid: [u8; 16] = [
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0x00u8, 0xABu8, 0xCDu8,
+    ]
+    let h2_req = build_rsd_client_h2_stream(host_uuid)?
+    let tx_pkts = client.send_data(h2_req.view_of())?
+    assert !tx_pkts.is_empty()
+
+    let rx_acc = std.bytes.Bytes.with_capacity(512)
+    for tx in tx_pkts {
+        let srv_pkts = mock_server_feed_packet(mut srv, tx.view_of())?
+        for sp in srv_pkts {
+            let client_acks = client.on_ipv6_packet(sp.view_of())?
+            for ca in client_acks {
+                let _ = mock_server_feed_packet(mut srv, ca.view_of())?
+            }
+            let chunk = client.take_rx(65_535)
+            if !chunk.is_empty() {
+                rx_acc.push_bytes(chunk.view_of())
+            }
+        }
+    }
+    assert srv.rsd_replied
+
+    let .Some(rsd) = try_parse_rsd_server_h2_stream(rx_acc.view_of())? else {
+        assert false
+    }
+    assert rsd.protocol_version == 7
+    assert rsd.uuid == "00008140-MOCK-IOS27"
+    assert rsd.services.len() == 2
+    assert rsd.services[0].name == AX_AUDIT_RSD_SERVICE
+    assert rsd.services[0].port == 59001u16
+    assert !rsd.services[0].uses_remote_xpc
+    assert rsd.services[0].service_version == .Some(2)
+    assert rsd.services[1].name == "com.apple.coredevice.hid.indigo"
+    assert rsd.services[1].port == 59002u16
+    assert rsd.services[1].uses_remote_xpc
+
+    let fin_pkts = client.close()?
+    assert fin_pkts.len() == 1
+    assert client.state == TcpState.FinWait1
+    let srv_fin_acks = mock_server_feed_packet(mut srv, fin_pkts[0].view_of())?
+    assert srv.fin_seen
+    assert srv_fin_acks.len() == 1
+    let final_acks = client.on_ipv6_packet(srv_fin_acks[0].view_of())?
+    assert client.state == TcpState.TimeWait
+    assert client.peer_closed
+    assert final_acks.len() == 1
+    assert srv.packets_seen >= 4
+}
+
+test "tcp OOO receive drain terminates cleanly when rx_buf is full" {
+    let client_ip = parse_ipv6_octets("fd00::31")?
+    let server_ip = parse_ipv6_octets("fd00::32")?
+    let conn = TcpV6Conn.new(client_ip, server_ip, 54_001u16, 61_001u16, 2000u32, 1500u16)
+    conn.set_max_recv_buf(2048u64)
+
+    let _ = conn.connect()?
+    let syn_ack = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_001u16,
+        dst_port: 54_001u16,
+        seq: 5000u32,
+        ack: 2001u32,
+        flags: TcpFlags { syn: true, ack: true },
+        window: 4096u16,
+    })?
+    let _ = conn.on_ipv6_packet(syn_ack.view_of())?
+    assert conn.state == TcpState.Established
+    assert conn.rcv_nxt == 5001u32
+
+    let fill_1000 = std.bytes.Bytes.zeroed(1000).into_vec()
+    let rx_initial = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_001u16,
+        dst_port: 54_001u16,
+        seq: 5001u32,
+        ack: 2001u32,
+        flags: TcpFlags { ack: true },
+        window: 4096u16,
+        payload: fill_1000,
+    })?
+    let _ = conn.on_ipv6_packet(rx_initial.view_of())?
+    assert conn.available_rx() == 1000
+    assert conn.rcv_nxt == 6001u32
+
+    let ooo_payload = std.bytes.Bytes.zeroed(500).into_vec()
+    let rx_ooo = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_001u16,
+        dst_port: 54_001u16,
+        seq: 6025u32,
+        ack: 2001u32,
+        flags: TcpFlags { ack: true },
+        window: 4096u16,
+        payload: ooo_payload,
+    })?
+    let _ = conn.on_ipv6_packet(rx_ooo.view_of())?
+    assert conn.buffered_ooo_bytes() == 500
+
+    conn.set_max_recv_buf(1024u64)
+
+    let gap_fill = std.bytes.Bytes.zeroed(24).into_vec()
+    let rx_gap = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_001u16,
+        dst_port: 54_001u16,
+        seq: 6001u32,
+        ack: 2001u32,
+        flags: TcpFlags { ack: true },
+        window: 4096u16,
+        payload: gap_fill,
+    })?
+    let acks = conn.on_ipv6_packet(rx_gap.view_of())?
+    assert acks.len() == 1
+    assert conn.available_rx() == 1024
+    assert conn.rcv_nxt == 6025u32
+    assert conn.buffered_ooo_bytes() == 500
+}
+
+test "tcp keeps unnegotiated WScale zero blocks FIN on zero window and rejects out-of-window segments" {
+    let client_ip = parse_ipv6_octets("fd00::41")?
+    let server_ip = parse_ipv6_octets("fd00::42")?
+    let conn = TcpV6Conn.new(client_ip, server_ip, 54_002u16, 61_002u16, 3000u32, 1500u16)
+    conn.set_max_recv_buf(1024u64)
+
+    let syn_pkt = conn.connect()?
+    let (_, syn_seg, _) = decode_ipv6_tcp_packet(syn_pkt.view_of())?
+    let (_, syn_wscale) = parse_tcp_syn_options(syn_seg.options.view_of())
+    assert syn_wscale is .None
+
+    let syn_ack = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_002u16,
+        dst_port: 54_002u16,
+        seq: 8000u32,
+        ack: 3001u32,
+        flags: TcpFlags { syn: true, ack: true },
+        window: 500u16,
+        options: [TCP_OPT_MSS, 4u8, 0x05u8, 0xA0u8, TCP_OPT_WSCALE, 3u8, 7u8],
+    })?
+    let _ = conn.on_ipv6_packet(syn_ack.view_of())?
+    assert conn.state == TcpState.Established
+    assert conn.snd_wscale == 0u8
+    assert conn.snd_wnd == 500u32
+
+    let tx_pkts = conn.send_data(std.bytes.of_str("PING").view_of())?
+    assert tx_pkts.len() == 1
+    assert conn.snd_una == 3001u32
+    assert conn.snd_nxt == 3005u32
+
+    let oow_high = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_002u16,
+        dst_port: 54_002u16,
+        seq: 9500u32,
+        ack: 3005u32,
+        flags: TcpFlags { ack: true },
+        window: 9999u16,
+        payload: std.bytes.of_str("BAD"),
+    })?
+    let oow_acks = conn.on_ipv6_packet(oow_high.view_of())?
+    assert oow_acks.len() == 1
+    assert conn.snd_una == 3001u32
+    assert conn.snd_wnd == 500u32
+    assert conn.available_rx() == 0
+
+    let oow_old = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_002u16,
+        dst_port: 54_002u16,
+        seq: 7990u32,
+        ack: 3005u32,
+        flags: TcpFlags { ack: true },
+        window: 8888u16,
+        payload: std.bytes.of_str("OLD"),
+    })?
+    let old_acks = conn.on_ipv6_packet(oow_old.view_of())?
+    assert old_acks.len() == 1
+    assert conn.snd_una == 3001u32
+    assert conn.snd_wnd == 500u32
+
+    let oow_rst = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_002u16,
+        dst_port: 54_002u16,
+        seq: 9500u32,
+        ack: 3005u32,
+        flags: TcpFlags { rst: true },
+        window: 0u16,
+    })?
+    let rst_replies = conn.on_ipv6_packet(oow_rst.view_of())?
+    assert rst_replies.is_empty()
+    assert conn.state == TcpState.Established
+    assert !conn.rst_received
+
+    let ack_zero_wnd = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_002u16,
+        dst_port: 54_002u16,
+        seq: 8001u32,
+        ack: 3005u32,
+        flags: TcpFlags { ack: true },
+        window: 0u16,
+    })?
+    let _ = conn.on_ipv6_packet(ack_zero_wnd.view_of())?
+    assert conn.snd_una == 3005u32
+    assert conn.snd_wnd == 0u32
+
+    let blocked_fin = conn.close()?
+    assert blocked_fin.is_empty()
+    assert conn.state == TcpState.Established
+    assert conn.snd_nxt == 3005u32
+
+    let ack_open_wnd = encode_ipv6_tcp_packet(server_ip, client_ip, TcpSegment {
+        src_port: 61_002u16,
+        dst_port: 54_002u16,
+        seq: 8001u32,
+        ack: 3005u32,
+        flags: TcpFlags { ack: true },
+        window: 1u16,
+    })?
+    let fin_emitted = conn.on_ipv6_packet(ack_open_wnd.view_of())?
+    assert fin_emitted.len() == 1
+    let (_, fin_seg, _) = decode_ipv6_tcp_packet(fin_emitted[0].view_of())?
+    assert fin_seg.flags.fin && fin_seg.flags.ack
+    assert fin_seg.seq == 3005u32
+    assert conn.snd_wnd == 1u32
+    assert conn.snd_nxt == 3006u32
+    assert conn.state == TcpState.FinWait1
+}

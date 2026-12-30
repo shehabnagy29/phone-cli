@@ -1,0 +1,854 @@
+namespace phone_cli_blood
+
+priv fn build_test_nska_ax_payloads() -> Vec<Vec<u8>> fails { TransportError } {
+    let cls_resp: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_resp, "$$classname", PlistValue.String { value: "AXPTranslatorResponse" })
+    let cls_obj: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_obj, "$$classname", PlistValue.String { value: "AXPTranslationObject" })
+    let cls_dict: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_dict, "$$classname", PlistValue.String { value: "NSDictionary" })
+    let cls_val: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_val, "$$classname", PlistValue.String { value: "NSValue" })
+    let cls_arr: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_arr, "$$classname", PlistValue.String { value: "NSArray" })
+    let cls_str: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_str, "$$classname", PlistValue.String { value: "NSMutableString" })
+
+    let objs: Vec<PlistValue> = [
+        PlistValue.String { value: "$$null" },
+        PlistValue.Dict { entries: cls_resp },
+        PlistValue.Dict { entries: cls_obj },
+        PlistValue.Dict { entries: cls_dict },
+        PlistValue.Dict { entries: cls_val },
+        PlistValue.Dict { entries: cls_arr },
+        PlistValue.Dict { entries: cls_str },
+    ]
+
+    let oid_i: i64 = 1
+    while oid_i <= 6 {
+        let e: Vec<PlistEntry> = []
+        plist_dict_set(mut e, "$$class", PlistValue.Uid { value: 2 })
+        plist_dict_set(mut e, "objectID", PlistValue.Int { value: oid_i })
+        plist_dict_set(mut e, "pid", PlistValue.Int { value: 420 })
+        objs.push(PlistValue.Dict { entries: e })
+        oid_i += 1
+    }
+
+    let k_dump = objs.len(); objs.push(PlistValue.String { value: "treeDumpType" })
+    let v_init = objs.len(); objs.push(PlistValue.String { value: AX_DUMP_INITIAL_MARKER })
+    let k_lbl = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_LABEL })
+    let k_ch = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_CHILDREN })
+    let k_fr = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_FRAME_SCREEN })
+    let k_id = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_IDENT })
+    let k_en = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_ENABLED })
+    let k_vis = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_VISIBLE })
+    let k_val = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_VALUE })
+    let k_role = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_ROLE_DESC })
+    let k_traits = objs.len(); objs.push(PlistValue.String { value: AX_ATTR_TRAITS })
+
+    let s_app = objs.len(); objs.push(PlistValue.String { value: "Settings" })
+    let r_app_s = objs.len(); objs.push(PlistValue.String { value: "{{0, 0}, {393, 852}}" })
+    let r_app = objs.len()
+    let r_app_e: Vec<PlistEntry> = []
+    plist_dict_set(mut r_app_e, "$$class", PlistValue.Uid { value: 4 })
+    plist_dict_set(mut r_app_e, "NS.rectval", PlistValue.Uid { value: r_app_s })
+    objs.push(PlistValue.Dict { entries: r_app_e })
+
+    let ch_app = objs.len()
+    let ch_app_e: Vec<PlistEntry> = []
+    plist_dict_set(mut ch_app_e, "$$class", PlistValue.Uid { value: 5 })
+    plist_dict_set(mut ch_app_e, "NS.objects", PlistValue.Array { items: [PlistValue.Uid { value: 8 }] })
+    objs.push(PlistValue.Dict { entries: ch_app_e })
+
+    let rd_app = objs.len()
+    let rd_app_e: Vec<PlistEntry> = []
+    plist_dict_set(mut rd_app_e, "$$class", PlistValue.Uid { value: 3 })
+    plist_dict_set(mut rd_app_e, "NS.keys", PlistValue.Array {
+        items: [PlistValue.Uid { value: k_dump }, PlistValue.Uid { value: k_lbl }, PlistValue.Uid { value: k_fr }, PlistValue.Uid { value: k_ch }],
+    })
+    plist_dict_set(mut rd_app_e, "NS.objects", PlistValue.Array {
+        items: [PlistValue.Uid { value: v_init }, PlistValue.Uid { value: s_app }, PlistValue.Uid { value: r_app }, PlistValue.Uid { value: ch_app }],
+    })
+    objs.push(PlistValue.Dict { entries: rd_app_e })
+
+    let resp_app_e: Vec<PlistEntry> = []
+    plist_dict_set(mut resp_app_e, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut resp_app_e, "attribute", PlistValue.Int { value: 0 })
+    plist_dict_set(mut resp_app_e, "associatedTranslationObject", PlistValue.Uid { value: 7 })
+    plist_dict_set(mut resp_app_e, "resultData", PlistValue.Uid { value: rd_app })
+    objs.push(PlistValue.Dict { entries: resp_app_e })
+
+    let b_false = objs.len(); objs.push(PlistValue.Bool { value: false })
+    let ch_wrap = objs.len()
+    let ch_wrap_e: Vec<PlistEntry> = []
+    plist_dict_set(mut ch_wrap_e, "$$class", PlistValue.Uid { value: 5 })
+    plist_dict_set(mut ch_wrap_e, "NS.objects", PlistValue.Array {
+        items: [PlistValue.Uid { value: 9 }, PlistValue.Uid { value: 10 }, PlistValue.Uid { value: 11 }, PlistValue.Uid { value: 12 }],
+    })
+    objs.push(PlistValue.Dict { entries: ch_wrap_e })
+    let rd_wrap = objs.len()
+    let rd_wrap_e: Vec<PlistEntry> = []
+    plist_dict_set(mut rd_wrap_e, "$$class", PlistValue.Uid { value: 3 })
+    plist_dict_set(mut rd_wrap_e, "NS.keys", PlistValue.Array { items: [PlistValue.Uid { value: k_vis }, PlistValue.Uid { value: k_ch }] })
+    plist_dict_set(mut rd_wrap_e, "NS.objects", PlistValue.Array { items: [PlistValue.Uid { value: b_false }, PlistValue.Uid { value: ch_wrap }] })
+    objs.push(PlistValue.Dict { entries: rd_wrap_e })
+    let resp_wrap_e: Vec<PlistEntry> = []
+    plist_dict_set(mut resp_wrap_e, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut resp_wrap_e, "attribute", PlistValue.Int { value: 0 })
+    plist_dict_set(mut resp_wrap_e, "associatedTranslationObject", PlistValue.Uid { value: 8 })
+    plist_dict_set(mut resp_wrap_e, "resultData", PlistValue.Uid { value: rd_wrap })
+    objs.push(PlistValue.Dict { entries: resp_wrap_e })
+
+    let s_wifi_raw = objs.len(); objs.push(PlistValue.String { value: "Wi-Fi" })
+    let s_wifi = objs.len()
+    let s_wifi_e: Vec<PlistEntry> = []
+    plist_dict_set(mut s_wifi_e, "$$class", PlistValue.Uid { value: 6 })
+    plist_dict_set(mut s_wifi_e, "NS.string", PlistValue.Uid { value: s_wifi_raw })
+    objs.push(PlistValue.Dict { entries: s_wifi_e })
+    let s_wifi_id = objs.len(); objs.push(PlistValue.String { value: "WIFI_ROW" })
+    let r_wifi_s = objs.len(); objs.push(PlistValue.String { value: "{{16.4, 120.2}, {360.0, 44.0}}" })
+    let r_wifi = objs.len()
+    let r_wifi_e: Vec<PlistEntry> = []
+    plist_dict_set(mut r_wifi_e, "$$class", PlistValue.Uid { value: 4 })
+    plist_dict_set(mut r_wifi_e, "NS.rectval", PlistValue.Uid { value: r_wifi_s })
+    objs.push(PlistValue.Dict { entries: r_wifi_e })
+    let s_btn = objs.len(); objs.push(PlistValue.String { value: "Button" })
+    let s_sel = objs.len(); objs.push(PlistValue.String { value: "Selected" })
+    let roles_wifi = objs.len()
+    let roles_wifi_e: Vec<PlistEntry> = []
+    plist_dict_set(mut roles_wifi_e, "$$class", PlistValue.Uid { value: 5 })
+    plist_dict_set(mut roles_wifi_e, "NS.objects", PlistValue.Array { items: [PlistValue.Uid { value: s_btn }, PlistValue.Uid { value: s_sel }] })
+    objs.push(PlistValue.Dict { entries: roles_wifi_e })
+    let rd_wifi = objs.len()
+    let rd_wifi_e: Vec<PlistEntry> = []
+    plist_dict_set(mut rd_wifi_e, "$$class", PlistValue.Uid { value: 3 })
+    plist_dict_set(mut rd_wifi_e, "NS.keys", PlistValue.Array {
+        items: [PlistValue.Uid { value: k_lbl }, PlistValue.Uid { value: k_id }, PlistValue.Uid { value: k_fr }, PlistValue.Uid { value: k_role }],
+    })
+    plist_dict_set(mut rd_wifi_e, "NS.objects", PlistValue.Array {
+        items: [PlistValue.Uid { value: s_wifi }, PlistValue.Uid { value: s_wifi_id }, PlistValue.Uid { value: r_wifi }, PlistValue.Uid { value: roles_wifi }],
+    })
+    objs.push(PlistValue.Dict { entries: rd_wifi_e })
+    let resp_wifi_e: Vec<PlistEntry> = []
+    plist_dict_set(mut resp_wifi_e, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut resp_wifi_e, "attribute", PlistValue.Int { value: 0 })
+    plist_dict_set(mut resp_wifi_e, "associatedTranslationObject", PlistValue.Uid { value: 9 })
+    plist_dict_set(mut resp_wifi_e, "resultData", PlistValue.Uid { value: rd_wifi })
+    objs.push(PlistValue.Dict { entries: resp_wifi_e })
+
+    let s_bt = objs.len(); objs.push(PlistValue.String { value: "Bluetooth" })
+    let s_one = objs.len(); objs.push(PlistValue.String { value: "1" })
+    let s_sw = objs.len(); objs.push(PlistValue.String { value: "Switch" })
+    let r_bt_s = objs.len(); objs.push(PlistValue.String { value: "{{16, 176}, {360, 44}}" })
+    let r_bt = objs.len()
+    let r_bt_e: Vec<PlistEntry> = []
+    plist_dict_set(mut r_bt_e, "$$class", PlistValue.Uid { value: 4 })
+    plist_dict_set(mut r_bt_e, "NS.rectval", PlistValue.Uid { value: r_bt_s })
+    objs.push(PlistValue.Dict { entries: r_bt_e })
+    let rd_bt = objs.len()
+    let rd_bt_e: Vec<PlistEntry> = []
+    plist_dict_set(mut rd_bt_e, "$$class", PlistValue.Uid { value: 3 })
+    plist_dict_set(mut rd_bt_e, "NS.keys", PlistValue.Array {
+        items: [PlistValue.Uid { value: k_lbl }, PlistValue.Uid { value: k_val }, PlistValue.Uid { value: k_fr }, PlistValue.Uid { value: k_role }],
+    })
+    plist_dict_set(mut rd_bt_e, "NS.objects", PlistValue.Array {
+        items: [PlistValue.Uid { value: s_bt }, PlistValue.Uid { value: s_one }, PlistValue.Uid { value: r_bt }, PlistValue.Uid { value: s_sw }],
+    })
+    objs.push(PlistValue.Dict { entries: rd_bt_e })
+    let resp_bt_e: Vec<PlistEntry> = []
+    plist_dict_set(mut resp_bt_e, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut resp_bt_e, "attribute", PlistValue.Int { value: 0 })
+    plist_dict_set(mut resp_bt_e, "associatedTranslationObject", PlistValue.Uid { value: 10 })
+    plist_dict_set(mut resp_bt_e, "resultData", PlistValue.Uid { value: rd_bt })
+    objs.push(PlistValue.Dict { entries: resp_bt_e })
+
+    let s_rst = objs.len(); objs.push(PlistValue.String { value: "Reset" })
+    let r_rst_s = objs.len(); objs.push(PlistValue.String { value: "{{16, 232}, {360, 44}}" })
+    let r_rst = objs.len()
+    let r_rst_e: Vec<PlistEntry> = []
+    plist_dict_set(mut r_rst_e, "$$class", PlistValue.Uid { value: 4 })
+    plist_dict_set(mut r_rst_e, "NS.rectval", PlistValue.Uid { value: r_rst_s })
+    objs.push(PlistValue.Dict { entries: r_rst_e })
+    let i_tr = objs.len(); objs.push(PlistValue.Int { value: AX_TRAIT_BUTTON.to_i64() })
+    let rd_rst = objs.len()
+    let rd_rst_e: Vec<PlistEntry> = []
+    plist_dict_set(mut rd_rst_e, "$$class", PlistValue.Uid { value: 3 })
+    plist_dict_set(mut rd_rst_e, "NS.keys", PlistValue.Array {
+        items: [PlistValue.Uid { value: k_lbl }, PlistValue.Uid { value: k_en }, PlistValue.Uid { value: k_fr }, PlistValue.Uid { value: k_traits }],
+    })
+    plist_dict_set(mut rd_rst_e, "NS.objects", PlistValue.Array {
+        items: [PlistValue.Uid { value: s_rst }, PlistValue.Uid { value: b_false }, PlistValue.Uid { value: r_rst }, PlistValue.Uid { value: i_tr }],
+    })
+    objs.push(PlistValue.Dict { entries: rd_rst_e })
+    let resp_rst_e: Vec<PlistEntry> = []
+    plist_dict_set(mut resp_rst_e, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut resp_rst_e, "attribute", PlistValue.Int { value: 0 })
+    plist_dict_set(mut resp_rst_e, "associatedTranslationObject", PlistValue.Uid { value: 11 })
+    plist_dict_set(mut resp_rst_e, "resultData", PlistValue.Uid { value: rd_rst })
+    objs.push(PlistValue.Dict { entries: resp_rst_e })
+
+    let top1: Vec<PlistEntry> = []
+    plist_dict_set(mut top1, "root", PlistValue.Uid { value: 1 })
+    let arch1: Vec<PlistEntry> = []
+    plist_dict_set(mut arch1, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+    plist_dict_set(mut arch1, "$$version", PlistValue.Int { value: 100_000 })
+    plist_dict_set(mut arch1, "$$top", PlistValue.Dict { entries: top1 })
+    plist_dict_set(mut arch1, "$$objects", PlistValue.Array { items: objs })
+    let inner1 = encode_bplist(PlistValue.Dict { entries: arch1 })?
+
+    let cls_data: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_data, "$$classname", PlistValue.String { value: "NSData" })
+    let wrap_d: Vec<PlistEntry> = []
+    plist_dict_set(mut wrap_d, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut wrap_d, "NS.data", PlistValue.Data { bytes: inner1 })
+    let outer_top: Vec<PlistEntry> = []
+    plist_dict_set(mut outer_top, "root", PlistValue.Uid { value: 2 })
+    let outer_arch: Vec<PlistEntry> = []
+    plist_dict_set(mut outer_arch, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+    plist_dict_set(mut outer_arch, "$$version", PlistValue.Int { value: 100_000 })
+    plist_dict_set(mut outer_arch, "$$top", PlistValue.Dict { entries: outer_top })
+    plist_dict_set(mut outer_arch, "$$objects", PlistValue.Array {
+        items: [PlistValue.String { value: "$$null" }, PlistValue.Dict { entries: cls_data }, PlistValue.Dict { entries: wrap_d }],
+    })
+    let payload1 = encode_bplist(PlistValue.Dict { entries: outer_arch })?
+
+    let c2_resp: Vec<PlistEntry> = []
+    plist_dict_set(mut c2_resp, "$$classname", PlistValue.String { value: "AXPTranslatorResponse" })
+    let c2_obj: Vec<PlistEntry> = []
+    plist_dict_set(mut c2_obj, "$$classname", PlistValue.String { value: "AXPTranslationObject" })
+    let c2_dict: Vec<PlistEntry> = []
+    plist_dict_set(mut c2_dict, "$$classname", PlistValue.String { value: "NSDictionary" })
+    let c2_val: Vec<PlistEntry> = []
+    plist_dict_set(mut c2_val, "$$classname", PlistValue.String { value: "NSValue" })
+
+    let o2_sec: Vec<PlistEntry> = []
+    plist_dict_set(mut o2_sec, "$$class", PlistValue.Uid { value: 2 })
+    plist_dict_set(mut o2_sec, "objectID", PlistValue.Int { value: 6 })
+    plist_dict_set(mut o2_sec, "pid", PlistValue.Int { value: 420 })
+    let r2_sec: Vec<PlistEntry> = []
+    plist_dict_set(mut r2_sec, "$$class", PlistValue.Uid { value: 4 })
+    plist_dict_set(mut r2_sec, "NS.rectval", PlistValue.Uid { value: 12 })
+
+    let rd2_e: Vec<PlistEntry> = []
+    plist_dict_set(mut rd2_e, "$$class", PlistValue.Uid { value: 3 })
+    plist_dict_set(mut rd2_e, "NS.keys", PlistValue.Array {
+        items: [PlistValue.Uid { value: 7 }, PlistValue.Uid { value: 8 }, PlistValue.Uid { value: 9 }, PlistValue.Uid { value: 10 }, PlistValue.Uid { value: 11 }],
+    })
+    plist_dict_set(mut rd2_e, "NS.objects", PlistValue.Array {
+        items: [PlistValue.Uid { value: 13 }, PlistValue.Uid { value: 14 }, PlistValue.Uid { value: 15 }, PlistValue.Uid { value: 16 }, PlistValue.Uid { value: 6 }],
+    })
+    let resp2_e: Vec<PlistEntry> = []
+    plist_dict_set(mut resp2_e, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut resp2_e, "attribute", PlistValue.Int { value: 0 })
+    plist_dict_set(mut resp2_e, "associatedTranslationObject", PlistValue.Uid { value: 5 })
+    plist_dict_set(mut resp2_e, "resultData", PlistValue.Uid { value: 17 })
+
+    let top2: Vec<PlistEntry> = []
+    plist_dict_set(mut top2, "root", PlistValue.Uid { value: 18 })
+    let arch2: Vec<PlistEntry> = []
+    plist_dict_set(mut arch2, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+    plist_dict_set(mut arch2, "$$version", PlistValue.Int { value: 100_000 })
+    plist_dict_set(mut arch2, "$$top", PlistValue.Dict { entries: top2 })
+    plist_dict_set(mut arch2, "$$objects", PlistValue.Array {
+        items: [
+            PlistValue.String { value: "$$null" },
+            PlistValue.Dict { entries: c2_resp },
+            PlistValue.Dict { entries: c2_obj },
+            PlistValue.Dict { entries: c2_dict },
+            PlistValue.Dict { entries: c2_val },
+            PlistValue.Dict { entries: o2_sec },
+            PlistValue.Dict { entries: r2_sec },
+            PlistValue.String { value: "treeDumpType" },
+            PlistValue.String { value: AX_ATTR_LABEL },
+            PlistValue.String { value: AX_ATTR_VALUE },
+            PlistValue.String { value: AX_ATTR_ROLE_DESC },
+            PlistValue.String { value: AX_ATTR_FRAME_SCREEN },
+            PlistValue.String { value: "{{16, 288}, {360, 44}}" },
+            PlistValue.String { value: AX_DUMP_ADDITIONAL_MARKER },
+            PlistValue.String { value: "Passcode" },
+            PlistValue.String { value: "hunter2" },
+            PlistValue.String { value: "Secure Text Field" },
+            PlistValue.Dict { entries: rd2_e },
+            PlistValue.Dict { entries: resp2_e },
+        ],
+    })
+    let payload2 = encode_bplist(PlistValue.Dict { entries: arch2 })?
+
+    [move payload1, move payload2]
+}
+
+test "NSKeyedArchiver AX graph resolver merges InitialDump AdditionalData and maps ScreenElements" {
+    assert parse_cgrect("{{16.4, 120.6}, {360.0, 44.2}}") == .Some(Frame { x: 16, y: 121, width: 360, height: 44 })
+    assert parse_cgrect("{{-4.0, 0.0}, {100.0, 50.0}}") == .Some(Frame { x: -4, y: 0, width: 100, height: 50 })
+    assert parse_cgrect("not a rect").is_none()
+
+    let payloads = build_test_nska_ax_payloads()?
+    let raw = decode_ax_archive_to_screen(payloads)
+    assert raw.app == .Some("Settings")
+    assert raw.size == .Some(ScreenSize { width: 393, height: 852 })
+    assert raw.elements.len() == 4
+
+    assert raw.elements[0].class_name == "XCUIElementTypeButton"
+    assert raw.elements[0].text == .Some("Wi-Fi")
+    assert raw.elements[0].id == .Some("WIFI_ROW")
+    assert raw.elements[0].frame == Frame { x: 16, y: 120, width: 360, height: 44 }
+    assert raw.elements[0].selected == .Some(true)
+    assert raw.elements[0].disabled == .None
+    assert raw.elements[0].interactive
+
+    assert raw.elements[1].class_name == "XCUIElementTypeSwitch"
+    assert raw.elements[1].text == .Some("Bluetooth")
+    assert raw.elements[1].checked == .Some(true)
+    assert raw.elements[1].interactive
+
+    assert raw.elements[2].class_name == "XCUIElementTypeButton"
+    assert raw.elements[2].text == .Some("Reset")
+    assert raw.elements[2].disabled == .Some(true)
+
+    assert raw.elements[3].class_name == "XCUIElementTypeSecureTextField"
+    assert raw.elements[3].text == .Some("Passcode")
+    assert raw.elements[3].value == .Some("[secure]")
+
+    let snap = SnapshotScreen {
+        seq: 1,
+        size: raw.size,
+        app: raw.app,
+        elements: raw.elements,
+        formatted: .None,
+    }
+    let compact = format_snapshot_compact(snap, false)
+    assert compact.contains("seq=1 app=Settings screen=393x852")
+    assert compact.contains("[e0] button \"Wi-Fi\" selected")
+    assert compact.contains("[e1] switch \"Bluetooth\" value=\"1\" checked")
+    assert compact.contains("[e2] button \"Reset\" disabled")
+    assert compact.contains("[e3] password \"Passcode\" value=\"[secure]\"")
+}
+
+test "NSKeyedArchiver resolver and AX tree walker terminate cleanly on cyclic graphs" {
+    let cls_arr: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_arr, "$$classname", PlistValue.String { value: "NSArray" })
+    let cyc_arr: Vec<PlistEntry> = []
+    plist_dict_set(mut cyc_arr, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut cyc_arr, "NS.objects", PlistValue.Array {
+        items: [PlistValue.Uid { value: 2 }, PlistValue.Uid { value: 3 }],
+    })
+    let top_e: Vec<PlistEntry> = []
+    plist_dict_set(mut top_e, "root", PlistValue.Uid { value: 2 })
+    let arch_e: Vec<PlistEntry> = []
+    plist_dict_set(mut arch_e, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+    plist_dict_set(mut arch_e, "$$version", PlistValue.Int { value: 100_000 })
+    plist_dict_set(mut arch_e, "$$top", PlistValue.Dict { entries: top_e })
+    plist_dict_set(mut arch_e, "$$objects", PlistValue.Array {
+        items: [
+            PlistValue.String { value: "$$null" },
+            PlistValue.Dict { entries: cls_arr },
+            PlistValue.Dict { entries: cyc_arr },
+            PlistValue.String { value: "survivor" },
+        ],
+    })
+    let cyc_bplist = encode_bplist(PlistValue.Dict { entries: arch_e })?
+    let resolved = decode_nska_root(cyc_bplist.view_of())?
+    if resolved is NskaValue.List { items } {
+        assert items.len() == 2
+        assert items[0] is NskaValue.Null
+        assert items[1] is NskaValue.Str { value: "survivor" }
+    } else {
+        assert false
+    }
+
+    let el10 = AxDecodedElement {
+        oid: 10,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "NodeA" } },
+            NskaMapEntry { key: AX_ATTR_CHILDREN, value: NskaValue.List { items: [NskaValue.AxObject { oid: 20, pid: 1 }] } },
+        ],
+    }
+    let el20 = AxDecodedElement {
+        oid: 20,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "NodeB" } },
+            NskaMapEntry { key: AX_ATTR_CHILDREN, value: NskaValue.List { items: [NskaValue.AxObject { oid: 10, pid: 1 }] } },
+        ],
+    }
+    let screen = ax_elements_to_raw_screen([move el10, move el20])
+    assert screen.elements.len() == 2
+    assert screen.elements[0].text == .Some("NodeA")
+    assert screen.elements[1].text == .Some("NodeB")
+}
+
+test "CoreDevice IOHIDEvent touchscreen digitizer keyboard and button encoders match golden wire bytes" {
+    let ts: u64 = 0x0000_0102_0304_0506u64
+    let contact = encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_CONTACT, 0x1234u16, 0x5678u16, ts)
+    assert contact.len() == 58
+    let expected_touch: Vec<u8> = [
+        0x09u8, 0x01u8, 0x05u8, 0xC2u8, 0x34u8, 0x12u8, 0x78u8, 0x56u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert contact == expected_touch
+
+    let release = encode_hid_touchscreen_report(HID_TOUCHSCREEN_STATE_RELEASE, 0x1234u16, 0x5678u16, ts)
+    assert release[3] == 0x02u8
+    assert release[4] == 0x34u8 && release[5] == 0x12u8
+
+    let dig = encode_hid_digitizer_report(-10, 250, 0x0000_1122_3344_5566u64)
+    let expected_dig: Vec<u8> = [
+        0x13u8,
+        0xF6u8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFAu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8,
+        0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+        0x00u8, 0x00u8,
+    ]
+    assert dig == expected_dig
+
+    let mt = encode_hid_multitouch_report([
+        HidTouchContact { identity: 0u8, touching: true, x: 100u16, y: 200u16 },
+        HidTouchContact { identity: 2u8, touching: false, x: 300u16, y: 400u16 },
+    ], ts)?
+    assert mt[1] == 2u8
+    assert mt[3] == 0xC0u8
+    assert mt[8] == 0x02u8
+
+    let dup_rejected = false
+    try {
+        let _ = encode_hid_multitouch_report([
+            HidTouchContact { identity: 1u8, touching: true, x: 10u16, y: 20u16 },
+            HidTouchContact { identity: 1u8, touching: true, x: 30u16, y: 40u16 },
+        ], ts)?
+    } catch {
+        TransportError { .. } => { dup_rejected = true }
+    }
+    assert dup_rejected
+
+    let tap_seq = encode_hid_tap(500u16, 800u16, 50u64, 1_000_000_000u64)
+    assert tap_seq.len() == 2
+    assert tap_seq[0].at_ms == 0 && tap_seq[0].down
+    assert tap_seq[1].at_ms == 50 && !tap_seq[1].down
+
+    let swipe_held = encode_hid_swipe(100u16, 500u16, 100u16, 100u16, 100.0, 50.0, 0u64)
+    assert swipe_held.len() == 17
+    assert swipe_held[0].at_ms == 0 && swipe_held[0].y == 500u16
+    assert swipe_held[1].at_ms == 80 && swipe_held[1].y == 500u16
+    assert swipe_held[6].y == 200u16
+    assert swipe_held[12].y == 101u16
+    assert swipe_held[13].y == 100u16
+    assert !swipe_held[16].down && swipe_held[16].at_ms == 230 && swipe_held[16].y == 100u16
+
+    let kbd_rep = encode_hid_main_keyboard_report([0x04u8, 0xE1u8], ts)?
+    assert kbd_rep.len() == 39
+    assert kbd_rep[0] == 0x01u8
+    assert kbd_rep[1] == 0x10u8
+    assert kbd_rep[29] == 0x02u8
+    assert kbd_rep[30] == 0x00u8
+    assert kbd_rep[31] == 0x06u8 && kbd_rep[36] == 0x01u8
+
+    let k_xpc = encode_hid_keyboard_xpc(0x04u64, true)?
+    let k_dec = decode_xpc_object(k_xpc.view_of())?
+    assert k_dec is XpcValue.Dict { .. }
+
+    let b_xpc = encode_hid_button_xpc(HidHardwareButton.Home, true)?
+    let b_dec = decode_xpc_object(b_xpc.view_of())?
+    assert b_dec is XpcValue.Dict { .. }
+
+    let typed = encode_hid_type_text_xpc("a. b", true)?
+    assert typed.len() == 18
+
+    let unmapped_err = false
+    try {
+        let _ = encode_hid_type_text_xpc("ok \u{1F680}", false)?
+    } catch {
+        TransportError { message } => { unmapped_err = message.contains("no HID key mapping") }
+    }
+    assert unmapped_err
+}
+
+test "DVT screenshot builds request and extracts validated PNG while rejecting malformed payloads" {
+    let ch_req = build_dvt_make_channel_message(1u32, 3u32, DVT_SCREENSHOT_SERVICE)?
+    let ch_wire = encode_dtx_message(ch_req)
+    let (ch_dec, _) = decode_dtx_frames(ch_wire.view_of())?
+    assert ch_dec.header.identifier == 1u32
+    assert ch_dec.aux.len() == 2
+    assert ch_dec.aux[0] is DtxAuxValue.U32 { value: 3u32 }
+
+    let shot_req = build_dvt_screenshot_request_message(2u32, 3i32)?
+    let req_wire = encode_dtx_message(shot_req)
+    assert req_wire[24] == 3u8
+    let (req_dec, _) = decode_dtx_frames(req_wire.view_of())?
+    assert req_dec.header.channel == -3i32
+    assert req_dec.header.expects_reply
+    let req_sel = decode_nska_root(req_dec.raw_data.view_of())?
+    assert req_sel is NskaValue.Str { value: "takeScreenshot" }
+
+    let valid_png: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+
+    let cls_nsdata: Vec<PlistEntry> = []
+    plist_dict_set(mut cls_nsdata, "$$classname", PlistValue.String { value: "NSData" })
+    let nsdata_obj: Vec<PlistEntry> = []
+    plist_dict_set(mut nsdata_obj, "$$class", PlistValue.Uid { value: 1 })
+    plist_dict_set(mut nsdata_obj, "NS.data", PlistValue.Data { bytes: valid_png.clone() })
+    let top_ns: Vec<PlistEntry> = []
+    plist_dict_set(mut top_ns, "root", PlistValue.Uid { value: 2 })
+    let arch_ns: Vec<PlistEntry> = []
+    plist_dict_set(mut arch_ns, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+    plist_dict_set(mut arch_ns, "$$version", PlistValue.Int { value: 100_000 })
+    plist_dict_set(mut arch_ns, "$$top", PlistValue.Dict { entries: top_ns })
+    plist_dict_set(mut arch_ns, "$$objects", PlistValue.Array {
+        items: [PlistValue.String { value: "$$null" }, PlistValue.Dict { entries: cls_nsdata }, PlistValue.Dict { entries: nsdata_obj }],
+    })
+    let nska_bytes = encode_bplist(PlistValue.Dict { entries: arch_ns })?
+    let out1 = extract_dvt_screenshot_png(DtxMessage {
+        header: DtxMessageHeader { identifier: 2u32, conversation_index: 1, channel: 3, expects_reply: false },
+        payload_header: DtxPayloadHeader { msg_type: DTX_MSG_TYPE_OBJECT },
+        aux: [],
+        raw_data: nska_bytes,
+    })?
+    assert out1 == valid_png
+
+    let cd_e: Vec<PlistEntry> = []
+    plist_dict_set(mut cd_e, "image", PlistValue.Data { bytes: valid_png.clone() })
+    let cd_bplist = encode_bplist(PlistValue.Dict { entries: cd_e })?
+    let out2 = extract_dvt_screenshot_png(DtxMessage {
+        header: DtxMessageHeader { identifier: 3u32, conversation_index: 1, channel: 3, expects_reply: false },
+        payload_header: DtxPayloadHeader { msg_type: DTX_MSG_TYPE_OBJECT },
+        aux: [],
+        raw_data: cd_bplist,
+    })?
+    assert out2 == valid_png
+
+    let out3 = extract_dvt_screenshot_png(DtxMessage {
+        header: DtxMessageHeader { identifier: 4u32, conversation_index: 1, channel: 3, expects_reply: false },
+        payload_header: DtxPayloadHeader { msg_type: DTX_MSG_TYPE_OBJECT },
+        aux: [DtxAuxValue.Array { bytes: valid_png.clone() }],
+        raw_data: [],
+    })?
+    assert out3 == valid_png
+
+    let bad_bplist = encode_bplist(PlistValue.Data { bytes: std.bytes.of_str("JPEG_NOT_PNG_DATA") })?
+    let bad_magic_rejected = false
+    try {
+        let _ = extract_dvt_screenshot_png(DtxMessage {
+            header: DtxMessageHeader { identifier: 5u32, conversation_index: 1, channel: 3, expects_reply: false },
+            payload_header: DtxPayloadHeader { msg_type: DTX_MSG_TYPE_OBJECT },
+            aux: [],
+            raw_data: bad_bplist,
+        })?
+    } catch {
+        TransportError { message } => { bad_magic_rejected = message.contains("PNG magic") }
+    }
+    assert bad_magic_rejected
+
+    let empty_rejected = false
+    try {
+        let _ = extract_dvt_screenshot_png(DtxMessage {
+            header: DtxMessageHeader { identifier: 6u32, conversation_index: 1, channel: 3, expects_reply: false },
+            payload_header: DtxPayloadHeader { msg_type: DTX_MSG_TYPE_OBJECT },
+            aux: [],
+            raw_data: [],
+        })?
+    } catch {
+        TransportError { .. } => { empty_rejected = true }
+    }
+    assert empty_rejected
+
+    let over_rejected = false
+    try {
+        let _ = validate_dvt_screenshot_png_bounded(valid_png.view_of(), 16)?
+    } catch {
+        TransportError { message } => { over_rejected = message.contains("exceeds maximum limit") }
+    }
+    assert over_rejected
+}
+
+test "ax walker bounds recursion depth across invisible acyclic chains" {
+    let elems: Vec<AxDecodedElement> = []
+    elems.push(AxDecodedElement {
+        oid: 1u64,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "RootApp" } },
+            NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{0, 0}, {390, 844}}" } },
+            NskaMapEntry {
+                key: AX_ATTR_CHILDREN,
+                value: NskaValue.List { items: [NskaValue.AxObject { oid: 2u64, pid: 1 }] },
+            },
+        ],
+    })
+
+    let oid: u64 = 2
+    while oid <= 79 {
+        let kids: Vec<NskaValue> = [NskaValue.AxObject { oid: oid + 1, pid: 1 }]
+        if oid == 5 {
+            kids.push(NskaValue.AxObject { oid: 100u64, pid: 1 })
+        }
+        elems.push(AxDecodedElement {
+            oid,
+            pid: 1,
+            attrs: [
+                NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: false } },
+                NskaMapEntry { key: AX_ATTR_CHILDREN, value: NskaValue.List { items: move kids } },
+            ],
+        })
+        oid += 1
+    }
+
+    elems.push(AxDecodedElement {
+        oid: 80u64,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "TooDeep" } },
+            NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_ENABLED, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{10, 10}, {100, 44}}" } },
+        ],
+    })
+    elems.push(AxDecodedElement {
+        oid: 100u64,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "ShallowLeaf" } },
+            NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_ENABLED, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{10, 60}, {100, 44}}" } },
+        ],
+    })
+
+    let screen = ax_elements_to_raw_screen(elems)
+    let saw_shallow = false
+    let saw_deep = false
+    for el in screen.elements {
+        if el.text == .Some("ShallowLeaf") {
+            saw_shallow = true
+        }
+        if el.text == .Some("TooDeep") {
+            saw_deep = true
+        }
+    }
+    assert saw_shallow
+    assert !saw_deep
+}
+
+test "ax walker enforces depth cutoff in rootless cyclic chains without restarting truncated descendants" {
+    let elems: Vec<AxDecodedElement> = []
+    let oid: u64 = 1
+    while oid <= 80 {
+        let next_oid = if oid < 80 { oid + 1 } else { 1u64 }
+        let attrs: Vec<NskaMapEntry> = [
+            NskaMapEntry {
+                key: AX_ATTR_CHILDREN,
+                value: NskaValue.List { items: [NskaValue.AxObject { oid: next_oid, pid: 1 }] },
+            },
+        ]
+        if oid == 4 {
+            attrs.push(NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "RootlessShallow" } })
+            attrs.push(NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: true } })
+            attrs.push(NskaMapEntry { key: AX_ATTR_ENABLED, value: NskaValue.Bool { value: true } })
+            attrs.push(NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{10, 10}, {100, 44}}" } })
+        } else if oid == 75 {
+            attrs.push(NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "RootlessTooDeep" } })
+            attrs.push(NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: true } })
+            attrs.push(NskaMapEntry { key: AX_ATTR_ENABLED, value: NskaValue.Bool { value: true } })
+            attrs.push(NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{10, 70}, {100, 44}}" } })
+        } else {
+            attrs.push(NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: false } })
+        }
+        elems.push(AxDecodedElement { oid, pid: 1, attrs })
+        oid += 1
+    }
+
+    let screen = ax_elements_to_raw_screen(elems)
+    let saw_shallow = false
+    let saw_deep = false
+    for el in screen.elements {
+        if el.text == .Some("RootlessShallow") { saw_shallow = true }
+        if el.text == .Some("RootlessTooDeep") { saw_deep = true }
+    }
+    assert saw_shallow
+    assert !saw_deep
+}
+
+test "ax walker preserves disconnected cyclic controls while enforcing depth cutoff in mixed graphs" {
+    let elems: Vec<AxDecodedElement> = []
+    elems.push(AxDecodedElement {
+        oid: 1u64,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "MixedRootApp" } },
+            NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{0, 0}, {390, 844}}" } },
+            NskaMapEntry {
+                key: AX_ATTR_CHILDREN,
+                value: NskaValue.List { items: [NskaValue.AxObject { oid: 2u64, pid: 1 }, NskaValue.AxObject { oid: 100u64, pid: 1 }] },
+            },
+        ],
+    })
+    let oid: u64 = 2
+    while oid <= 79 {
+        let kids: Vec<NskaValue> = [NskaValue.AxObject { oid: oid + 1, pid: 1 }]
+        if oid == 70 {
+            kids.push(NskaValue.AxObject { oid: 100u64, pid: 1 })
+        }
+        elems.push(AxDecodedElement {
+            oid,
+            pid: 1,
+            attrs: [
+                NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: false } },
+                NskaMapEntry { key: AX_ATTR_CHILDREN, value: NskaValue.List { items: move kids } },
+            ],
+        })
+        oid += 1
+    }
+    elems.push(AxDecodedElement {
+        oid: 80u64,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "RootTooDeep" } },
+            NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_ENABLED, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{10, 10}, {100, 44}}" } },
+        ],
+    })
+    elems.push(AxDecodedElement {
+        oid: 100u64,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "SharedShallow" } },
+            NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_ENABLED, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{10, 60}, {100, 44}}" } },
+        ],
+    })
+    elems.push(AxDecodedElement {
+        oid: 200u64,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "CycleAlpha" } },
+            NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_ENABLED, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{10, 120}, {100, 44}}" } },
+            NskaMapEntry {
+                key: AX_ATTR_CHILDREN,
+                value: NskaValue.List { items: [NskaValue.AxObject { oid: 201u64, pid: 1 }] },
+            },
+        ],
+    })
+    elems.push(AxDecodedElement {
+        oid: 201u64,
+        pid: 1,
+        attrs: [
+            NskaMapEntry { key: AX_ATTR_LABEL, value: NskaValue.Str { value: "CycleBeta" } },
+            NskaMapEntry { key: AX_ATTR_VISIBLE, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_ENABLED, value: NskaValue.Bool { value: true } },
+            NskaMapEntry { key: AX_ATTR_FRAME, value: NskaValue.Str { value: "{{10, 170}, {100, 44}}" } },
+            NskaMapEntry {
+                key: AX_ATTR_CHILDREN,
+                value: NskaValue.List { items: [NskaValue.AxObject { oid: 200u64, pid: 1 }] },
+            },
+        ],
+    })
+
+    let screen = ax_elements_to_raw_screen(elems)
+    let saw_deep = false
+    let saw_shared = false
+    let saw_alpha = false
+    let saw_beta = false
+    for el in screen.elements {
+        if el.text == .Some("RootTooDeep") { saw_deep = true }
+        if el.text == .Some("SharedShallow") { saw_shared = true }
+        if el.text == .Some("CycleAlpha") { saw_alpha = true }
+        if el.text == .Some("CycleBeta") { saw_beta = true }
+    }
+    assert !saw_deep
+    assert saw_shared
+    assert saw_alpha
+    assert saw_beta
+}
+
+test "nska container loops stop cleanly when node budget is exhausted" {
+    let arr_refs: Vec<PlistValue> = []
+    let objs: Vec<PlistValue> = [
+        PlistValue.String { value: "$$null" },
+        PlistValue.Dict {
+            entries: [
+                PlistEntry { key: "$$classname", value: PlistValue.String { value: "NSArray" } },
+            ],
+        },
+        PlistValue.Dict {
+            entries: [
+                PlistEntry { key: "$$classname", value: PlistValue.String { value: "NSDictionary" } },
+            ],
+        },
+        PlistValue.String { value: "item" },
+    ]
+    let i: u64 = 0
+    while i < 50 {
+        arr_refs.push(PlistValue.Uid { value: 3u64 })
+        i += 1
+    }
+    objs.push(PlistValue.Dict {
+        entries: [
+            PlistEntry { key: "$$class", value: PlistValue.Uid { value: 1u64 } },
+            PlistEntry { key: "NS.objects", value: PlistValue.Array { items: arr_refs.clone() } },
+        ],
+    })
+    objs.push(PlistValue.Dict {
+        entries: [
+            PlistEntry { key: "$$class", value: PlistValue.Uid { value: 2u64 } },
+            PlistEntry { key: "NS.keys", value: PlistValue.Array { items: arr_refs.clone() } },
+            PlistEntry { key: "NS.objects", value: PlistValue.Array { items: move arr_refs } },
+        ],
+    })
+
+    let arr_bplist = encode_bplist(PlistValue.Dict {
+        entries: [
+            PlistEntry { key: "$$objects", value: PlistValue.Array { items: objs.clone() } },
+            PlistEntry {
+                key: "$$top",
+                value: PlistValue.Dict {
+                    entries: [PlistEntry { key: "root", value: PlistValue.Uid { value: 4u64 } }],
+                },
+            },
+        ],
+    })?
+    let arr_val = decode_nska_root_with_budget(arr_bplist.view_of(), 10u64)?
+    if arr_val is NskaValue.List { items } {
+        assert items.len() < 10
+        for item in items {
+            assert !(item is NskaValue.Null)
+        }
+    } else {
+        assert false
+    }
+
+    let dict_bplist = encode_bplist(PlistValue.Dict {
+        entries: [
+            PlistEntry { key: "$$objects", value: PlistValue.Array { items: move objs } },
+            PlistEntry {
+                key: "$$top",
+                value: PlistValue.Dict {
+                    entries: [PlistEntry { key: "root", value: PlistValue.Uid { value: 5u64 } }],
+                },
+            },
+        ],
+    })?
+    let dict_val = decode_nska_root_with_budget(dict_bplist.view_of(), 10u64)?
+    if dict_val is NskaValue.Map { entries } {
+        assert entries.len() < 10
+        for entry in entries {
+            assert entry.key == "item"
+            assert !(entry.value is NskaValue.Null)
+        }
+    } else {
+        assert false
+    }
+}

@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::backend::{
-    active_or_default_screen, active_screen_size, is_url_target, map_interact_error,
+    active_screen_size, gesture_screen_size, is_url_target, map_interact_error,
     open_local_live_device, resolve_app_target, scroll_points_for_direction, single_quote_sh,
     swipe_points_for_direction,
 };
@@ -45,8 +45,8 @@ use crate::browser_bridge::is_valid_loopback_host;
 use crate::cli::{normalize_press_key_name, Direction, GlobalOptions, LiveSpec, OutputFormat};
 use crate::device_aliases::{canonical_device_key, write_private_file_atomic};
 use crate::output::{
-    is_snapshot_element_interactive, parse_formatted_interactivity, short_role, write_stderr_line,
-    write_stdout_line, CliError, CommandOutput, EXIT_BAD_REQUEST,
+    emit_interactive_notice, is_snapshot_element_interactive, parse_formatted_interactivity,
+    short_role, write_stderr_line, write_stdout_line, CliError, CommandOutput, EXIT_BAD_REQUEST,
 };
 
 /// Environment variable overriding `~/.phone-cli/live-events` for per-device action events.
@@ -1476,10 +1476,14 @@ pub fn run_live(global: &GlobalOptions, spec: &LiveSpec) -> Result<CommandOutput
     } else {
         let _ = write_stdout_line(&info.url);
         let mode_note = if info.read_only { " (read-only)" } else { "" };
-        write_stderr_line(&format!(
-            "Live View{mode_note} for {} {} ({}) at {}. Press Ctrl-C to stop.",
-            info.platform, info.device, info.driver, info.url
-        ));
+        emit_interactive_notice(
+            &format!(
+                "Live View{mode_note} for {} {} ({}) at {}. Press Ctrl-C to stop.",
+                info.platform, info.device, info.driver, info.url
+            ),
+            false,
+            false,
+        );
     }
 
     if spec.open {
@@ -1637,7 +1641,7 @@ pub fn execute_live_action_on_engine<B: InteractBackend>(
             duration_ms,
         } => execute_live_swipe_coords(engine, *start, *end, *duration_ms),
         LiveAction::Scroll { direction, amount } => {
-            let screen = active_or_default_screen(engine);
+            let screen = gesture_screen_size(engine);
             let (start, end) = scroll_points_for_direction(*direction, screen, *amount);
             engine
                 .swipe(start, end, DEFAULT_SCROLL_DURATION_MS)
@@ -1793,7 +1797,7 @@ fn execute_live_swipe_directed<B: InteractBackend>(
     amount: f64,
     duration_ms: u32,
 ) -> Result<LiveActionOutcome, CliError> {
-    let screen = active_or_default_screen(engine);
+    let screen = gesture_screen_size(engine);
     let (start, end) = swipe_points_for_direction(direction, screen, amount);
     engine
         .swipe(start, end, duration_ms)

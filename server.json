@@ -3,7 +3,7 @@
   "name": "io.github.lusor-ai/phone-cli",
   "title": "phone-cli",
   "description": "Control real iOS 27+ iPhones without Xcode and Androids locally or on Lusor Cloud via stdio MCP.",
-  "version": "0.6.1",
+  "version": "0.7.2",
   "websiteUrl": "https://github.com/lusor-ai/phone-cli",
   "repository": {
     "url": "https://github.com/lusor-ai/phone-cli",
@@ -14,7 +14,7 @@
     {
       "registryType": "npm",
       "identifier": "phone-cli",
-      "version": "0.6.1",
+      "version": "0.7.2",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

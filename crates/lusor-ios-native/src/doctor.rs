@@ -62,6 +62,8 @@ pub struct DoctorReport {
     pub summary: String,
 }
 
+pub(crate) const DOCTOR_EMPTY_SUMMARY: &str = "usbmuxd reachable; no USB or Wi-Fi iOS devices found (for Wi-Fi or Tailscale RemotePairing, pair with `phone devices pair-remote <host>` and connect with `--ios-host <host>`)";
+
 /// Inspect local `usbmuxd` reachability, discovered USB and Wi-Fi iOS devices,
 /// pairing status, Developer Mode, and Developer Disk Image / WebInspector RSD
 /// service availability without requiring Xcode or WebDriverAgent.
@@ -219,10 +221,7 @@ pub async fn doctor(udid: Option<&str>) -> DoctorReport {
     let summary = if devices.is_empty() {
         match udid {
             Some(u) => format!("usbmuxd reachable; no iOS device matching UDID {u} found"),
-            None => {
-                "usbmuxd reachable; no USB or Wi-Fi iOS devices found (for Tailscale/RemotePairing tunnels, pass ConnectOptions::network)"
-                    .to_string()
-            }
+            None => DOCTOR_EMPTY_SUMMARY.to_string(),
         }
     } else if ready {
         format!(

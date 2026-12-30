@@ -1,0 +1,1389 @@
+namespace phone_cli_blood
+
+pub const LOCKDOWND_PORT: u16 = 62078
+priv const LOCKDOWND_MAX_FRAME_BYTES: u64 = 16_777_216
+
+pub const CDTUNNEL_MAGIC: str = "CDTunnel"
+pub const CDTUNNEL_DEFAULT_MTU: u16 = 16000
+pub const IPV6_HEADER_LEN: u64 = 40
+
+pub const HTTP2_CLIENT_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+pub const HTTP2_FRAME_HEADER_LEN: u64 = 9
+pub const HTTP2_TYPE_DATA: u8 = 0x00
+pub const HTTP2_TYPE_HEADERS: u8 = 0x01
+pub const HTTP2_TYPE_RST_STREAM: u8 = 0x03
+pub const HTTP2_TYPE_SETTINGS: u8 = 0x04
+pub const HTTP2_TYPE_GOAWAY: u8 = 0x07
+pub const HTTP2_TYPE_WINDOW_UPDATE: u8 = 0x08
+
+pub const XPC_WRAPPER_MAGIC: u32 = 0x29B0_0B92u32
+pub const XPC_WRAPPER_LEN: u64 = 24
+pub const XPC_OBJECT_MAGIC: u32 = 0x4213_3742u32
+pub const XPC_OBJECT_VERSION: u32 = 0x0000_0005u32
+
+pub const XPC_FLAG_ALWAYS_SET: u32 = 0x0000_0001u32
+pub const XPC_FLAG_DATA: u32 = 0x0000_0100u32
+pub const XPC_FLAG_WANTING_REPLY: u32 = 0x0001_0000u32
+pub const XPC_FLAG_REPLY: u32 = 0x0002_0000u32
+pub const XPC_FLAG_FILE_TX_REQ: u32 = 0x0010_0000u32
+pub const XPC_FLAG_FILE_TX_RESP: u32 = 0x0020_0000u32
+pub const XPC_FLAG_INIT_HANDSHAKE: u32 = 0x0040_0000u32
+
+pub const REMOTE_XPC_VERSION_FLAGS: u64 = 0x0100_0000_0000_0006u64
+
+pub const DTX_MAGIC: u32 = 0x1F3D_5B79u32
+pub const DTX_HEADER_LEN: u32 = 32
+pub const DTX_PAYLOAD_HEADER_LEN: u32 = 16
+pub const DTX_MSG_TYPE_ACK: u8 = 0
+pub const DTX_MSG_TYPE_DISPATCH: u8 = 2
+pub const DTX_MSG_TYPE_OBJECT: u8 = 3
+
+pub const AX_AUDIT_RSD_SERVICE: str = "com.apple.accessibility.axAuditDaemon.remoteAXService"
+pub const AX_DUMP_INITIAL_MARKER: str = "AXPTreeDumpTypeInitialDump"
+pub const AX_DUMP_ADDITIONAL_MARKER: str = "AXPTreeDumpTypeAdditionalData"
+
+priv const MAX_WIRE_DEPTH: u64 = 64
+
+/// Session parameters returned by lockdownd `StartSession`.
+@derive(Eq)
+pub struct LockdownSessionInfo {
+    pub enable_session_ssl: bool,
+    pub session_id: Option<str> = .None,
+}
+
+/// Service launch parameters returned by lockdownd `StartService`.
+@derive(Eq)
+pub struct LockdownServiceInfo {
+    pub port: u16,
+    pub enable_service_ssl: bool,
+    pub service: Option<str> = .None,
+}
+
+/// Unauthenticated device metadata probed over plain lockdownd (zero TLS).
+@derive(Eq)
+pub struct LockdownDeviceProbe {
+    pub service_type: Option<str> = .None,
+    pub product_version: Option<str> = .None,
+    pub product_type: Option<str> = .None,
+    pub device_class: Option<str> = .None,
+    pub device_name: Option<str> = .None,
+}
+
+/// Encodes a lockdownd frame: 4-byte big-endian payload length followed by XML plist bytes.
+pub fn encode_lockdown_frame(payload: PlistValue) -> Vec<u8> fails { TransportError } {
+    let xml = encode_xml_plist(payload)?
+    if xml.len() > LOCKDOWND_MAX_FRAME_BYTES {
+        fail TransportError { message: "lockdownd payload exceeds maximum size (${xml.len()} bytes)" }
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + xml.len())
+    out.push_u32_be(xml.len().to_u32())
+    out.push_bytes(xml.view_of())
+    out.into_vec()
+}
+
+/// Decodes one lockdownd frame from a byte slice, returning `(plist, bytes_consumed)`.
+pub fn decode_lockdown_frame(raw: [u8]) -> (PlistValue, u64) fails { TransportError } {
+    if raw.len() < 4 {
+        fail TransportError { message: "lockdownd frame header truncated (${raw.len()} bytes)" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let len = (r.u32_be() ?? 0u32).to_u64()
+    if len == 0 || len > LOCKDOWND_MAX_FRAME_BYTES {
+        fail TransportError { message: "invalid lockdownd frame length ($len)" }
+    }
+    if 4 + len > raw.len() {
+        fail TransportError { message: "truncated lockdownd frame body (need ${4 + len}, got ${raw.len()})" }
+    }
+    let val = decode_plist(raw[4..4 + len])?
+    (val, 4 + len)
+}
+
+/// Builds a lockdownd `QueryType` request plist.
+pub fn lockdown_query_type_req(label: str) -> PlistValue {
+    let entries: Vec<PlistEntry> = []
+    plist_dict_set(mut entries, "Label", PlistValue.String { value: label.clone() })
+    plist_dict_set(mut entries, "Request", PlistValue.String { value: "QueryType" })
+    PlistValue.Dict { entries }
+}
+
+/// Builds a lockdownd `GetValue` request plist.
+pub fn lockdown_get_value_req(label: str, key: Option<str>, domain: Option<str>) -> PlistValue {
+    let entries: Vec<PlistEntry> = []
+    plist_dict_set(mut entries, "Label", PlistValue.String { value: label.clone() })
+    plist_dict_set(mut entries, "Request", PlistValue.String { value: "GetValue" })
+    if key is .Some(k) {
+        plist_dict_set(mut entries, "Key", PlistValue.String { value: k.clone() })
+    }
+    if domain is .Some(d) {
+        plist_dict_set(mut entries, "Domain", PlistValue.String { value: d.clone() })
+    }
+    PlistValue.Dict { entries }
+}
+
+/// Builds a lockdownd `StartSession` request plist.
+pub fn lockdown_start_session_req(label: str, host_id: str, system_buid: str) -> PlistValue {
+    let entries: Vec<PlistEntry> = []
+    plist_dict_set(mut entries, "Label", PlistValue.String { value: label.clone() })
+    plist_dict_set(mut entries, "Request", PlistValue.String { value: "StartSession" })
+    plist_dict_set(mut entries, "HostID", PlistValue.String { value: host_id.clone() })
+    plist_dict_set(mut entries, "SystemBUID", PlistValue.String { value: system_buid.clone() })
+    PlistValue.Dict { entries }
+}
+
+/// Builds a lockdownd `StopSession` request plist.
+pub fn lockdown_stop_session_req(label: str, session_id: Option<str>) -> PlistValue {
+    let entries: Vec<PlistEntry> = []
+    plist_dict_set(mut entries, "Label", PlistValue.String { value: label.clone() })
+    plist_dict_set(mut entries, "Request", PlistValue.String { value: "StopSession" })
+    if session_id is .Some(sid) {
+        plist_dict_set(mut entries, "SessionID", PlistValue.String { value: sid.clone() })
+    }
+    PlistValue.Dict { entries }
+}
+
+/// Builds a lockdownd `StartService` request plist with optional escrow keybag.
+pub fn lockdown_start_service_req(service: str, escrow_bag: Option<Vec<u8>>) -> PlistValue {
+    let entries: Vec<PlistEntry> = []
+    plist_dict_set(mut entries, "Request", PlistValue.String { value: "StartService" })
+    plist_dict_set(mut entries, "Service", PlistValue.String { value: service.clone() })
+    if escrow_bag is .Some(bag) {
+        plist_dict_set(mut entries, "EscrowBag", PlistValue.Data { bytes: bag.clone() })
+    }
+    PlistValue.Dict { entries }
+}
+
+/// Builds an `RSDCheckin` request plist for RSD-hosted lockdown services.
+pub fn lockdown_rsd_checkin_req(label: str) -> PlistValue {
+    let entries: Vec<PlistEntry> = []
+    plist_dict_set(mut entries, "Label", PlistValue.String { value: label.clone() })
+    plist_dict_set(mut entries, "ProtocolVersion", PlistValue.String { value: "2" })
+    plist_dict_set(mut entries, "Request", PlistValue.String { value: "RSDCheckin" })
+    PlistValue.Dict { entries }
+}
+
+priv fn lockdown_check_error(resp: PlistValue, op: str) fails { TransportError } {
+    if plist_dict_str(resp, "Error") is .Some(err) {
+        fail TransportError { message: "lockdownd $op returned Error: $err" }
+    }
+}
+
+/// Parses a lockdownd `QueryType` response dictionary.
+pub fn parse_lockdown_query_type(resp: PlistValue) -> str fails { TransportError } {
+    lockdown_check_error(resp, "QueryType")?
+    let .Some(ty) = plist_dict_str(resp, "Type") else {
+        fail TransportError { message: "lockdownd QueryType response missing Type" }
+    }
+    ty
+}
+
+/// Parses a lockdownd `GetValue` response dictionary.
+pub fn parse_lockdown_get_value(resp: PlistValue) -> PlistValue fails { TransportError } {
+    lockdown_check_error(resp, "GetValue")?
+    let .Some(v) = plist_dict_get(resp, "Value") else {
+        fail TransportError { message: "lockdownd GetValue response missing Value" }
+    }
+    v
+}
+
+/// Parses a lockdownd `StartSession` response dictionary.
+pub fn parse_lockdown_start_session(resp: PlistValue) -> LockdownSessionInfo fails { TransportError } {
+    lockdown_check_error(resp, "StartSession")?
+    let .Some(enable_ssl) = plist_dict_bool(resp, "EnableSessionSSL") else {
+        fail TransportError { message: "lockdownd StartSession response missing EnableSessionSSL" }
+    }
+    LockdownSessionInfo {
+        enable_session_ssl: enable_ssl,
+        session_id: plist_dict_str(resp, "SessionID"),
+    }
+}
+
+/// Parses a lockdownd `StartService` response dictionary.
+pub fn parse_lockdown_start_service(resp: PlistValue) -> LockdownServiceInfo fails { TransportError } {
+    lockdown_check_error(resp, "StartService")?
+    let .Some(raw_port) = plist_dict_u64(resp, "Port") else {
+        fail TransportError { message: "lockdownd StartService response missing Port" }
+    }
+    if raw_port == 0 || raw_port > 65535 {
+        fail TransportError { message: "lockdownd StartService port out of range ($raw_port)" }
+    }
+    let enable_ssl = plist_dict_bool(resp, "EnableServiceSSL") ?? false
+    LockdownServiceInfo {
+        port: raw_port.to_u16(),
+        enable_service_ssl: enable_ssl,
+        service: plist_dict_str(resp, "Service"),
+    }
+}
+
+/// Sends one framed plist request and receives one framed plist reply over a live lockdownd stream.
+pub fn lockdown_exchange(
+    fd: std.os.Fd,
+    req: PlistValue,
+    timeout_ms: u64,
+    label: str,
+) -> PlistValue needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let frame = encode_lockdown_frame(req)?
+    socket_send_all(fd, frame.view_of(), label)?
+    let len_bytes = socket_read_exact_timeout(fd, 4, timeout_ms, "$label length")?
+    let r = std.bytes.Reader.new(len_bytes.view_of())
+    let body_len = (r.u32_be() ?? 0u32).to_u64()
+    if body_len == 0 || body_len > LOCKDOWND_MAX_FRAME_BYTES {
+        fail TransportError { message: "$label invalid response length ($body_len)" }
+    }
+    let body = socket_read_exact_timeout(fd, body_len, timeout_ms, "$label body")?
+    decode_plist(body.view_of())?
+}
+
+/// Probes unauthenticated lockdownd device properties over usbmuxd (port 62078, zero TLS required).
+pub fn lockdown_probe_untrusted(
+    addr: UsbmuxdAddr,
+    device_id: u32,
+    timeout_ms: u64,
+) -> LockdownDeviceProbe needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let fd = usbmuxd_connect_at(addr, device_id, LOCKDOWND_PORT, timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let qt_resp = lockdown_exchange(fd, lockdown_query_type_req("blood-phone"), timeout_ms, "lockdown QueryType")?
+    let service_type = parse_lockdown_query_type(qt_resp)?
+
+    let pv_opt: Option<str> = try {
+        let r = lockdown_exchange(fd, lockdown_get_value_req("blood-phone", .Some("ProductVersion"), .None), timeout_ms, "lockdown ProductVersion")?
+        if parse_lockdown_get_value(r)? is PlistValue.String { value } { .Some(value) } else { .None }
+    } catch {
+        TransportError { .. } => .None,
+    }
+    let pt_opt: Option<str> = try {
+        let r = lockdown_exchange(fd, lockdown_get_value_req("blood-phone", .Some("ProductType"), .None), timeout_ms, "lockdown ProductType")?
+        if parse_lockdown_get_value(r)? is PlistValue.String { value } { .Some(value) } else { .None }
+    } catch {
+        TransportError { .. } => .None,
+    }
+    let dc_opt: Option<str> = try {
+        let r = lockdown_exchange(fd, lockdown_get_value_req("blood-phone", .Some("DeviceClass"), .None), timeout_ms, "lockdown DeviceClass")?
+        if parse_lockdown_get_value(r)? is PlistValue.String { value } { .Some(value) } else { .None }
+    } catch {
+        TransportError { .. } => .None,
+    }
+    let dn_opt: Option<str> = try {
+        let r = lockdown_exchange(fd, lockdown_get_value_req("blood-phone", .Some("DeviceName"), .None), timeout_ms, "lockdown DeviceName")?
+        if parse_lockdown_get_value(r)? is PlistValue.String { value } { .Some(value) } else { .None }
+    } catch {
+        TransportError { .. } => .None,
+    }
+
+    LockdownDeviceProbe {
+        service_type: .Some(service_type),
+        product_version: pv_opt,
+        product_type: pt_opt,
+        device_class: dc_opt,
+        device_name: dn_opt,
+    }
+}
+
+/// CoreDevice L3 tunnel network parameters returned by the CDTunnel JSON handshake.
+@derive(Eq)
+pub struct CdTunnelInfo {
+    pub client_address: str,
+    pub netmask: str,
+    pub server_address: str,
+    pub mtu: u16,
+    pub server_rsd_port: u16,
+}
+
+/// Encodes a CDTunnel client handshake frame (`"CDTunnel"` + u16 BE length + JSON).
+pub fn encode_cdtunnel_handshake_req(mtu: u16) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "clientHandshakeRequest")
+    w.field_u64("mtu", mtu.to_u64())
+    w.end_object()
+    let json = w.finish()
+    let out = std.bytes.Bytes.with_capacity(8 + 2 + json.len())
+    out.push_str(CDTUNNEL_MAGIC)
+    out.push_u16_be(json.len().to_u16())
+    out.push_str(json)
+    out.into_vec()
+}
+
+/// Decodes a CDTunnel handshake response frame into CdTunnelInfo.
+pub fn decode_cdtunnel_handshake_resp(raw: [u8]) -> CdTunnelInfo fails { TransportError } {
+    if raw.len() < 10 {
+        fail TransportError { message: "CDTunnel handshake response too short (${raw.len()} bytes)" }
+    }
+    if std.bytes.cmp(raw[0..8], std.bytes.of_str(CDTUNNEL_MAGIC).view_of()) != std.Ordering.Equal {
+        fail TransportError { message: "invalid CDTunnel magic header" }
+    }
+    let body_len = ((raw[8].to_u64() << 8) | raw[9].to_u64())
+    if 10 + body_len > raw.len() {
+        fail TransportError { message: "truncated CDTunnel handshake JSON body" }
+    }
+    let text = std.text.from_utf8_slice(raw[10..10 + body_len]) catch {
+        std.Malformed { .. } => fail TransportError { message: "CDTunnel handshake response is not UTF-8" },
+    }
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail TransportError { message: "CDTunnel handshake response is invalid JSON" },
+    }
+    let .Some(cp_v) = root.get_view("clientParameters") else {
+        fail TransportError { message: "CDTunnel response missing clientParameters" }
+    }
+    let cp = cp_v.to_owned()
+    let .Some(client_address) = opt_nonempty_json_str(cp, "address") else {
+        fail TransportError { message: "CDTunnel response missing clientParameters.address" }
+    }
+    let netmask = opt_nonempty_json_str(cp, "netmask") ?? ""
+    let mtu_u64 = if cp.get_view("mtu") is .Some(mv) { mv.as_u64() ?? 1500u64 } else { 1500u64 }
+    let .Some(server_address) = opt_nonempty_json_str(root, "serverAddress") else {
+        fail TransportError { message: "CDTunnel response missing serverAddress" }
+    }
+    let rsd_port_u64 = if root.get_view("serverRSDPort") is .Some(pv) { pv.as_u64() ?? 0u64 } else { 0u64 }
+    CdTunnelInfo {
+        client_address,
+        netmask,
+        server_address,
+        mtu: std.num.min(mtu_u64, 65535u64).to_u16(),
+        server_rsd_port: std.num.min(rsd_port_u64, 65535u64).to_u16(),
+    }
+}
+
+/// Validates a raw IPv6 packet header carried over CDTunnel, returning `(payload_len, total_packet_len)`.
+pub fn parse_ipv6_packet_frame(raw: [u8]) -> (u16, u64) fails { TransportError } {
+    if raw.len() < IPV6_HEADER_LEN {
+        fail TransportError { message: "IPv6 packet shorter than 40-byte header" }
+    }
+    let version = raw[0] >> 4
+    if version != 6u8 {
+        fail TransportError { message: "expected IPv6 version 6, got $version" }
+    }
+    let payload_len = ((raw[4].to_u16() << 8) | raw[5].to_u16())
+    let total = IPV6_HEADER_LEN + payload_len.to_u64()
+    if total > raw.len() {
+        fail TransportError { message: "truncated IPv6 packet (need $total bytes, got ${raw.len()})" }
+    }
+    (payload_len, total)
+}
+
+/// HTTP/2 SETTINGS parameter used by RemoteXPC over HTTP/2.
+@derive(Copy, Eq)
+pub enum H2Setting {
+    MaxConcurrentStreams { value: u32 },
+    InitialWindowSize { value: u32 },
+    Other { id: u16, value: u32 },
+}
+
+/// Minimal HTTP/2 frame model for Apple RemoteXPC streams.
+@derive(Eq)
+pub enum H2Frame {
+    Data { stream_id: u32, payload: Vec<u8>, end_stream: bool },
+    Headers { stream_id: u32, flags: u8 },
+    RstStream { stream_id: u32, error_code: u32 },
+    Settings { stream_id: u32, flags: u8, settings: Vec<H2Setting> },
+    GoAway { last_stream_id: u32, error_code: u32, debug_data: Vec<u8> },
+    WindowUpdate { stream_id: u32, increment: u32 },
+}
+
+priv fn push_h2_header(mut out: std.bytes.Bytes, payload_len: u64, frame_type: u8, flags: u8, stream_id: u32) {
+    out.push_byte(((payload_len >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((payload_len >> 8) & 0xFFu64).to_u8())
+    out.push_byte((payload_len & 0xFFu64).to_u8())
+    out.push_byte(frame_type)
+    out.push_byte(flags)
+    out.push_u32_be(stream_id & 0x7FFF_FFFFu32)
+}
+
+/// Encodes one HTTP/2 frame into wire bytes.
+pub fn encode_h2_frame(frame: H2Frame) -> Vec<u8> fails { TransportError } {
+    match frame {
+        H2Frame.Data { stream_id, payload, end_stream } => {
+            if payload.len() > 0x00FF_FFFFu64 {
+                fail TransportError { message: "HTTP/2 DATA frame exceeds 24-bit length limit" }
+            }
+            let out = std.bytes.Bytes.with_capacity(HTTP2_FRAME_HEADER_LEN + payload.len())
+            push_h2_header(mut out, payload.len(), HTTP2_TYPE_DATA, if end_stream { 0x01u8 } else { 0x00u8 }, stream_id)
+            out.push_bytes(payload.view_of())
+            out.into_vec()
+        }
+        H2Frame.Headers { stream_id, flags } => {
+            let out = std.bytes.Bytes.with_capacity(HTTP2_FRAME_HEADER_LEN)
+            push_h2_header(mut out, 0, HTTP2_TYPE_HEADERS, flags, stream_id)
+            out.into_vec()
+        }
+        H2Frame.RstStream { stream_id, error_code } => {
+            let out = std.bytes.Bytes.with_capacity(HTTP2_FRAME_HEADER_LEN + 4)
+            push_h2_header(mut out, 4, HTTP2_TYPE_RST_STREAM, 0, stream_id)
+            out.push_u32_be(error_code)
+            out.into_vec()
+        }
+        H2Frame.Settings { stream_id, flags, settings } => {
+            let body_len = settings.len() * 6
+            let out = std.bytes.Bytes.with_capacity(HTTP2_FRAME_HEADER_LEN + body_len)
+            push_h2_header(mut out, body_len, HTTP2_TYPE_SETTINGS, flags, stream_id)
+            for s in settings {
+                match s {
+                    H2Setting.MaxConcurrentStreams { value } => {
+                        out.push_u16_be(0x0003u16)
+                        out.push_u32_be(value)
+                    }
+                    H2Setting.InitialWindowSize { value } => {
+                        out.push_u16_be(0x0004u16)
+                        out.push_u32_be(value)
+                    }
+                    H2Setting.Other { id, value } => {
+                        out.push_u16_be(id)
+                        out.push_u32_be(value)
+                    }
+                }
+            }
+            out.into_vec()
+        }
+        H2Frame.GoAway { last_stream_id, error_code, debug_data } => {
+            let body_len = 8 + debug_data.len()
+            let out = std.bytes.Bytes.with_capacity(HTTP2_FRAME_HEADER_LEN + body_len)
+            push_h2_header(mut out, body_len, HTTP2_TYPE_GOAWAY, 0, 0)
+            out.push_u32_be(last_stream_id & 0x7FFF_FFFFu32)
+            out.push_u32_be(error_code)
+            out.push_bytes(debug_data.view_of())
+            out.into_vec()
+        }
+        H2Frame.WindowUpdate { stream_id, increment } => {
+            let out = std.bytes.Bytes.with_capacity(HTTP2_FRAME_HEADER_LEN + 4)
+            push_h2_header(mut out, 4, HTTP2_TYPE_WINDOW_UPDATE, 0, stream_id)
+            out.push_u32_be(increment & 0x7FFF_FFFFu32)
+            out.into_vec()
+        }
+    }
+}
+
+/// Parses one complete HTTP/2 frame from the start of `raw`, returning `.None` if more bytes are needed.
+pub fn parse_h2_frame(raw: [u8]) -> Option<(H2Frame, u64)> fails { TransportError } {
+    if raw.len() < HTTP2_FRAME_HEADER_LEN {
+        return .None
+    }
+    let frame_len = (raw[0].to_u64() << 16) | (raw[1].to_u64() << 8) | raw[2].to_u64()
+    let frame_type = raw[3]
+    let flags = raw[4]
+    let stream_id = ((raw[5].to_u32() << 24) | (raw[6].to_u32() << 16) | (raw[7].to_u32() << 8) | raw[8].to_u32()) & 0x7FFF_FFFFu32
+    let total = HTTP2_FRAME_HEADER_LEN + frame_len
+    if raw.len() < total {
+        return .None
+    }
+    let body = raw[HTTP2_FRAME_HEADER_LEN..total]
+    if frame_type == HTTP2_TYPE_DATA {
+        return .Some((
+            H2Frame.Data { stream_id, payload: body.to_vec(), end_stream: (flags & 0x01u8) != 0u8 },
+            total,
+        ))
+    }
+    if frame_type == HTTP2_TYPE_HEADERS {
+        return .Some((H2Frame.Headers { stream_id, flags }, total))
+    }
+    if frame_type == HTTP2_TYPE_RST_STREAM {
+        if body.len() != 4 {
+            fail TransportError { message: "HTTP/2 RST_STREAM body must be 4 bytes" }
+        }
+        let r = std.bytes.Reader.new(body)
+        return .Some((H2Frame.RstStream { stream_id, error_code: r.u32_be() ?? 0u32 }, total))
+    }
+    if frame_type == HTTP2_TYPE_SETTINGS {
+        if body.len() % 6 != 0 {
+            fail TransportError { message: "HTTP/2 SETTINGS body length must be a multiple of 6" }
+        }
+        let settings: Vec<H2Setting> = Vec.with_capacity(body.len() / 6)
+        let r = std.bytes.Reader.new(body)
+        while r.remaining() >= 6 {
+            let sid = r.u16_be() ?? 0u16
+            let val = r.u32_be() ?? 0u32
+            if sid == 0x0003u16 {
+                settings.push(H2Setting.MaxConcurrentStreams { value: val })
+            } else if sid == 0x0004u16 {
+                settings.push(H2Setting.InitialWindowSize { value: val })
+            } else {
+                settings.push(H2Setting.Other { id: sid, value: val })
+            }
+        }
+        return .Some((H2Frame.Settings { stream_id, flags, settings }, total))
+    }
+    if frame_type == HTTP2_TYPE_GOAWAY {
+        if body.len() < 8 {
+            fail TransportError { message: "HTTP/2 GOAWAY body shorter than 8 bytes" }
+        }
+        let r = std.bytes.Reader.new(body)
+        let last_stream_id = (r.u32_be() ?? 0u32) & 0x7FFF_FFFFu32
+        let error_code = r.u32_be() ?? 0u32
+        let debug_data = body[8..body.len()].to_vec()
+        return .Some((H2Frame.GoAway { last_stream_id, error_code, debug_data }, total))
+    }
+    if frame_type == HTTP2_TYPE_WINDOW_UPDATE {
+        if body.len() != 4 {
+            fail TransportError { message: "HTTP/2 WINDOW_UPDATE body must be 4 bytes" }
+        }
+        let r = std.bytes.Reader.new(body)
+        let increment = (r.u32_be() ?? 0u32) & 0x7FFF_FFFFu32
+        return .Some((H2Frame.WindowUpdate { stream_id, increment }, total))
+    }
+    fail TransportError { message: "unsupported HTTP/2 frame type $frame_type" }
+}
+
+/// Key-value pair inside an Apple RemoteXPC dictionary.
+pub struct XpcEntry {
+    pub key: str,
+    pub value: XpcValue,
+}
+
+/// Apple RemoteXPC binary object model (magic 0x42133742, version 5).
+pub enum XpcValue {
+    Null,
+    Bool { value: bool },
+    Int64 { value: i64 },
+    UInt64 { value: u64 },
+    Double { value: f64 },
+    DateNs { unix_ns: u64 },
+    Data { bytes: Vec<u8> },
+    String { value: str },
+    Uuid { bytes: [u8; 16] },
+    Array { items: Vec<XpcValue> },
+    Dict { entries: Vec<XpcEntry> },
+}
+
+/// One framed Apple RemoteXPC message (24-byte LE wrapper + optional XPC object body).
+pub struct XpcMessage {
+    pub flags: u32,
+    pub message_id: u64,
+    pub body: Option<XpcValue> = .None,
+}
+
+/// Returns the 0..3 zero-padding byte count to align `len` to a 4-byte RemoteXPC boundary.
+priv fn xpc_pad4(len: u64) -> u64 {
+    (4 - (len % 4)) % 4
+}
+
+priv fn xpc_push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(0)
+        i += 1
+    }
+}
+
+priv fn encode_xpc_object_inner(val: XpcValue, depth: u64, mut out: std.bytes.Bytes) fails { TransportError } {
+    if depth > MAX_WIRE_DEPTH {
+        fail TransportError { message: "XPC nesting exceeds maximum depth ($MAX_WIRE_DEPTH)" }
+    }
+    match val {
+        XpcValue.Null => {
+            out.push_u32_le(0x0000_1000u32)
+        }
+        XpcValue.Bool { value } => {
+            out.push_u32_le(0x0000_2000u32)
+            out.push_byte(if value { 1u8 } else { 0u8 })
+            xpc_push_zeros(mut out, 3)
+        }
+        XpcValue.Int64 { value } => {
+            out.push_u32_le(0x0000_3000u32)
+            out.push_u64_le(value.to_u64())
+        }
+        XpcValue.UInt64 { value } => {
+            out.push_u32_le(0x0000_4000u32)
+            out.push_u64_le(value)
+        }
+        XpcValue.Double { value } => {
+            out.push_u32_le(0x0000_5000u32)
+            out.push_u64_le(std.f64.to_bits(value))
+        }
+        XpcValue.DateNs { unix_ns } => {
+            out.push_u32_le(0x0000_7000u32)
+            out.push_u64_le(unix_ns)
+        }
+        XpcValue.Data { bytes } => {
+            out.push_u32_le(0x0000_8000u32)
+            out.push_u32_le(bytes.len().to_u32())
+            out.push_bytes(bytes.view_of())
+            xpc_push_zeros(mut out, xpc_pad4(bytes.len()))
+        }
+        XpcValue.String { value } => {
+            let l = value.len() + 1
+            out.push_u32_le(0x0000_9000u32)
+            out.push_u32_le(l.to_u32())
+            out.push_str(value)
+            out.push_byte(0)
+            xpc_push_zeros(mut out, xpc_pad4(l))
+        }
+        XpcValue.Uuid { bytes } => {
+            out.push_u32_le(0x0000_A000u32)
+            out.push_bytes(bytes)
+        }
+        XpcValue.Array { items } => {
+            let content = std.bytes.Bytes.with_capacity(64)
+            content.push_u32_le(items.len().to_u32())
+            for item in items {
+                encode_xpc_object_inner(item, depth + 1, mut content)?
+            }
+            out.push_u32_le(0x0000_E000u32)
+            out.push_u32_le(content.len().to_u32())
+            out.push_bytes(content.view_of())
+        }
+        XpcValue.Dict { entries } => {
+            let content = std.bytes.Bytes.with_capacity(128)
+            content.push_u32_le(entries.len().to_u32())
+            for e in entries {
+                let klen = e.key.len() + 1
+                content.push_str(e.key)
+                content.push_byte(0)
+                xpc_push_zeros(mut content, xpc_pad4(klen))
+                encode_xpc_object_inner(e.value, depth + 1, mut content)?
+            }
+            out.push_u32_le(0x0000_F000u32)
+            out.push_u32_le(content.len().to_u32())
+            out.push_bytes(content.view_of())
+        }
+    }
+}
+
+priv fn decode_xpc_object_inner(mut r: std.bytes.Reader, depth: u64) -> XpcValue fails { TransportError } {
+    if depth > MAX_WIRE_DEPTH {
+        fail TransportError { message: "XPC decode nesting exceeds maximum depth ($MAX_WIRE_DEPTH)" }
+    }
+    let .Some(ty) = r.u32_le() else {
+        fail TransportError { message: "truncated XPC object type tag" }
+    }
+    if ty == 0x0000_1000u32 {
+        return XpcValue.Null
+    }
+    if ty == 0x0000_2000u32 {
+        let .Some(raw) = r.take(4) else { fail TransportError { message: "truncated XPC Bool" } }
+        return XpcValue.Bool { value: raw[0] != 0u8 }
+    }
+    if ty == 0x0000_3000u32 {
+        let .Some(v) = r.i64_le() else { fail TransportError { message: "truncated XPC Int64" } }
+        return XpcValue.Int64 { value: v }
+    }
+    if ty == 0x0000_4000u32 {
+        let .Some(v) = r.u64_le() else { fail TransportError { message: "truncated XPC UInt64" } }
+        return XpcValue.UInt64 { value: v }
+    }
+    if ty == 0x0000_5000u32 {
+        let .Some(bits) = r.u64_le() else { fail TransportError { message: "truncated XPC Double" } }
+        return XpcValue.Double { value: std.f64.from_bits(bits) }
+    }
+    if ty == 0x0000_7000u32 {
+        let .Some(ns) = r.u64_le() else { fail TransportError { message: "truncated XPC Date" } }
+        return XpcValue.DateNs { unix_ns: ns }
+    }
+    if ty == 0x0000_8000u32 {
+        let .Some(l32) = r.u32_le() else { fail TransportError { message: "truncated XPC Data length" } }
+        let l = l32.to_u64()
+        let .Some(data) = r.take(l) else { fail TransportError { message: "truncated XPC Data body" } }
+        let owned = data.to_vec()
+        let pad = xpc_pad4(l)
+        if r.skip(pad).is_none() {
+            fail TransportError { message: "truncated XPC Data padding" }
+        }
+        return XpcValue.Data { bytes: owned }
+    }
+    if ty == 0x0000_9000u32 {
+        let .Some(l32) = r.u32_le() else { fail TransportError { message: "truncated XPC String length" } }
+        let l = l32.to_u64()
+        if l == 0 {
+            fail TransportError { message: "XPC String length missing NUL terminator" }
+        }
+        let .Some(raw) = r.take(l) else { fail TransportError { message: "truncated XPC String body" } }
+        if raw[l - 1] != 0u8 {
+            fail TransportError { message: "XPC String is not NUL-terminated" }
+        }
+        let s = std.text.from_utf8_slice(raw[0..l - 1]) catch {
+            std.Malformed { .. } => fail TransportError { message: "XPC String is not valid UTF-8" },
+        }
+        let pad = xpc_pad4(l)
+        if r.skip(pad).is_none() {
+            fail TransportError { message: "truncated XPC String padding" }
+        }
+        return XpcValue.String { value: s }
+    }
+    if ty == 0x0000_A000u32 {
+        let .Some(raw) = r.take(16) else { fail TransportError { message: "truncated XPC UUID" } }
+        let arr: [u8; 16] = [
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]
+        return XpcValue.Uuid { bytes: arr }
+    }
+    if ty == 0x0000_E000u32 {
+        let .Some(_byte_len) = r.u32_le() else { fail TransportError { message: "truncated XPC Array byte length" } }
+        let .Some(count) = r.u32_le() else { fail TransportError { message: "truncated XPC Array count" } }
+        let items: Vec<XpcValue> = Vec.with_capacity(count.to_u64())
+        let i: u32 = 0
+        while i < count {
+            let item = decode_xpc_object_inner(mut r, depth + 1)?
+            items.push(move item)
+            i += 1
+        }
+        return XpcValue.Array { items }
+    }
+    if ty == 0x0000_F000u32 {
+        let .Some(_byte_len) = r.u32_le() else { fail TransportError { message: "truncated XPC Dict byte length" } }
+        let .Some(count) = r.u32_le() else { fail TransportError { message: "truncated XPC Dict count" } }
+        let entries: Vec<XpcEntry> = Vec.with_capacity(count.to_u64())
+        let i: u32 = 0
+        while i < count {
+            let key_bytes = std.bytes.Bytes.with_capacity(32)
+            loop {
+                let .Some(b) = r.u8() else {
+                    fail TransportError { message: "unterminated XPC dictionary key" }
+                }
+                if b == 0u8 {
+                    break
+                }
+                key_bytes.push_byte(b)
+            }
+            let klen_with_nul = key_bytes.len() + 1
+            let pad = xpc_pad4(klen_with_nul)
+            if r.skip(pad).is_none() {
+                fail TransportError { message: "truncated XPC dictionary key padding" }
+            }
+            let k = key_bytes.to_str() catch {
+                std.Malformed { .. } => fail TransportError { message: "XPC dictionary key is not valid UTF-8" },
+            }
+            let v = decode_xpc_object_inner(mut r, depth + 1)?
+            entries.push(XpcEntry { key: k, value: move v })
+            i += 1
+        }
+        return XpcValue.Dict { entries }
+    }
+    fail TransportError { message: "unsupported XPC object type 0x${std.enc.hex_str([(ty >> 24).to_u8(), (ty >> 16).to_u8(), (ty >> 8).to_u8(), ty.to_u8()])}" }
+}
+
+/// Encodes an XpcValue with its 8-byte RemoteXPC object header (magic 0x42133742, version 5).
+pub fn encode_xpc_object(val: XpcValue) -> Vec<u8> fails { TransportError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_u32_le(XPC_OBJECT_MAGIC)
+    out.push_u32_le(XPC_OBJECT_VERSION)
+    encode_xpc_object_inner(val, 0, mut out)?
+    out.into_vec()
+}
+
+/// Decodes a RemoteXPC object payload beginning with magic 0x42133742 and version 5.
+pub fn decode_xpc_object(raw: [u8]) -> XpcValue fails { TransportError } {
+    if raw.len() < 8 {
+        fail TransportError { message: "XPC object shorter than 8 bytes" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let magic = r.u32_le() ?? 0u32
+    let version = r.u32_le() ?? 0u32
+    if magic != XPC_OBJECT_MAGIC {
+        fail TransportError { message: "invalid XPC object magic" }
+    }
+    if version != XPC_OBJECT_VERSION {
+        fail TransportError { message: "unsupported XPC object version ($version)" }
+    }
+    decode_xpc_object_inner(mut r, 0)?
+}
+
+/// Encodes a 24-byte RemoteXPC message wrapper plus optional binary XPC body.
+pub fn encode_xpc_message(msg: XpcMessage) -> Vec<u8> fails { TransportError } {
+    let body_bytes: Vec<u8> = if msg.body is .Some(obj) {
+        encode_xpc_object(obj)?
+    } else {
+        []
+    }
+    let out = std.bytes.Bytes.with_capacity(XPC_WRAPPER_LEN + body_bytes.len())
+    out.push_u32_le(XPC_WRAPPER_MAGIC)
+    out.push_u32_le(msg.flags)
+    out.push_u64_le(body_bytes.len())
+    out.push_u64_le(msg.message_id)
+    out.push_bytes(body_bytes.view_of())
+    out.into_vec()
+}
+
+/// Decodes one RemoteXPC message wrapper and optional body, returning `.None` if incomplete.
+pub fn decode_xpc_message(raw: [u8]) -> Option<(XpcMessage, u64)> fails { TransportError } {
+    if raw.len() < XPC_WRAPPER_LEN {
+        return .None
+    }
+    let r = std.bytes.Reader.new(raw)
+    let magic = r.u32_le() ?? 0u32
+    if magic != XPC_WRAPPER_MAGIC {
+        fail TransportError { message: "invalid XPC wrapper magic" }
+    }
+    let flags = r.u32_le() ?? 0u32
+    let body_len = r.u64_le() ?? 0u64
+    let message_id = r.u64_le() ?? 0u64
+    if body_len > LOCKDOWND_MAX_FRAME_BYTES {
+        fail TransportError { message: "XPC message body exceeds maximum size ($body_len bytes)" }
+    }
+    let total = XPC_WRAPPER_LEN + body_len
+    if raw.len() < total {
+        return .None
+    }
+    let body: Option<XpcValue> = if body_len > 0 {
+        .Some(decode_xpc_object(raw[XPC_WRAPPER_LEN..total])?)
+    } else {
+        .None
+    }
+    .Some((XpcMessage { flags, message_id, body }, total))
+}
+
+/// One advertised CoreDevice service discovered via Remote Service Discovery (RSD).
+@derive(Eq)
+pub struct RsdServiceEntry {
+    pub name: str,
+    pub entitlement: str,
+    pub port: u16,
+    pub uses_remote_xpc: bool,
+    pub service_version: Option<i64> = .None,
+}
+
+/// Parsed Remote Service Discovery (RSD) handshake response.
+@derive(Eq)
+pub struct RsdHandshakeInfo {
+    pub protocol_version: u64,
+    pub uuid: str,
+    pub services: Vec<RsdServiceEntry>,
+}
+
+/// Formats 16 raw UUID bytes into standard lowercase dashed UUID text.
+pub fn format_uuid_bytes(bytes: [u8; 16]) -> str {
+    let h = std.enc.hex_str(bytes)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Builds the modern iOS 17+/27+ RemoteXPC RSD Handshake object.
+pub fn build_rsd_handshake_xpc(host_uuid: [u8; 16]) -> XpcValue {
+    let props: Vec<XpcEntry> = [
+        XpcEntry { key: "RemoteXPCVersionFlags", value: XpcValue.UInt64 { value: REMOTE_XPC_VERSION_FLAGS } },
+        XpcEntry { key: "SensitivePropertiesVisible", value: XpcValue.Bool { value: true } },
+    ]
+    let entries: Vec<XpcEntry> = [
+        XpcEntry { key: "MessageType", value: XpcValue.String { value: "Handshake" } },
+        XpcEntry { key: "MessagingProtocolVersion", value: XpcValue.UInt64 { value: 7u64 } },
+        XpcEntry { key: "UUID", value: XpcValue.Uuid { bytes: host_uuid } },
+        XpcEntry { key: "Properties", value: XpcValue.Dict { entries: props } },
+        XpcEntry { key: "Services", value: XpcValue.Dict { entries: [] } },
+    ]
+    XpcValue.Dict { entries }
+}
+
+priv fn xpc_dict_get(val: XpcValue, key: str) -> Option<XpcValue> {
+    if val is XpcValue.Dict { entries } {
+        for e in entries {
+            if e.key == key {
+                return .Some(e.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Parses an RSD handshake XPC dictionary into RsdHandshakeInfo and its service table.
+pub fn parse_rsd_handshake_xpc(root: XpcValue) -> RsdHandshakeInfo fails { TransportError } {
+    let proto_v: u64 = match xpc_dict_get(root, "MessagingProtocolVersion") {
+        .Some(XpcValue.UInt64 { value }) => value,
+        .Some(XpcValue.Int64 { value }) => if value >= 0 { value.to_u64() } else { 0u64 },
+        _ => fail TransportError { message: "RSD handshake missing MessagingProtocolVersion" },
+    }
+    let uuid_str: str = match xpc_dict_get(root, "UUID") {
+        .Some(XpcValue.String { value }) => value,
+        .Some(XpcValue.Uuid { bytes }) => format_uuid_bytes(bytes),
+        _ => fail TransportError { message: "RSD handshake missing UUID" },
+    }
+    let .Some(XpcValue.Dict { entries: svc_entries }) = xpc_dict_get(root, "Services") else {
+        fail TransportError { message: "RSD handshake missing Services dictionary" }
+    }
+    let services: Vec<RsdServiceEntry> = Vec.with_capacity(svc_entries.len())
+    for se in svc_entries {
+        if se.value is XpcValue.Dict { .. } {
+            let .Some(XpcValue.String { value: entitlement }) = xpc_dict_get(se.value, "Entitlement") else {
+                continue
+            }
+            let port_opt: Option<u16> = match xpc_dict_get(se.value, "Port") {
+                .Some(XpcValue.String { value: ps }) => {
+                    try { .Some(std.num.parse_u16(ps)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                }
+                .Some(XpcValue.UInt64 { value: pu }) => if pu <= 65535 { .Some(pu.to_u16()) } else { .None },
+                .Some(XpcValue.Int64 { value: pi }) => if pi > 0 && pi <= 65535 { .Some(pi.to_u16()) } else { .None },
+                _ => .None,
+            }
+            let .Some(port) = port_opt else { continue }
+            let uses_remote_xpc = false
+            let service_version: Option<i64> = .None
+            if xpc_dict_get(se.value, "Properties") is .Some(props) {
+                if xpc_dict_get(props, "UsesRemoteXPC") is .Some(XpcValue.Bool { value: urx }) {
+                    uses_remote_xpc = urx
+                }
+                match xpc_dict_get(props, "ServiceVersion") {
+                    .Some(XpcValue.Int64 { value: sv }) => { service_version = .Some(sv) }
+                    .Some(XpcValue.UInt64 { value: sv }) => { service_version = .Some(sv.to_i64()) }
+                    _ => {}
+                }
+            }
+            services.push(RsdServiceEntry {
+                name: se.key.clone(),
+                entitlement,
+                port,
+                uses_remote_xpc,
+                service_version,
+            })
+        }
+    }
+    RsdHandshakeInfo {
+        protocol_version: proto_v,
+        uuid: uuid_str,
+        services,
+    }
+}
+
+/// 32-byte little-endian DTX message header (magic 0x1F3D5B79).
+@derive(Copy, Eq)
+pub struct DtxMessageHeader {
+    pub magic: u32 = DTX_MAGIC,
+    pub header_len: u32 = DTX_HEADER_LEN,
+    pub fragment_id: u16 = 0,
+    pub fragment_count: u16 = 1,
+    pub length: u32 = 0,
+    pub identifier: u32 = 0,
+    pub conversation_index: u32 = 0,
+    pub channel: i32 = 0,
+    pub expects_reply: bool = false,
+}
+
+/// 16-byte little-endian DTX payload header following the message header.
+@derive(Copy, Eq)
+pub struct DtxPayloadHeader {
+    pub msg_type: u8 = DTX_MSG_TYPE_DISPATCH,
+    pub flags_a: u8 = 0,
+    pub flags_b: u8 = 0,
+    pub reserved: u8 = 0,
+    pub aux_length: u32 = 0,
+    pub total_length: u32 = 0,
+    pub flags: u32 = 0,
+}
+
+/// Typed auxiliary argument carried inside a DTX message.
+pub enum DtxAuxValue {
+    Null,
+    String { value: str },
+    Array { bytes: Vec<u8> },
+    U32 { value: u32 },
+    I64 { value: i64 },
+    Double { value: f64 },
+}
+
+/// Complete decoded or outbound DTX message (headers + aux args + raw payload bytes).
+pub struct DtxMessage {
+    pub header: DtxMessageHeader,
+    pub payload_header: DtxPayloadHeader,
+    pub aux: Vec<DtxAuxValue>,
+    pub raw_data: Vec<u8>,
+}
+
+/// Classification of raw DVT-AX `processDataFromRemoteDevice:` payload bytes.
+@derive(Copy, Eq, Show)
+pub enum DvtAxDumpKind {
+    Initial,
+    Additional,
+    Both,
+    Other,
+}
+
+/// Serializes DTX auxiliary arguments with the standard 16-byte AuxHeader (buffer_size=496).
+pub fn encode_dtx_aux(values: Vec<DtxAuxValue>) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64)
+    for v in values {
+        body.push_u32_le(0x0000_000Au32)
+        match v {
+            DtxAuxValue.Null => {}
+            DtxAuxValue.String { value } => {
+                body.push_u32_le(0x0000_0001u32)
+                body.push_u32_le(value.len().to_u32())
+                body.push_str(value)
+            }
+            DtxAuxValue.Array { bytes } => {
+                body.push_u32_le(0x0000_0002u32)
+                body.push_u32_le(bytes.len().to_u32())
+                body.push_bytes(bytes.view_of())
+            }
+            DtxAuxValue.U32 { value } => {
+                body.push_u32_le(0x0000_0003u32)
+                body.push_u32_le(value)
+            }
+            DtxAuxValue.I64 { value } => {
+                body.push_u32_le(0x0000_0006u32)
+                body.push_u64_le(value.to_u64())
+            }
+            DtxAuxValue.Double { value } => {
+                body.push_u32_le(0x0000_0009u32)
+                body.push_u64_le(std.f64.to_bits(value))
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + body.len())
+    out.push_u32_le(496u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn decode_dtx_primitive(mut r: std.bytes.Reader) -> DtxAuxValue fails { TransportError } {
+    let .Some(raw_type) = r.u32_le() else {
+        fail TransportError { message: "truncated DTX aux primitive type" }
+    }
+    let code = raw_type & 0xFFu32
+    if code == 0x0Au32 {
+        return DtxAuxValue.Null
+    }
+    if code == 0x01u32 {
+        let .Some(l32) = r.u32_le() else { fail TransportError { message: "truncated DTX aux string length" } }
+        let .Some(raw) = r.take(l32.to_u64()) else { fail TransportError { message: "truncated DTX aux string body" } }
+        let s = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => fail TransportError { message: "DTX aux string is not UTF-8" },
+        }
+        return DtxAuxValue.String { value: s }
+    }
+    if code == 0x02u32 {
+        let .Some(l32) = r.u32_le() else { fail TransportError { message: "truncated DTX aux array length" } }
+        let .Some(raw) = r.take(l32.to_u64()) else { fail TransportError { message: "truncated DTX aux array body" } }
+        return DtxAuxValue.Array { bytes: raw.to_vec() }
+    }
+    if code == 0x03u32 {
+        let .Some(u) = r.u32_le() else { fail TransportError { message: "truncated DTX aux u32" } }
+        return DtxAuxValue.U32 { value: u }
+    }
+    if code == 0x06u32 {
+        let .Some(i) = r.i64_le() else { fail TransportError { message: "truncated DTX aux i64" } }
+        return DtxAuxValue.I64 { value: i }
+    }
+    if code == 0x09u32 {
+        let .Some(bits) = r.u64_le() else { fail TransportError { message: "truncated DTX aux f64" } }
+        return DtxAuxValue.Double { value: std.f64.from_bits(bits) }
+    }
+    fail TransportError { message: "unknown DTX aux primitive type $raw_type" }
+}
+
+/// Decodes DTX auxiliary data in either legacy (16-byte AuxHeader) or iOS 17+/27+ modern (`0xF0` PrimitiveDictionary) layout.
+pub fn decode_dtx_aux(raw: [u8]) -> Vec<DtxAuxValue> fails { TransportError } {
+    if raw.is_empty() {
+        return []
+    }
+    if raw.len() < 16 {
+        fail TransportError { message: "DTX aux buffer shorter than 16-byte header (${raw.len()} bytes)" }
+    }
+    let values: Vec<DtxAuxValue> = []
+    if raw[0] == 0xF0u8 {
+        // Modern iOS 17+/27+ PrimitiveDictionary envelope: [type_flags(4B)][unknown(4B)][body_len(8B)][(key,val)...].
+        let r = std.bytes.Reader.new(raw)
+        let _ = r.u32_le()
+        let _ = r.u32_le()
+        let body_len = r.u64_le() ?? 0u64
+        if 16 + body_len > raw.len() {
+            fail TransportError { message: "truncated modern DTX PrimitiveDictionary aux body" }
+        }
+        let body_r = std.bytes.Reader.new(raw[16..16 + body_len])
+        while body_r.remaining() > 0 {
+            let _key = decode_dtx_primitive(mut body_r)?
+            let val = decode_dtx_primitive(mut body_r)?
+            values.push(move val)
+        }
+        return values
+    }
+
+    // Legacy layout: 16-byte AuxHeader followed by flat type-tagged entries.
+    let r = std.bytes.Reader.new(raw[16..raw.len()])
+    while r.remaining() >= 4 {
+        let saved = r
+        let aux_type = r.u32_le() ?? 0u32
+        if aux_type == 0x0Au32 {
+            continue
+        }
+        if aux_type == 0xF0u32 {
+            let _ = r.u32_le()
+            let .Some(body_len) = r.u64_le() else {
+                fail TransportError { message: "truncated embedded DTX PrimitiveDictionary header" }
+            }
+            if r.skip(body_len).is_none() {
+                fail TransportError { message: "truncated embedded DTX PrimitiveDictionary body" }
+            }
+            continue
+        }
+        r = saved
+        let val = decode_dtx_primitive(mut r)?
+        values.push(move val)
+    }
+    values
+}
+
+/// Serializes one DTX message (32-byte MessageHeader + 16-byte PayloadHeader + aux + raw_data).
+pub fn encode_dtx_message(msg: DtxMessage) -> Vec<u8> {
+    let aux_bytes: Vec<u8> = if msg.aux.is_empty() { [] } else { encode_dtx_aux(msg.aux) }
+    let payload_total = aux_bytes.len() + msg.raw_data.len()
+    let frame_len = DTX_PAYLOAD_HEADER_LEN.to_u64() + payload_total
+
+    let out = std.bytes.Bytes.with_capacity(DTX_HEADER_LEN.to_u64() + frame_len)
+    out.push_u32_le(DTX_MAGIC)
+    out.push_u32_le(DTX_HEADER_LEN)
+    out.push_u16_le(msg.header.fragment_id)
+    out.push_u16_le(msg.header.fragment_count)
+    out.push_u32_le(frame_len.to_u32())
+    out.push_u32_le(msg.header.identifier)
+    out.push_u32_le(msg.header.conversation_index)
+    out.push_u32_le(msg.header.channel.to_u32())
+    out.push_u32_le(if msg.header.expects_reply { 1u32 } else { 0u32 })
+
+    out.push_byte(msg.payload_header.msg_type)
+    out.push_byte(msg.payload_header.flags_a)
+    out.push_byte(msg.payload_header.flags_b)
+    out.push_byte(msg.payload_header.reserved)
+    out.push_u32_le(aux_bytes.len().to_u32())
+    out.push_u32_le(payload_total.to_u32())
+    out.push_u32_le(msg.payload_header.flags)
+
+    out.push_bytes(aux_bytes.view_of())
+    out.push_bytes(msg.raw_data.view_of())
+    out.into_vec()
+}
+
+/// Decodes a single-fragment or multi-fragment DTX message from a byte stream, returning `(message, bytes_consumed)`.
+pub fn decode_dtx_frames(raw: [u8]) -> (DtxMessage, u64) fails { TransportError } {
+    let pos: u64 = 0
+    let packet_data = std.bytes.Bytes.with_capacity(256)
+    let final_header = DtxMessageHeader {}
+
+    loop {
+        if pos + 32 > raw.len() {
+            fail TransportError { message: "truncated DTX message header" }
+        }
+        let r = std.bytes.Reader.new(raw[pos..pos + 32])
+        let magic = r.u32_le() ?? 0u32
+        let header_len = r.u32_le() ?? 0u32
+        if magic != DTX_MAGIC {
+            fail TransportError { message: "invalid DTX magic" }
+        }
+        if header_len != DTX_HEADER_LEN {
+            fail TransportError { message: "unexpected DTX header_len ($header_len)" }
+        }
+        let fragment_id = r.u16_le() ?? 0u16
+        let fragment_count = r.u16_le() ?? 0u16
+        let length = r.u32_le() ?? 0u32
+        let identifier = r.u32_le() ?? 0u32
+        let conversation_index = r.u32_le() ?? 0u32
+        let wire_channel = r.i32_le() ?? 0i32
+        let expects_reply = (r.u32_le() ?? 0u32) == 1u32
+        pos += 32
+
+        if fragment_count == 0 {
+            fail TransportError { message: "DTX message has fragment_count == 0" }
+        }
+        let logical_channel = if conversation_index % 2 == 0 { -wire_channel } else { wire_channel }
+        let hdr = DtxMessageHeader {
+            magic,
+            header_len,
+            fragment_id,
+            fragment_count,
+            length,
+            identifier,
+            conversation_index,
+            channel: logical_channel,
+            expects_reply,
+        }
+        if fragment_count > 1u16 && fragment_id == 0u16 {
+            continue
+        }
+        let frag_len = length.to_u64()
+        if pos + frag_len > raw.len() {
+            fail TransportError { message: "truncated DTX fragment payload" }
+        }
+        packet_data.push_bytes(raw[pos..pos + frag_len])
+        pos += frag_len
+        if fragment_id + 1u16 >= fragment_count {
+            final_header = hdr
+            break
+        }
+    }
+
+    let pview = packet_data.view_of()
+    if pview.len() < 16 {
+        fail TransportError { message: "DTX packet shorter than 16-byte payload header" }
+    }
+    let pr = std.bytes.Reader.new(pview[0..16])
+    let msg_type = pr.u8() ?? 0u8
+    let flags_a = pr.u8() ?? 0u8
+    let flags_b = pr.u8() ?? 0u8
+    let reserved = pr.u8() ?? 0u8
+    let aux_length = pr.u32_le() ?? 0u32
+    let total_length = pr.u32_le() ?? 0u32
+    let flags = pr.u32_le() ?? 0u32
+
+    if aux_length > total_length || 16 + total_length.to_u64() > pview.len() {
+        fail TransportError { message: "DTX payload header lengths out of bounds" }
+    }
+    let aux_end = 16 + aux_length.to_u64()
+    let data_end = 16 + total_length.to_u64()
+    let aux = if aux_length > 0u32 {
+        decode_dtx_aux(pview[16..aux_end])?
+    } else {
+        []
+    }
+    let raw_data = pview[aux_end..data_end].to_vec()
+    let pheader = DtxPayloadHeader {
+        msg_type,
+        flags_a,
+        flags_b,
+        reserved,
+        aux_length,
+        total_length,
+        flags,
+    }
+    (
+        DtxMessage {
+            header: final_header,
+            payload_header: pheader,
+            aux,
+            raw_data,
+        },
+        pos,
+    )
+}
+
+/// Classifies a DVT-AX `processDataFromRemoteDevice:` binary payload by its dump-type markers.
+pub fn classify_dvt_ax_dump(payload: [u8]) -> DvtAxDumpKind {
+    let init_needle = std.bytes.of_str(AX_DUMP_INITIAL_MARKER)
+    let add_needle = std.bytes.of_str(AX_DUMP_ADDITIONAL_MARKER)
+    let has_init = std.bytes.find(payload, 0, payload.len(), init_needle.view_of()) < payload.len()
+    let has_add = std.bytes.find(payload, 0, payload.len(), add_needle.view_of()) < payload.len()
+    if has_init && has_add {
+        DvtAxDumpKind.Both
+    } else if has_init {
+        DvtAxDumpKind.Initial
+    } else if has_add {
+        DvtAxDumpKind.Additional
+    } else {
+        DvtAxDumpKind.Other
+    }
+}
+
+/// Builds a minimal NSKeyedArchiver bplist00 encoding one string selector (for DTX method calls).
+pub fn encode_nska_string(text: str) -> Vec<u8> fails { TransportError } {
+    let top_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut top_entries, "root", PlistValue.Uid { value: 1 })
+    let root_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut root_entries, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+    plist_dict_set(mut root_entries, "$$version", PlistValue.Int { value: 100_000 })
+    plist_dict_set(mut root_entries, "$$top", PlistValue.Dict { entries: top_entries })
+    plist_dict_set(mut root_entries, "$$objects", PlistValue.Array {
+        items: [
+            PlistValue.String { value: "$$null" },
+            PlistValue.String { value: text.clone() },
+        ],
+    })
+    encode_bplist(PlistValue.Dict { entries: root_entries })?
+}
+
+/// Builds a DVT-AX `clientNeedsAccessibility:` DTX method invocation message on channel 0.
+pub fn build_dvt_ax_request_message(identifier: u32, enabled: bool) -> DtxMessage fails { TransportError } {
+    let selector_archive = encode_nska_string("clientNeedsAccessibility:")?
+    let top_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut top_entries, "root", PlistValue.Uid { value: 1 })
+    let arg_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut arg_entries, "$$archiver", PlistValue.String { value: "NSKeyedArchiver" })
+    plist_dict_set(mut arg_entries, "$$version", PlistValue.Int { value: 100_000 })
+    plist_dict_set(mut arg_entries, "$$top", PlistValue.Dict { entries: top_entries })
+    plist_dict_set(mut arg_entries, "$$objects", PlistValue.Array {
+        items: [
+            PlistValue.String { value: "$$null" },
+            PlistValue.Bool { value: enabled },
+        ],
+    })
+    let arg_archive = encode_bplist(PlistValue.Dict { entries: arg_entries })?
+    DtxMessage {
+        header: DtxMessageHeader {
+            identifier,
+            conversation_index: 0,
+            channel: 0,
+            expects_reply: true,
+        },
+        payload_header: DtxPayloadHeader {
+            msg_type: DTX_MSG_TYPE_DISPATCH,
+        },
+        aux: [DtxAuxValue.Array { bytes: arg_archive }],
+        raw_data: selector_archive,
+    }
+}
+
+/// Runs a deterministic in-memory self-check across the pure-Blood Apple wire-protocol codecs
+/// (bplist00, lockdownd, CDTunnel/IPv6, userspace IPv6/TCP, HTTP/2, RemoteXPC/RSD, DTX/DVT-AX,
+/// NSKeyedArchiver AX, CoreDevice IOHIDEvent, and DVT screenshot) for `doctor`.
+pub fn apple_wire_codec_self_check() -> bool {
+    let check_res: Result<bool, TransportError> = try {
+        let ld_req = lockdown_start_session_req("blood-phone", "HOST", "BUID")
+        let ld_bin = encode_bplist(ld_req)?
+        let ld_bin_dec = decode_bplist(ld_bin.view_of())?
+        if !plist_eq(ld_req, ld_bin_dec) { return false }
+        let ld_frame = encode_lockdown_frame(lockdown_rsd_checkin_req("blood-phone"))?
+        let (ld_frame_dec, _) = decode_lockdown_frame(ld_frame.view_of())?
+        if plist_dict_str(ld_frame_dec, "Request") != .Some("RSDCheckin") { return false }
+        let _ = lockdown_stop_session_req("blood-phone", .Some("S1"))
+        let _ = lockdown_start_service_req("com.apple.internal.devicecompute.CoreDeviceProxy", .None)
+        let ss_entries: Vec<PlistEntry> = []
+        plist_dict_set(mut ss_entries, "EnableSessionSSL", PlistValue.Bool { value: true })
+        let ss_ok = parse_lockdown_start_session(PlistValue.Dict { entries: ss_entries })?
+        if !ss_ok.enable_session_ssl { return false }
+        let sv_entries: Vec<PlistEntry> = []
+        plist_dict_set(mut sv_entries, "Port", PlistValue.Int { value: 50000 })
+        plist_dict_set(mut sv_entries, "EnableServiceSSL", PlistValue.Bool { value: false })
+        let sv_doc = PlistValue.Dict { entries: sv_entries }
+        let sv_ok = parse_lockdown_start_service(sv_doc)?
+        if sv_ok.port != 50000u16 { return false }
+        if plist_dict_i64(sv_doc, "Port") != .Some(50000) { return false }
+
+        let cd_req = encode_cdtunnel_handshake_req(CDTUNNEL_DEFAULT_MTU)
+        if cd_req.len() < 12 { return false }
+        let cd_resp_json = "{\"clientParameters\":{\"address\":\"fd00::1\",\"mtu\":16000},\"serverAddress\":\"fd00::2\",\"serverRSDPort\":58783}"
+        let cd_resp = std.bytes.Bytes.with_capacity(10 + cd_resp_json.len())
+        cd_resp.push_str(CDTUNNEL_MAGIC)
+        cd_resp.push_u16_be(cd_resp_json.len().to_u16())
+        cd_resp.push_str(cd_resp_json)
+        let cd_info = decode_cdtunnel_handshake_resp(cd_resp.view_of())?
+        if cd_info.server_rsd_port != 58783u16 { return false }
+
+        let ip6 = std.bytes.Bytes.zeroed(IPV6_HEADER_LEN)
+        let ip6_mut = ip6.slice_mut(0, 1)
+        ip6_mut[0] = 0x60u8
+        let (_, ip6_len) = parse_ipv6_packet_frame(ip6.view_of())?
+        if ip6_len != IPV6_HEADER_LEN { return false }
+
+        let uuid_b: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        if format_uuid_bytes(uuid_b).len() != 36 { return false }
+        let xpc_wire = encode_xpc_message(XpcMessage {
+            flags: XPC_FLAG_ALWAYS_SET | XPC_FLAG_DATA,
+            message_id: 1,
+            body: .Some(build_rsd_handshake_xpc(uuid_b)),
+        })?
+        let h2_wire = encode_h2_frame(H2Frame.Data { stream_id: 1, payload: xpc_wire, end_stream: false })?
+        let .Some((H2Frame.Data { payload: h2_body, .. }, _)) = parse_h2_frame(h2_wire.view_of())? else { return false }
+        let .Some((xpc_dec, _)) = decode_xpc_message(h2_body.view_of())? else { return false }
+        if xpc_dec.body is .Some(obj) {
+            let rsd_ok = parse_rsd_handshake_xpc(obj)?
+            if rsd_ok.protocol_version != 7 { return false }
+        } else {
+            return false
+        }
+
+        let dtx_req = build_dvt_ax_request_message(1u32, true)?
+        let dtx_wire = encode_dtx_message(dtx_req)
+        let (dtx_dec, _) = decode_dtx_frames(dtx_wire.view_of())?
+        if dtx_dec.header.identifier != 1u32 { return false }
+        if classify_dvt_ax_dump(std.bytes.of_str(AX_DUMP_INITIAL_MARKER).view_of()) != DvtAxDumpKind.Initial {
+            return false
+        }
+        if !net_tcp_v6_self_check() {
+            return false
+        }
+        if !apple_services_self_check() {
+            return false
+        }
+        true
+    }
+    match check_res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+

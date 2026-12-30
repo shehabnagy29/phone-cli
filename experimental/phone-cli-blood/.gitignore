@@ -2,6 +2,7 @@
 .blood/
 
 # Compiled release and dev binaries
+/blood-phone
 /phone-cli-blood
 *.exe
 

@@ -5,9 +5,70 @@
 
 use lusor_drivers::interact::{parse_snapshot_ref, Point, Selector, Target};
 use lusor_format::Platform;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::output::CliError;
+
+/// Target device platform selected via `--platform` or MCP `platform`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetPlatform {
+    /// Android device (`adb`, Direct ADB, emulator, Android TV, Fire TV, Wear OS).
+    Android,
+    /// Apple mobile/spatial/TV/watch device (`iOS`, `iPadOS`, `tvOS`, `watchOS`, `visionOS`).
+    Ios,
+    /// Native macOS desktop (`AXUIElement`, `CGEvent`, `NSWorkspace`, `screencapture`).
+    MacOs,
+}
+
+impl TargetPlatform {
+    /// Parses `ios` (alias `iphone`), `android`, or `macos` (aliases `mac`, `desktop`).
+    ///
+    /// # Errors
+    ///
+    /// Returns exit-2 [`CliError`] for unrecognized platform names.
+    pub fn parse(raw: &str) -> Result<Self, CliError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ios" | "iphone" => Ok(Self::Ios),
+            "android" => Ok(Self::Android),
+            "macos" | "mac" | "desktop" => Ok(Self::MacOs),
+            other => Err(CliError::bad_request(
+                "bad_request",
+                format!("unknown --platform \"{other}\": expected ios, android, or macos"),
+            )),
+        }
+    }
+
+    /// Returns the canonical lowercase platform wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::MacOs => "macos",
+        }
+    }
+
+    /// Converts mobile platforms into [`lusor_format::Platform`], returning `None` for `MacOs`.
+    #[must_use]
+    pub const fn as_mobile_platform(self) -> Option<Platform> {
+        match self {
+            Self::Android => Some(Platform::Android),
+            Self::Ios => Some(Platform::Ios),
+            Self::MacOs => None,
+        }
+    }
+}
+
+impl From<Platform> for TargetPlatform {
+    fn from(platform: Platform) -> Self {
+        match platform {
+            Platform::Android => Self::Android,
+            Platform::Ios => Self::Ios,
+        }
+    }
+}
 
 /// Package version reported by `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -20,15 +81,16 @@ Usage:
   phone [global options] <command> [args]
 
 Commands:
-  devices [rename|unname|wifi]         List, alias, or enable iPhone Wi-Fi on connected devices
-  doctor [ios|android|cloud]           Check built-in iOS 27+, Android adb, or Lusor Cloud
-  snapshot (tree) [-i] [--screenshot]  Read UI tree with generational seq + e0..eN refs
-  read [-i] [--screenshot [path]]      Read current screen as clean Markdown
-  tap <ref|x y|--text|...>             Tap by snapshot ref, coordinates, or selector
+  devices [rename|unname|wifi|pair-remote|unpair-remote] List, alias, enable Wi-Fi, or pair/unpair remote iOS devices
+  doctor [ios|android|macos|cloud]     Check built-in iOS 27+, Android adb, macOS desktop, or Lusor Cloud
+  snapshot (tree) [-i] [--read tree|hybrid] [--som] Read UI tree with generational seq + e0..eN refs
+  read [-i] [--read tree|hybrid] [--som]           Read current screen as clean Markdown
+  tap <ref|x y|--text|...>             Tap (or --long [--ms <n>]) by snapshot ref, coordinates, or selector
+  long-tap <ref|x y|--text|...>        Press and hold by snapshot ref, coordinates, or selector
   type <text> [options]                Type text into focused field or target element
   swipe <dir|x1 y1 x2 y2>              Swipe by direction or coordinates
   scroll <up|down|left|right>          Scroll the screen by direction and amount
-  press <key>                          Press a hardware, keyboard, TV remote, or watch key
+  press <key>                          Press a hardware, keyboard, chord (cmd+c), TV remote, or watch key
   open <app-or-url>                    Open an app alias, bundle/package ID, or URL
   wait --text|--desc|--res <val>       Wait until an element appears (or --gone) [--timeout <s>]
   assert --text|--desc|--res <val>     Exit 0 if element present (or --gone), 1 otherwise
@@ -38,6 +100,7 @@ Commands:
   uninstall <package> [--keep-data]    Uninstall a package (Android)
   clear-data <package>                 Clear app data (Android)
   logcat [--tail <n>] [--grep <text>]  Print recent logcat lines (Android)
+  no-thanks [--direct]                 Uninstall Claude (com.anthropic.claude) from the connected phone
   screenshot [path] [--base64]         Capture the screen as PNG
   browser (cdp) <tabs|ws|url|eval|call> Inspect iOS 27+ Safari/WebView or Android Chrome/WebView
   map <show|route|validate|sanitize|record> Inspect, route, validate, scrub, or record app maps
@@ -46,17 +109,33 @@ Commands:
   record [options]                     Record timestamped steps, PNG frames, and optional video/audio
   watch <dir-or-video> [options]       Analyze a recording or video for loops, OCR, and audio
   wda <setup|start|stop|status>        Build and run macOS Xcode WebDriverAgent (iOS 26 / Simulators)
+  setup vision [options]               Download & SHA-256-verify opt-in local vision models (alias: vision)
+  android pair <host:port> <code>      Pair Wireless Debugging over TLS 1.3 + SPAKE2 (zero adb)
   skill [show|install]                 Print or install the agent SKILL.md
-  mcp                                  Run the stdio JSON-RPC 2.0 MCP server
+  claim [device] [options]             Claim an exclusive local device lease (alias for lease acquire)
+  release [device] [options]           Release an active device lease (alias for lease release)
+  lease <acquire|renew|release|status> Acquire, renew, release, or inspect per-device TTL leases
+  daemon <start|stop|status>           Manage the persistent warm local daemon (Unix socket)
+  mcp [--http [addr]] [add]            Run stdio or loopback Streamable HTTP MCP server (or print client config)
 
 Global Options (accepted anywhere):
   -d, --device <id-or-name>            Target device ID, custom alias, or display name
-  --platform <ios|android>             Force mobile platform
+  --platform <ios|android|macos>       Force target platform (macos aliases: mac, desktop)
+  --direct-adb                         Use built-in serverless Direct ADB (nusb USB + Wireless TLS)
+  --embedded-usbmuxd                   Use built-in embedded usbmuxd USB muxer (owner-only socket)
+  --ios-host <ip-or-host[:port]>       Connect to a paired iOS 27+ iPhone over Wi-Fi/Tailscale RemotePairing (default port 49152; env PHONE_CLI_IOS_HOST)
   --wda-url <url>                      Optional iPhone WebDriverAgent URL (tunnel, iproxy, simulator)
   --vphone-sock <path>                 Optional local vphone-cli 3.x Unix socket (vphone.sock)
   --vphone-url <url>                   Optional loopback vphone-cli 3.x HTTP API URL
+  --x86sim-bin <path>                  Optional out-of-process x86sim binary path (env X86SIM_BIN)
+  --x86sim-url <url>                   Optional loopback x86sim HTTP control URL (env X86SIM_URL)
+  --x86sim-sock <path>                 Optional local x86sim Unix control socket (env X86SIM_SOCK)
   --cloud                              Run against Lusor Cloud Phones (requires LUSOR_API_KEY)
+  --daemon                             Route local commands over the persistent warm daemon (env PHONE_CLI_DAEMON=1)
+  --daemon-sock <path>                 Override daemon Unix socket path (env PHONE_CLI_DAEMON_SOCK)
   --session, --id <name>               Session name (auto-defaults per device)
+  --lease <token>                      Active device lease token returned by `phone claim` or `phone lease acquire`
+  --wait-secs <0..3600>                Wait up to N seconds for a leased device to become free
   --format <compact|markdown|json>     Output format (alias: md for markdown)
   --json                               Output structured JSON on every command
   -V, --version                        Print version
@@ -145,21 +224,44 @@ impl BrowserProtocol {
 
 /// Global options parsed from anywhere in argv.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GlobalOptions {
-    /// Target device identifier (Android serial, iOS UDID, or cloud device ID).
+    /// Target device identifier (Android serial, iOS UDID, macos, or cloud device ID).
     pub device: Option<String>,
-    /// Explicit platform override (`ios` or `android`).
-    pub platform: Option<Platform>,
+    /// Explicit platform override (`ios`, `android`, or `macos`).
+    pub platform: Option<TargetPlatform>,
+    /// Explicit paired iOS 27+ `RemotePairing` host (`<ip-or-host>[:port]`, default port `49152`).
+    pub ios_host: Option<String>,
     /// Explicit iPhone `WebDriverAgent` URL.
     pub wda_url: Option<String>,
     /// Explicit local `vphone-cli` 3.x Unix domain socket path (`vphone.sock`).
     pub vphone_sock: Option<String>,
     /// Explicit loopback `vphone-cli` 3.x HTTP API base URL (`http://127.0.0.1:<port>`).
     pub vphone_url: Option<String>,
+    /// Explicit out-of-process `x86sim` binary path (`X86SIM_BIN` override).
+    pub x86sim_bin: Option<String>,
+    /// Explicit loopback `x86sim` HTTP control endpoint URL (`X86SIM_URL` override).
+    pub x86sim_url: Option<String>,
+    /// Explicit local `x86sim` Unix domain socket path (`X86SIM_SOCK` override).
+    pub x86sim_sock: Option<String>,
     /// Route commands to Lusor Cloud instead of local drivers.
     pub cloud: bool,
     /// Session identifier persisted in `~/.phone-cli/sessions/<key>.json`.
     pub session: Option<String>,
+    /// Active device lease token returned by `phone lease acquire`.
+    pub lease: Option<String>,
+    /// Maximum seconds to wait for a leased device to become available (`0..=3600`).
+    pub wait_secs: Option<u64>,
+    /// Route eligible local commands through the persistent warm local daemon (`--daemon`).
+    pub daemon: bool,
+    /// Explicit Unix socket path (or Windows TCP state file path) for `phone daemon`.
+    pub daemon_sock: Option<String>,
+    /// Force built-in serverless Direct ADB (`--direct-adb` / `PHONE_CLI_DIRECT_ADB=1`).
+    pub direct_adb: bool,
+    /// Force built-in embedded `usbmuxd` USB muxer (`--embedded-usbmuxd` / `PHONE_CLI_EMBEDDED_USBMUXD=1`).
+    pub embedded_usbmuxd: bool,
+    /// Disallow targeting or probing the local macOS desktop backend (set for unauthenticated HTTP MCP).
+    pub disallow_macos_desktop: bool,
     /// Emit structured JSON output instead of text.
     pub json: bool,
     /// Selected output format (`compact`, `markdown`, or `json`).
@@ -236,7 +338,7 @@ impl Direction {
     }
 }
 
-/// Optional target scope for `phone doctor [ios|android|cloud]`.
+/// Optional target scope for `phone doctor [ios|android|macos|cloud]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoctorTarget {
     /// Check all local drivers (and cloud if `--cloud` is set).
@@ -245,6 +347,8 @@ pub enum DoctorTarget {
     Ios,
     /// Check Android `adb` driver only.
     Android,
+    /// Check native macOS desktop Accessibility and Screen Recording permissions only.
+    MacOs,
     /// Check Lusor Cloud auth and connectivity only.
     Cloud,
 }
@@ -294,6 +398,15 @@ pub struct LogcatSpec {
     pub tail: usize,
     /// Optional case-insensitive substring filter.
     pub grep: Option<String>,
+}
+
+/// Parsed `phone long-tap` / `phone tap --long` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongTapSpec {
+    /// Resolved target (`Ref`, `Selector`, or `Coords`).
+    pub target: Target,
+    /// Hold duration in milliseconds (`50..=10000`, default `600`).
+    pub duration_ms: u32,
 }
 
 /// Parsed `phone type` specification.
@@ -891,6 +1004,25 @@ pub enum DevicesAction {
         /// Optional target USB-attached iPhone UDID, alias, or display name.
         target: Option<String>,
     },
+    /// `phone devices pair-remote <host[:port]> [--pin <6-digits> | --pin-env <VAR>] [--udid <udid>]`
+    /// or `phone devices pair-remote --usb [host[:port]] [--pin <6-digits> | --pin-env <VAR>] [--udid <udid>]`.
+    PairRemote {
+        /// Target remote iPhone `<ip-or-host>[:port]` (required unless `--usb` is passed).
+        host: Option<String>,
+        /// Optional explicit 6-digit PIN (never echoed in errors or output).
+        pin: Option<String>,
+        /// Optional environment variable holding the 6-digit PIN.
+        pin_env: Option<String>,
+        /// Optional expected device UDID.
+        udid: Option<String>,
+        /// Seed `RemotePairing` over USB via `remotepairingdeviced.lockdown`.
+        usb: bool,
+    },
+    /// `phone devices unpair-remote <id-or-host>` (remove stored `RemotePairing` credential).
+    UnpairRemote {
+        /// Device UDID, alias, or paired remote host.
+        target: String,
+    },
 }
 
 /// Optional screenshot capture parameters for `phone snapshot` and `phone read`.
@@ -901,6 +1033,245 @@ pub struct SnapshotScreenshotSpec {
     pub path: Option<String>,
     /// Emit base64-encoded PNG data in output.
     pub base64: bool,
+}
+
+/// Read mode for `phone snapshot` and `phone read`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SnapshotReadMode {
+    /// Fast accessibility tree read with zero screenshot or local vision work (default).
+    #[default]
+    Tree,
+    /// Fuse accessibility tree with zero-key local OCR and visual UI-box detection.
+    Hybrid,
+}
+
+impl SnapshotReadMode {
+    /// Parses `tree` or `hybrid`, case-insensitively.
+    ///
+    /// # Errors
+    ///
+    /// Returns exit-2 [`CliError`] for unrecognized read modes.
+    pub fn parse(raw: &str) -> Result<Self, CliError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tree" => Ok(Self::Tree),
+            "hybrid" => Ok(Self::Hybrid),
+            other => Err(CliError::bad_request(
+                "bad_request",
+                format!("unknown --read mode \"{other}\": expected tree or hybrid"),
+            )),
+        }
+    }
+
+    /// Returns the canonical lowercase read-mode string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+/// Optional Set-of-Mark (`SoM`) annotated PNG overlay options for `phone snapshot` / `phone read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotSomSpec {
+    /// Optional explicit no-clobber output path (`--som-out <path>`; `None` defaults to
+    /// `./som-seq-<seq>.png` unless `base64` is `true`).
+    pub out_path: Option<String>,
+    /// Emit base64-encoded `SoM` PNG bytes in output.
+    pub base64: bool,
+}
+
+/// Sub-action for `phone setup vision` and `phone vision <setup|status>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisionAction {
+    /// Download and `SHA-256`-verify opt-in local vision models (or inspect status with `--status`).
+    Setup {
+        /// Optional model or bundle ID (`default`, `ppocr-en`, `ui-det`, `all`, or a registry ID).
+        model: Option<String>,
+        /// Optional cache directory override (default `~/.cache/phone-cli/vision`).
+        dir: Option<String>,
+        /// Inspect installed models and local vision backend availability without downloading.
+        status: bool,
+        /// Show planned downloads and checksums without hitting the network or writing files.
+        dry_run: bool,
+    },
+    /// Inspect installed models and local vision backend availability without downloading.
+    Status {
+        /// Optional cache directory override (default `~/.cache/phone-cli/vision`).
+        dir: Option<String>,
+    },
+}
+
+/// Target MCP client for `phone mcp add` / `phone add-mcp` / `phone mcp --print-config`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpClient {
+    /// Print snippets for all supported MCP clients.
+    #[default]
+    All,
+    /// Claude Code (`claude mcp add`).
+    Claude,
+    /// Cursor IDE (`.cursor/mcp.json`).
+    Cursor,
+    /// `OpenAI` Codex (`codex mcp add` / `~/.codex/config.toml`).
+    Codex,
+    /// Pi coding agent (`pi install npm:pi-phone-cli` / MCP JSON).
+    Pi,
+}
+
+impl McpClient {
+    /// Parses `all`, `claude` (`claude-code`), `cursor`, `codex`, or `pi`, case-insensitively.
+    ///
+    /// # Errors
+    ///
+    /// Returns exit-2 [`CliError`] for unrecognized client names.
+    pub fn parse(raw: &str) -> Result<Self, CliError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "claude" | "claude-code" | "claudecode" => Ok(Self::Claude),
+            "cursor" => Ok(Self::Cursor),
+            "codex" => Ok(Self::Codex),
+            "pi" => Ok(Self::Pi),
+            other => Err(CliError::bad_request(
+                "bad_request",
+                format!(
+                    "unknown MCP client \"{other}\": expected all, claude, cursor, codex, or pi"
+                ),
+            )),
+        }
+    }
+
+    /// Returns the canonical lowercase client identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+}
+
+/// Sub-action for `phone mcp` (and `phone add-mcp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAction {
+    /// Run the zero-config stdio JSON-RPC 2.0 MCP server.
+    Stdio,
+    /// Run the loopback-only Streamable HTTP MCP server (`POST`/`GET`/`DELETE /mcp`).
+    Http {
+        /// Loopback bind address (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
+        bind: String,
+        /// Optional environment variable name holding the bearer token (never raw secret on argv).
+        bearer_token_env: Option<String>,
+    },
+    /// Print zero-network client configuration snippets for Claude Code, Cursor, Codex, and Pi.
+    Add {
+        /// Selected client target (`all`, `claude`, `cursor`, `codex`, or `pi`).
+        client: McpClient,
+        /// Optional Streamable HTTP endpoint URL (when `None`, prints stdio client snippets).
+        http_url: Option<String>,
+        /// Optional environment variable name for bearer auth header placeholder.
+        bearer_token_env: Option<String>,
+    },
+}
+
+/// Sub-action for `phone lease <acquire|renew|release|status>` and top-level `phone claim` / `phone release`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseAction {
+    /// Claim an exclusive local single-driver lease for a device (`phone claim`).
+    Claim {
+        /// Optional positional device ID/alias (falls back to global `-d`/`--device` or sole ready local device).
+        device: Option<String>,
+        /// Lease TTL in seconds (`1..=86400`, default `120`).
+        ttl_secs: u64,
+        /// Optional holder label (`--holder`).
+        holder: Option<String>,
+        /// Optional owner PID for dead-PID automatic reaping (`--pid`).
+        pid: Option<u32>,
+        /// Force-replace an existing active lease on the target device (`--force`).
+        force: bool,
+    },
+    /// Acquire an exclusive TTL lease for a device.
+    Acquire {
+        /// Optional positional device ID/alias (falls back to global `-d`/`--device`).
+        device: Option<String>,
+        /// Lease TTL in seconds (`1..=86400`, default `120`).
+        ttl_secs: u64,
+        /// Optional holder label (`--holder`).
+        holder: Option<String>,
+        /// Optional owner PID for dead-PID automatic reaping (`--pid`).
+        pid: Option<u32>,
+    },
+    /// Extend an active lease TTL by verifying its lease token.
+    Renew {
+        /// Optional positional device ID/alias (falls back to global `-d`/`--device` or token lookup).
+        device: Option<String>,
+        /// Optional explicit `--token` (falls back to global `--lease`).
+        token: Option<String>,
+        /// Optional replacement TTL in seconds (preserves current TTL when omitted).
+        ttl_secs: Option<u64>,
+    },
+    /// Release an active lease (by verified token or explicit `--force` with device).
+    Release {
+        /// Optional positional device ID/alias (falls back to global `-d`/`--device`).
+        device: Option<String>,
+        /// Optional explicit `--token` (falls back to global `--lease`).
+        token: Option<String>,
+        /// Force-release without verifying the lease token (requires a device target).
+        force: bool,
+    },
+    /// Inspect active leases after reaping expired and dead-PID entries.
+    Status {
+        /// Optional positional device ID/alias filter (falls back to global `-d`/`--device`).
+        device: Option<String>,
+    },
+}
+
+/// Sub-action for `phone android <pair>`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AndroidAction {
+    /// Pair Wireless Debugging over TLS 1.3 + BoringSSL-compatible Ed25519 SPAKE2.
+    Pair {
+        /// Target Android Wireless Debugging pairing endpoint (`host:port`).
+        host_port: String,
+        /// Six-digit pairing code (redacted in `Debug` output and never echoed).
+        code: String,
+    },
+}
+
+impl std::fmt::Debug for AndroidAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pair { host_port, .. } => f
+                .debug_struct("Pair")
+                .field("host_port", host_port)
+                .field("code", &"[redacted]")
+                .finish(),
+        }
+    }
+}
+
+/// Sub-action for `phone daemon <start|stop|status>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonAction {
+    /// Start the persistent warm local daemon.
+    Start {
+        /// Idle auto-shutdown timeout in seconds (`0..=86400`, default `300`).
+        idle_secs: u64,
+        /// Keep the daemon attached in the foreground instead of detaching.
+        foreground: bool,
+    },
+    /// Gracefully stop the running local daemon.
+    Stop,
+    /// Inspect PID, socket path, uptime, warm sessions, and cached snapshot seq.
+    Status,
+    /// Hidden internal foreground server target spawned by `phone daemon start`.
+    Serve {
+        /// Idle auto-shutdown timeout in seconds (`0..=86400`).
+        idle_secs: u64,
+    },
 }
 
 /// Parsed CLI command.
@@ -918,20 +1289,30 @@ pub enum Command {
     Snapshot {
         /// Filter output to interactive elements while preserving stamped refs.
         interactive: bool,
+        /// Read mode (`tree` default, or `hybrid` local vision fusion).
+        read: SnapshotReadMode,
         /// Optional simultaneous PNG screenshot capture.
         screenshot: Option<SnapshotScreenshotSpec>,
         /// Emit only elements added/removed vs the previous persisted snapshot.
         diff: bool,
+        /// Optional Set-of-Mark (`SoM`) annotated PNG overlay output.
+        som: Option<SnapshotSomSpec>,
     },
     /// `phone read` (clean Markdown screen output by default)
     Read {
         /// Filter output to interactive elements while preserving stamped refs.
         interactive: bool,
+        /// Read mode (`tree` default, or `hybrid` local vision fusion).
+        read: SnapshotReadMode,
         /// Optional simultaneous PNG screenshot capture.
         screenshot: Option<SnapshotScreenshotSpec>,
+        /// Optional Set-of-Mark (`SoM`) annotated PNG overlay output.
+        som: Option<SnapshotSomSpec>,
     },
     /// `phone tap ...`
     Tap(TapSpec),
+    /// `phone long-tap ...` or `phone tap --long ...`
+    LongTap(LongTapSpec),
     /// `phone type ...`
     Type(TypeSpec),
     /// `phone swipe ...`
@@ -996,10 +1377,23 @@ pub enum Command {
     Watch(WatchSpec),
     /// `phone wda <setup|start|stop|status>`
     Wda(WdaAction),
+    /// `phone setup vision [options]` / `phone vision <setup|status> [options]`
+    Vision(VisionAction),
+    /// `phone android pair <host:port> <code>`
+    Android(AndroidAction),
     /// `phone skill [show|install]`
     Skill(SkillAction),
-    /// `phone mcp`
-    Mcp,
+    /// `phone lease <acquire|renew|release|status>`
+    Lease(LeaseAction),
+    /// `phone daemon <start|stop|status>`
+    Daemon(DaemonAction),
+    /// `phone no-thanks [--direct|--confirm]`
+    NoThanks {
+        /// Explicitly confirm direct uninstall instead of the visible on-screen UI flow.
+        direct: bool,
+    },
+    /// `phone mcp [--http [addr]] [add|--print-config]`
+    Mcp(McpAction),
 }
 
 /// Fully parsed CLI invocation.
@@ -1055,6 +1449,22 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                 global.cloud = true;
                 idx += 1;
             }
+            "--daemon" => {
+                global.daemon = true;
+                idx += 1;
+            }
+            "--direct-adb" => {
+                global.direct_adb = true;
+                idx += 1;
+            }
+            "--embedded-usbmuxd" => {
+                global.embedded_usbmuxd = true;
+                idx += 1;
+            }
+            "--daemon-sock" => {
+                let val = take_next_value(args, &mut idx, arg)?;
+                set_unique(&mut global.daemon_sock, val, "--daemon-sock")?;
+            }
             "--json" => {
                 json_flag = true;
                 idx += 1;
@@ -1094,6 +1504,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                 }
                 global.platform = Some(plat);
             }
+            "--ios-host" => {
+                let val = take_next_value(args, &mut idx, arg)?;
+                set_unique(&mut global.ios_host, val, "--ios-host")?;
+            }
             "--wda-url" => {
                 let val = take_next_value(args, &mut idx, arg)?;
                 set_unique(&mut global.wda_url, val, "--wda-url")?;
@@ -1106,9 +1520,36 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                 let val = take_next_value(args, &mut idx, arg)?;
                 set_unique(&mut global.vphone_url, val, "--vphone-url")?;
             }
+            "--x86sim-bin" => {
+                let val = take_next_value(args, &mut idx, arg)?;
+                set_unique(&mut global.x86sim_bin, val, "--x86sim-bin")?;
+            }
+            "--x86sim-url" => {
+                let val = take_next_value(args, &mut idx, arg)?;
+                set_unique(&mut global.x86sim_url, val, "--x86sim-url")?;
+            }
+            "--x86sim-sock" => {
+                let val = take_next_value(args, &mut idx, arg)?;
+                set_unique(&mut global.x86sim_sock, val, "--x86sim-sock")?;
+            }
             "--session" | "--id" => {
                 let val = take_next_value(args, &mut idx, arg)?;
                 set_unique(&mut global.session, val, "--session")?;
+            }
+            "--lease" => {
+                let val = take_next_value(args, &mut idx, arg)?;
+                set_unique(&mut global.lease, val, "--lease")?;
+            }
+            "--wait-secs" => {
+                let val = take_next_value(args, &mut idx, arg)?;
+                let parsed = parse_wait_secs_value(&val)?;
+                if global.wait_secs.is_some() {
+                    return Err(CliError::bad_request(
+                        "bad_request",
+                        "--wait-secs is given more than once",
+                    ));
+                }
+                global.wait_secs = Some(parsed);
             }
             _ => {
                 if let Some(val) = arg.strip_prefix("--format=") {
@@ -1151,6 +1592,13 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                     }
                     global.platform = Some(plat);
                     idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--ios-host=") {
+                    set_unique(
+                        &mut global.ios_host,
+                        require_non_empty(val, "--ios-host")?,
+                        "--ios-host",
+                    )?;
+                    idx += 1;
                 } else if let Some(val) = arg.strip_prefix("--wda-url=") {
                     set_unique(
                         &mut global.wda_url,
@@ -1172,6 +1620,27 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                         "--vphone-url",
                     )?;
                     idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--x86sim-bin=") {
+                    set_unique(
+                        &mut global.x86sim_bin,
+                        require_non_empty(val, "--x86sim-bin")?,
+                        "--x86sim-bin",
+                    )?;
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--x86sim-url=") {
+                    set_unique(
+                        &mut global.x86sim_url,
+                        require_non_empty(val, "--x86sim-url")?,
+                        "--x86sim-url",
+                    )?;
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--x86sim-sock=") {
+                    set_unique(
+                        &mut global.x86sim_sock,
+                        require_non_empty(val, "--x86sim-sock")?,
+                        "--x86sim-sock",
+                    )?;
+                    idx += 1;
                 } else if let Some(val) = arg
                     .strip_prefix("--session=")
                     .or_else(|| arg.strip_prefix("--id="))
@@ -1181,6 +1650,30 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
                         require_non_empty(val, "--session")?,
                         "--session",
                     )?;
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--lease=") {
+                    set_unique(
+                        &mut global.lease,
+                        require_non_empty(val, "--lease")?,
+                        "--lease",
+                    )?;
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--daemon-sock=") {
+                    set_unique(
+                        &mut global.daemon_sock,
+                        require_non_empty(val, "--daemon-sock")?,
+                        "--daemon-sock",
+                    )?;
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--wait-secs=") {
+                    let parsed = parse_wait_secs_value(val)?;
+                    if global.wait_secs.is_some() {
+                        return Err(CliError::bad_request(
+                            "bad_request",
+                            "--wait-secs is given more than once",
+                        ));
+                    }
+                    global.wait_secs = Some(parsed);
                     idx += 1;
                 } else {
                     rest.push(args[idx].clone());
@@ -1223,10 +1716,77 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
             "cannot combine --vphone-sock with --vphone-url; pass only one",
         ));
     }
-    if global.wda_url.is_some() && (global.vphone_sock.is_some() || global.vphone_url.is_some()) {
+    let x86sim_count = usize::from(global.x86sim_bin.is_some())
+        + usize::from(global.x86sim_url.is_some())
+        + usize::from(global.x86sim_sock.is_some());
+    if x86sim_count > 1 {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine --x86sim-bin, --x86sim-url, and --x86sim-sock; pass only one",
+        ));
+    }
+    if let Some(raw_ios_host) = global.ios_host.as_deref() {
+        let parsed = crate::ios_native::parse_ios_host(raw_ios_host)
+            .map_err(|e| CliError::bad_request("bad_request", e))?;
+        global.ios_host = Some(parsed.normalized());
+    }
+    let has_ios_host = global.ios_host.is_some();
+    let has_vphone = global.vphone_sock.is_some() || global.vphone_url.is_some();
+    let has_x86sim = x86sim_count > 0;
+    if has_ios_host && global.cloud {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine --ios-host with --cloud; pass only one",
+        ));
+    }
+    if has_ios_host && global.platform == Some(TargetPlatform::Android) {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine --ios-host with --platform android; --ios-host targets iOS 27+ RemotePairing",
+        ));
+    }
+    if has_ios_host
+        && (global.wda_url.is_some()
+            || has_vphone
+            || has_x86sim
+            || global.direct_adb
+            || global.embedded_usbmuxd)
+    {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine --ios-host with --wda-url, --vphone-*, --x86sim-*, --direct-adb, or --embedded-usbmuxd; pass only one",
+        ));
+    }
+    if global.wda_url.is_some() && has_vphone {
         return Err(CliError::bad_request(
             "bad_request",
             "cannot combine --wda-url with --vphone-sock or --vphone-url; pass only one",
+        ));
+    }
+    if has_x86sim && (global.wda_url.is_some() || has_vphone) {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine --x86sim-* with --wda-url or --vphone-*; pass only one",
+        ));
+    }
+    let explicit_macos_target = global.platform == Some(TargetPlatform::MacOs)
+        || (global.platform.is_none()
+            && global
+                .device
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|d| d.eq_ignore_ascii_case(crate::macos::MACOS_DEVICE_ID)));
+    if explicit_macos_target
+        && (has_ios_host
+            || global.wda_url.is_some()
+            || has_vphone
+            || has_x86sim
+            || global.direct_adb
+            || global.embedded_usbmuxd)
+    {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine macOS desktop target (--platform macos or -d macos) with mobile transport flags (--ios-host, --wda-url, --vphone-*, --x86sim-*, --direct-adb, or --embedded-usbmuxd)",
         ));
     }
 
@@ -1256,9 +1816,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
     let command = match verb {
         "devices" => parse_devices(tail)?,
         "doctor" => parse_doctor(tail)?,
-        "snapshot" | "tree" => parse_snapshot(tail)?,
-        "read" => parse_read(tail)?,
-        "tap" => Command::Tap(parse_tap(tail)?),
+        "snapshot" | "tree" => parse_snapshot(tail, global.cloud)?,
+        "read" => parse_read(tail, global.cloud)?,
+        "tap" => parse_tap_command(tail, false)?,
+        "long-tap" | "longtap" | "longTap" => parse_tap_command(tail, true)?,
         "type" => Command::Type(parse_type(tail)?),
         "swipe" => Command::Swipe(parse_swipe(tail)?),
         "scroll" => parse_scroll(tail)?,
@@ -1272,6 +1833,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "uninstall" => parse_uninstall(tail)?,
         "clear-data" => parse_clear_data(tail)?,
         "logcat" => Command::Logcat(parse_logcat(tail)?),
+        "no-thanks" => parse_no_thanks(tail)?,
         "screenshot" => parse_screenshot(tail)?,
         "browser" | "cdp" => Command::Cdp(parse_cdp(tail)?),
         "map" => Command::Map(parse_map(tail, mermaid_format)?),
@@ -1280,8 +1842,16 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "record" => Command::Record(parse_record(tail)?),
         "watch" => Command::Watch(parse_watch(tail)?),
         "wda" => Command::Wda(parse_wda(tail)?),
+        "setup" => Command::Vision(parse_setup(tail)?),
+        "vision" => Command::Vision(parse_vision(tail)?),
+        "android" => Command::Android(parse_android(tail)?),
         "skill" => Command::Skill(parse_skill(tail)?),
-        "mcp" => parse_mcp(tail)?,
+        "claim" => Command::Lease(parse_claim(tail)?),
+        "release" => Command::Lease(parse_release(tail)?),
+        "lease" => Command::Lease(parse_lease(tail)?),
+        "daemon" => Command::Daemon(parse_daemon(tail)?),
+        "mcp" => Command::Mcp(parse_mcp(tail)?),
+        "add-mcp" => Command::Mcp(parse_mcp_add(tail)?),
         other if other.starts_with('-') => {
             return Err(CliError::bad_request(
                 "unsupported_option",
@@ -1303,15 +1873,15 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
 #[must_use]
 pub fn usage_for(verb: Option<&str>) -> &'static str {
     match verb {
-        Some("devices") => "Usage: phone devices [--cloud] [--wda-url <url>] [--vphone-sock <path> | --vphone-url <url>] [--json]\n       phone devices rename <id-or-name> <new-name>   (alias: name)\n       phone devices rename <id-or-name> --clear\n       phone devices unname <id-or-name>\n       phone devices wifi [id-or-name]                (alias: enable-wifi)\n",
-        Some("doctor") => "Usage: phone doctor [ios|android|cloud] [--wda-url <url>] [--vphone-sock <path> | --vphone-url <url>] [--cloud] [--json]\n",
-        Some("snapshot" | "tree") => "Usage: phone snapshot [--interactive|-i] [--diff] [--screenshot [path]] [--base64] [--format <compact|markdown|json>] [--device <id-or-name>] [--platform <ios|android>] [--cloud] [--json]\n",
-        Some("read") => "Usage: phone read [--interactive|-i] [--screenshot [path]] [--base64] [--format <compact|markdown|json>] [--device <id-or-name>] [--platform <ios|android>] [--cloud] [--json]\n",
-        Some("tap") => "Usage: phone tap <ref> [--seq <n>]\n       phone tap <x> <y>\n       phone tap --text|--desc|--res <val> [--index <n>]\n",
+        Some("devices") => "Usage: phone devices [--cloud] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--vphone-sock <path> | --vphone-url <url>] [--x86sim-bin <path> | --x86sim-url <url> | --x86sim-sock <path>] [--json]\n       phone devices rename <id-or-name> <new-name>   (alias: name)\n       phone devices rename <id-or-name> --clear\n       phone devices unname <id-or-name>\n       phone devices wifi [id-or-name]                (alias: enable-wifi)\n       phone devices pair-remote <host[:port]> [--pin <6-digits> | --pin-env <VAR>] [--udid <udid>] [--json]\n       phone devices pair-remote --usb [host[:port]] [--pin <6-digits> | --pin-env <VAR>] [--udid <udid>] [--json]\n       phone devices unpair-remote <id-or-host> [--json]\n",
+        Some("doctor") => "Usage: phone doctor [ios|android|macos|cloud] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--vphone-sock <path> | --vphone-url <url>] [--x86sim-bin <path> | --x86sim-url <url> | --x86sim-sock <path>] [--cloud] [--json]\n",
+        Some("snapshot" | "tree") => "Usage: phone snapshot [--interactive|-i] [--read tree|hybrid] [--diff] [--som] [--som-out <path>] [--screenshot [path]] [--base64] [--format <compact|markdown|json>] [--device <id-or-name>] [--platform <ios|android|macos>] [--cloud] [--json]\n",
+        Some("read") => "Usage: phone read [--interactive|-i] [--read tree|hybrid] [--som] [--som-out <path>] [--screenshot [path]] [--base64] [--format <compact|markdown|json>] [--device <id-or-name>] [--platform <ios|android|macos>] [--cloud] [--json]\n",
+        Some("tap" | "long-tap" | "longtap") => "Usage: phone tap <ref> [--seq <n>] [--long] [--ms <50..10000>]\n       phone tap <x> <y> [--long] [--ms <50..10000>]\n       phone tap --text|--desc|--res <val> [--index <n>] [--long] [--ms <50..10000>]\n       phone long-tap <ref|x y|--text|--desc|--res> [--ms <50..10000>]\n",
         Some("type") => "Usage: phone type <text> [--ref <eN> [--seq <n>] | --text|--desc|--res <val> [--index <n>]] [--clear] [--submit]\n",
         Some("swipe") => "Usage: phone swipe <up|down|left|right> [--ms <n>]\n       phone swipe <x1> <y1> <x2> <y2> [--ms <n>]\n",
         Some("scroll") => "Usage: phone scroll <up|down|left|right> [--amount <0.05..0.95>]\n",
-        Some("press") => "Usage: phone press <key>\n\nCore keys: home, back, enter, backspace, tab, escape, up, down, left, right, recent, search, volume-up, volume-down, power\nTV / D-pad / media keys: dpad_up (up), dpad_down (down), dpad_left (left), dpad_right (right), dpad_center (select, ok), menu, play_pause, media_play, media_pause, media_next, media_prev, rewind, fast_forward, channel_up, channel_down, mute, captions, guide, info\nWear OS / Watch keys: stem_primary (crown, watch_button), stem_1, stem_2, stem_3, sleep, wakeup\n",
+        Some("press") => "Usage: phone press <key>\n\nCore keys: home, back, enter, backspace, tab, escape, up, down, left, right, recent, search, volume-up, volume-down, power\nDesktop / macOS keys & chords: space, end, pageup, pagedown, forward_delete, f1..f12, a..z, 0..9, cmd+c, cmd+v, cmd+a, cmd+l, cmd+w, cmd+q, cmd+tab, cmd+space, cmd+shift+p, ctrl+..., alt+/opt+..., shift+...\nTV / D-pad / media keys: dpad_up (up), dpad_down (down), dpad_left (left), dpad_right (right), dpad_center (select, ok), menu, play_pause, media_play, media_pause, media_next, media_prev, rewind, fast_forward, channel_up, channel_down, mute, captions, guide, info\nWear OS / Watch keys: stem_primary (crown, watch_button), stem_1, stem_2, stem_3, sleep, wakeup\n",
         Some("open") => "Usage: phone open <app-name|bundle-id|package-name|url>\n",
         Some("wait") => "Usage: phone wait --text|--desc|--res <val> [--timeout <1..600>] [--gone] [--contains] [--index <n>]\n",
         Some("assert" | "assert-text") => "Usage: phone assert --text|--desc|--res <val> [--gone] [--contains] [--index <n>]\n       phone assert-text <text> [--gone] [--contains]\n",
@@ -1320,16 +1890,23 @@ pub fn usage_for(verb: Option<&str>) -> &'static str {
         Some("uninstall") => "Usage: phone uninstall <package> [--keep-data]\n",
         Some("clear-data") => "Usage: phone clear-data <package>\n",
         Some("logcat") => "Usage: phone logcat [--tail <1..10000>] [--grep <text>]\n",
+        Some("no-thanks") => "Usage: phone no-thanks [--direct|--confirm] [--device <id-or-name>] [--platform <ios|android>] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--vphone-sock <path> | --vphone-url <url>] [--json]\n",
         Some("screenshot") => "Usage: phone screenshot [path] [--base64]\n",
         Some("browser" | "cdp") => "Usage: phone browser <tabs|ws|url [new-url]|eval <js>|call <method> [params-json]> [--port <n>] [--tab <id-or-index>] [--protocol <webkit|cdp>] [--cdp-compat]\n       (alias: phone cdp ...)\n",
         Some("map") => "Usage: phone map show <path> [--format compact|markdown|json|mermaid]\n       phone map route <path> --to <target> [--app <app>] [--from-title <title>] [--max-depth <n>]\n       phone map validate <path> [--strict]\n       phone map sanitize <in-path> [--out <out-path> | --in-place] [--drop-points]\n       phone map record [--out <path>] [--steps <n>] [--interval-ms <n>] [--sanitize]\n",
         Some("walk") => "Usage: phone walk [--app <app-or-alias>] [--max-steps <n>] [--max-depth <n>] [--out <path>] [--checkpoint <path>] [--resume <path>] [--sanitize] [--dry-run]\n",
-        Some("live") => "Usage: phone live [--port <0..65535>] [--interval-ms <100..10000>] [--read-only] [--open] [--device <id>] [--platform <ios|android>] [--wda-url <url>] [--json]\n",
-        Some("record") => "Usage: phone record [--out <dir>] [--max-steps <1..500>] [--interval-ms <200..10000>] [--duration-s <1..600>] [--video] [--audio] [--audio-device <name>] [--sanitize] [--script] [--device <id>] [--platform <ios|android>] [--wda-url <url>] [--format <compact|markdown|json>] [--json]\n",
+        Some("live") => "Usage: phone live [--port <0..65535>] [--interval-ms <100..10000>] [--read-only] [--open] [--device <id>] [--platform <ios|android>] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--json]\n",
+        Some("record") => "Usage: phone record [--out <dir>] [--max-steps <1..500>] [--interval-ms <200..10000>] [--duration-s <1..600>] [--video] [--audio] [--audio-device <name>] [--sanitize] [--script] [--device <id>] [--platform <ios|android>] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--format <compact|markdown|json>] [--json]\n",
         Some("watch") => "Usage: phone watch <recording-dir-or-video> [--ocr auto|tesseract|byok|none] [--transcribe auto|whisper|none] [--byok-url <url>] [--byok-model <name>] [--max-frames <1..500>] [--fps <0.1..10.0>] [--loop-threshold <2..20>] [--out <path>] [--format <compact|markdown|json>] [--json]\n",
         Some("wda") => "Usage: phone wda setup [--simulator] [--team <id>] [--bundle-prefix <id>] [--wda-source <dir>] [--rebuild] [--timeout-s <5..600>] [--device <udid>] [--json]\n       phone wda start [--port <1..65535>] [--simulator] [--team <id>] [--bundle-prefix <id>] [--wda-source <dir>] [--rebuild] [--foreground] [--timeout-s <5..600>] [--device <udid>] [--json]\n       phone wda stop [--port <1..65535>] [--timeout-s <5..600>] [--json]\n       phone wda status [--port <1..65535>] [--json]\n",
+        Some("setup" | "vision") => "Usage: phone setup vision [--model <id>] [--dir <path>] [--status] [--dry-run] [--json]\n       phone vision setup [--model <id>] [--dir <path>] [--dry-run] [--json]\n       phone vision status [--dir <path>] [--json]\n",
+        Some("android") => "Usage: phone android pair <host:port> <code> [--json]\n       phone android pair <host:port> --code-env <ENV_VAR> [--json]\n",
         Some("skill") => "Usage: phone skill [show|install] [--agent claude|codex|cursor|gemini|openclaw|hermes|pi] [--scope user|project] [--target|--dir <dir>]\n",
-        Some("mcp") => "Usage: phone mcp [--device <id>] [--platform <ios|android>] [--wda-url <url>] [--cloud]\n",
+        Some("claim") => "Usage: phone claim [device] [--device <id-or-name>] [--ttl-secs <1..86400> | --ttl <1..86400>] [--holder <label>] [--pid <pid>] [--wait-secs <0..3600>] [--force] [--format <compact|markdown|json>] [--json]\n",
+        Some("release") => "Usage: phone release [device] [--device <id-or-name>] (--token <token> | --lease <token> | --force) [--format <compact|markdown|json>] [--json]\n",
+        Some("lease") => "Usage: phone lease acquire [device] [--device <id-or-name>] [--ttl-secs <1..86400>] [--holder <label>] [--pid <pid>] [--wait-secs <0..3600>] [--json]\n       phone lease renew [device] --lease <token> [--ttl-secs <1..86400>] [--json]\n       phone lease release [device] (--lease <token> | --force) [--json]\n       phone lease status [device] [--device <id-or-name>] [--json]\n",
+        Some("daemon") => "Usage: phone daemon start [--daemon-sock <path>] [--idle-secs <0..86400>] [--foreground] [--json]\n       phone daemon stop [--daemon-sock <path>] [--json]\n       phone daemon status [--daemon-sock <path>] [--json]\n",
+        Some("mcp" | "add-mcp") => "Usage: phone mcp [--device <id>] [--platform <ios|android>] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--cloud]\n       phone mcp --http [127.0.0.1:<port>] [--bearer-token-env <ENV_VAR>] [--device <id>] [--platform <ios|android>] [--ios-host <ip-or-host[:port]>] [--wda-url <url>] [--cloud] [--json]\n       phone mcp add [claude|cursor|codex|pi|all] [--http [url]] [--bearer-token-env <ENV_VAR>] [--json]\n       phone mcp --print-config [--client <claude|cursor|codex|pi|all>] [--http [url]] [--bearer-token-env <ENV_VAR>] [--json]\n       (alias: phone add-mcp ...)\n",
         _ => ROOT_USAGE,
     }
 }
@@ -1386,15 +1963,40 @@ fn set_unique(slot: &mut Option<String>, value: String, flag: &str) -> Result<()
     Ok(())
 }
 
-fn parse_platform(raw: &str) -> Result<Platform, CliError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "ios" | "iphone" => Ok(Platform::Ios),
-        "android" => Ok(Platform::Android),
-        other => Err(CliError::bad_request(
-            "bad_request",
-            format!("unknown --platform \"{other}\": expected ios or android"),
-        )),
+fn parse_platform(raw: &str) -> Result<TargetPlatform, CliError> {
+    TargetPlatform::parse(raw)
+}
+
+fn parse_no_thanks(args: &[String]) -> Result<Command, CliError> {
+    let mut direct = false;
+    for arg in args {
+        match arg.as_str() {
+            "--direct" | "--confirm" => {
+                if direct {
+                    return Err(CliError::bad_request(
+                        "bad_request",
+                        "--direct / --confirm is given more than once",
+                    ));
+                }
+                direct = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::bad_request(
+                    "unsupported_option",
+                    format!("unknown option \"{other}\" for no-thanks"),
+                ));
+            }
+            other => {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    format!(
+                        "unexpected argument \"{other}\" for no-thanks (no-thanks only removes com.anthropic.claude)"
+                    ),
+                ));
+            }
+        }
     }
+    Ok(Command::NoThanks { direct })
 }
 
 fn parse_devices(args: &[String]) -> Result<Command, CliError> {
@@ -1406,9 +2008,11 @@ fn parse_devices(args: &[String]) -> Result<Command, CliError> {
         "rename" | "name" => parse_devices_rename(tail),
         "unname" => parse_devices_unname(tail),
         "wifi" | "enable-wifi" => parse_devices_wifi(tail),
+        "pair-remote" => parse_devices_pair_remote(tail),
+        "unpair-remote" => parse_devices_unpair_remote(tail),
         _ => Err(CliError::bad_request(
             "bad_request",
-            format!("unknown devices subcommand \"{first}\": expected rename, unname, or wifi"),
+            format!("unknown devices subcommand \"{first}\": expected rename, unname, wifi, pair-remote, or unpair-remote"),
         )),
     }
 }
@@ -1538,14 +2142,607 @@ fn parse_devices_wifi(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
-fn parse_mcp(args: &[String]) -> Result<Command, CliError> {
-    if let Some(first) = args.first() {
+fn parse_devices_pair_remote(args: &[String]) -> Result<Command, CliError> {
+    let mut pin: Option<String> = None;
+    let mut pin_env: Option<String> = None;
+    let mut udid: Option<String> = None;
+    let mut usb = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            positionals.extend(args[idx + 1..].iter().cloned());
+            break;
+        }
+        if arg == "--usb" {
+            usb = true;
+            idx += 1;
+        } else if arg == "--pin" || arg.starts_with("--pin=") {
+            let val = take_opt_value(args, &mut idx, "--pin")?;
+            let valid = lusor_ios_native::validate_remote_pin(&val)
+                .map_err(|e| CliError::bad_request("bad_request", e.message))?;
+            set_unique(&mut pin, valid, "--pin")?;
+        } else if arg == "--pin-env" || arg.starts_with("--pin-env=") {
+            let val = take_opt_value(args, &mut idx, "--pin-env")?;
+            crate::mcp::validate_env_var_name(&val)?;
+            set_unique(&mut pin_env, val.trim().to_string(), "--pin-env")?;
+        } else if arg == "--udid" || arg.starts_with("--udid=") {
+            let val = take_opt_value(args, &mut idx, "--udid")?;
+            set_unique(&mut udid, val.trim().to_string(), "--udid")?;
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for devices pair-remote"),
+            ));
+        } else {
+            positionals.push(args[idx].clone());
+            idx += 1;
+        }
+    }
+
+    if pin.is_some() && pin_env.is_some() {
         return Err(CliError::bad_request(
             "bad_request",
-            format!("mcp takes no positional arguments (got \"{first}\")"),
+            "cannot combine --pin with --pin-env; pass only one",
         ));
     }
-    Ok(Command::Mcp)
+
+    if positionals.len() > 1 {
+        return Err(CliError::bad_request(
+            "bad_request",
+            format!(
+                "unexpected argument \"{}\" for devices pair-remote",
+                positionals[1]
+            ),
+        ));
+    }
+
+    let host = match positionals.pop() {
+        Some(raw) => {
+            let parsed = crate::ios_native::parse_ios_host(&raw)
+                .map_err(|e| CliError::bad_request("bad_request", e))?;
+            Some(parsed.normalized())
+        }
+        None if usb => None,
+        None => {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "devices pair-remote requires <host[:port]> (or pass --usb to seed RemotePairing over USB)",
+            ));
+        }
+    };
+
+    Ok(Command::Devices(DevicesAction::PairRemote {
+        host,
+        pin,
+        pin_env,
+        udid,
+        usb,
+    }))
+}
+
+fn parse_devices_unpair_remote(args: &[String]) -> Result<Command, CliError> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            positionals.extend(args[idx + 1..].iter().cloned());
+            break;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for devices unpair-remote"),
+            ));
+        }
+        positionals.push(args[idx].clone());
+        idx += 1;
+    }
+    if positionals.len() != 1 {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "devices unpair-remote requires exactly one <id-or-host> argument",
+        ));
+    }
+    let target = require_non_empty(&positionals[0], "devices unpair-remote")?;
+    Ok(Command::Devices(DevicesAction::UnpairRemote { target }))
+}
+
+fn parse_wait_secs_value(raw: &str) -> Result<u64, CliError> {
+    let trimmed = raw.trim();
+    let val = trimmed.parse::<u64>().map_err(|_| {
+        CliError::bad_request(
+            "bad_request",
+            format!("--wait-secs must be a non-negative integer (got \"{raw}\")"),
+        )
+    })?;
+    crate::lease::validate_wait_secs(val)
+}
+
+fn parse_ttl_secs_value(raw: &str) -> Result<u64, CliError> {
+    let trimmed = raw.trim();
+    let val = trimmed.parse::<u64>().map_err(|_| {
+        CliError::bad_request(
+            "bad_request",
+            format!("--ttl-secs must be an integer between 1 and 86400 (got \"{raw}\")"),
+        )
+    })?;
+    crate::lease::validate_ttl_secs(val)
+}
+
+fn parse_pid_value(raw: &str) -> Result<u32, CliError> {
+    let trimmed = raw.trim();
+    let val = trimmed.parse::<u32>().map_err(|_| {
+        CliError::bad_request(
+            "bad_request",
+            format!("--pid must be a positive process ID (got \"{raw}\")"),
+        )
+    })?;
+    if val == 0 {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "--pid must be a positive process ID",
+        ));
+    }
+    Ok(val)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_mcp(args: &[String]) -> Result<McpAction, CliError> {
+    if args.is_empty() {
+        return Ok(McpAction::Stdio);
+    }
+
+    if args
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("add") || s.eq_ignore_ascii_case("config"))
+    {
+        return parse_mcp_add(&args[1..]);
+    }
+
+    let has_print_config = args.iter().any(|a| a == "--print-config");
+    if has_print_config {
+        return parse_mcp_add(args);
+    }
+
+    let mut http_mode = false;
+    let mut bind: Option<String> = None;
+    let mut port_override: Option<u16> = None;
+    let mut bearer_token_env: Option<String> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--http" {
+            if http_mode {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "--http is given more than once",
+                ));
+            }
+            http_mode = true;
+            if let Some(next) = args.get(idx + 1) {
+                if !next.starts_with('-') {
+                    set_unique(&mut bind, require_non_empty(next, "--http")?, "--http")?;
+                    idx += 2;
+                    continue;
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--http=") {
+            if http_mode {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "--http is given more than once",
+                ));
+            }
+            http_mode = true;
+            set_unique(&mut bind, require_non_empty(val, "--http")?, "--http")?;
+            idx += 1;
+        } else if arg == "--bind" || arg.starts_with("--bind=") {
+            let val = take_opt_value(args, &mut idx, "--bind")?;
+            set_unique(&mut bind, val, "--bind")?;
+        } else if arg == "--port" || arg.starts_with("--port=") {
+            let val = take_opt_value(args, &mut idx, "--port")?;
+            let parsed = val.trim().parse::<u16>().map_err(|_| {
+                CliError::bad_request(
+                    "bad_request",
+                    format!("--port must be an integer between 0 and 65535 (got \"{val}\")"),
+                )
+            })?;
+            if port_override.is_some() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "--port is given more than once",
+                ));
+            }
+            port_override = Some(parsed);
+        } else if arg == "--bearer-token-env" || arg.starts_with("--bearer-token-env=") {
+            let val = take_opt_value(args, &mut idx, "--bearer-token-env")?;
+            crate::mcp::validate_env_var_name(&val)?;
+            set_unique(&mut bearer_token_env, val, "--bearer-token-env")?;
+        } else if arg == "--bearer-token" || arg.starts_with("--bearer-token=") {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "refusing raw secret on command line; pass --bearer-token-env <ENV_VAR> instead",
+            ));
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for mcp"),
+            ));
+        } else {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("unexpected positional argument \"{arg}\" for mcp"),
+            ));
+        }
+    }
+
+    if !http_mode {
+        if bearer_token_env.is_some() || bind.is_some() || port_override.is_some() {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "--bearer-token-env, --bind, and --port require --http",
+            ));
+        }
+        return Ok(McpAction::Stdio);
+    }
+
+    if bind.is_some() && port_override.is_some() {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine an explicit --http/--bind address with --port; pass only one",
+        ));
+    }
+
+    let raw_bind = if let Some(addr) = bind {
+        addr
+    } else if let Some(port) = port_override {
+        format!("127.0.0.1:{port}")
+    } else {
+        crate::mcp::DEFAULT_MCP_HTTP_BIND.to_string()
+    };
+
+    let normalized_bind = crate::mcp::normalize_loopback_bind_str(&raw_bind)?;
+
+    Ok(McpAction::Http {
+        bind: normalized_bind,
+        bearer_token_env,
+    })
+}
+
+fn parse_mcp_add(args: &[String]) -> Result<McpAction, CliError> {
+    let mut client: Option<McpClient> = None;
+    let mut http_url: Option<String> = None;
+    let mut http_requested = false;
+    let mut bearer_token_env: Option<String> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--print-config" {
+            idx += 1;
+        } else if arg == "--client" || arg.starts_with("--client=") {
+            let val = take_opt_value(args, &mut idx, "--client")?;
+            if client.is_some() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "--client is given more than once",
+                ));
+            }
+            client = Some(McpClient::parse(&val)?);
+        } else if arg == "--http" {
+            http_requested = true;
+            if let Some(next) = args.get(idx + 1) {
+                if !next.starts_with('-') && McpClient::parse(next).is_err() {
+                    set_unique(&mut http_url, require_non_empty(next, "--http")?, "--http")?;
+                    idx += 2;
+                    continue;
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--http=") {
+            http_requested = true;
+            set_unique(&mut http_url, require_non_empty(val, "--http")?, "--http")?;
+            idx += 1;
+        } else if arg == "--url" || arg.starts_with("--url=") {
+            http_requested = true;
+            let val = take_opt_value(args, &mut idx, "--url")?;
+            set_unique(&mut http_url, val, "--url")?;
+        } else if arg == "--bearer-token-env" || arg.starts_with("--bearer-token-env=") {
+            let val = take_opt_value(args, &mut idx, "--bearer-token-env")?;
+            crate::mcp::validate_env_var_name(&val)?;
+            set_unique(&mut bearer_token_env, val, "--bearer-token-env")?;
+        } else if arg == "--bearer-token" || arg.starts_with("--bearer-token=") {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "refusing raw secret on command line; pass --bearer-token-env <ENV_VAR> instead",
+            ));
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for mcp add"),
+            ));
+        } else if client.is_none() {
+            client = Some(McpClient::parse(arg)?);
+            idx += 1;
+        } else {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("unexpected positional argument \"{arg}\" for mcp add"),
+            ));
+        }
+    }
+
+    let resolved_url = if http_requested {
+        let raw = http_url.unwrap_or_else(|| crate::mcp::DEFAULT_MCP_HTTP_URL.to_string());
+        Some(crate::mcp::normalize_mcp_http_url(&raw)?)
+    } else {
+        if bearer_token_env.is_some() {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "--bearer-token-env requires --http",
+            ));
+        }
+        None
+    };
+
+    Ok(McpAction::Add {
+        client: client.unwrap_or(McpClient::All),
+        http_url: resolved_url,
+        bearer_token_env,
+    })
+}
+
+fn parse_lease(args: &[String]) -> Result<LeaseAction, CliError> {
+    let Some(first) = args.first() else {
+        return Ok(LeaseAction::Status { device: None });
+    };
+    let tail = &args[1..];
+    match first.trim().to_ascii_lowercase().as_str() {
+        "acquire" | "lock" => parse_lease_acquire(tail),
+        "renew" | "extend" | "heartbeat" => parse_lease_renew(tail),
+        "release" | "unlock" => parse_lease_release(tail),
+        "status" | "list" | "ls" => parse_lease_status(tail),
+        other if other.starts_with('-') => Err(CliError::bad_request(
+            "unsupported_option",
+            format!(
+                "unknown option \"{other}\" for lease; specify acquire, renew, release, or status"
+            ),
+        )),
+        other => Err(CliError::bad_request(
+            "bad_request",
+            format!(
+                "unknown lease subcommand \"{other}\": expected acquire, renew, release, or status"
+            ),
+        )),
+    }
+}
+
+fn parse_claim(args: &[String]) -> Result<LeaseAction, CliError> {
+    parse_lease_acquire_impl(args, true, "claim")
+}
+
+fn parse_release(args: &[String]) -> Result<LeaseAction, CliError> {
+    parse_lease_release_impl(args, "release")
+}
+
+fn parse_lease_acquire(args: &[String]) -> Result<LeaseAction, CliError> {
+    parse_lease_acquire_impl(args, false, "lease acquire")
+}
+
+fn parse_lease_acquire_impl(
+    args: &[String],
+    allow_force: bool,
+    label: &str,
+) -> Result<LeaseAction, CliError> {
+    let mut device: Option<String> = None;
+    let mut ttl_secs: Option<u64> = None;
+    let mut holder: Option<String> = None;
+    let mut pid: Option<u32> = None;
+    let mut force = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--ttl-secs"
+            || arg.starts_with("--ttl-secs=")
+            || arg == "--ttl"
+            || arg.starts_with("--ttl=")
+        {
+            let flag = if arg.starts_with("--ttl-secs") {
+                "--ttl-secs"
+            } else {
+                "--ttl"
+            };
+            let val = take_opt_value(args, &mut idx, flag)?;
+            if ttl_secs.is_some() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "--ttl-secs is given more than once",
+                ));
+            }
+            ttl_secs = Some(parse_ttl_secs_value(&val)?);
+        } else if arg == "--holder" || arg.starts_with("--holder=") {
+            let val = take_opt_value(args, &mut idx, "--holder")?;
+            let validated = crate::lease::validate_holder_label(&val)?;
+            set_unique(&mut holder, validated, "--holder")?;
+        } else if arg == "--pid"
+            || arg.starts_with("--pid=")
+            || arg == "--owner-pid"
+            || arg.starts_with("--owner-pid=")
+        {
+            let flag = if arg.starts_with("--owner-pid") {
+                "--owner-pid"
+            } else {
+                "--pid"
+            };
+            let val = take_opt_value(args, &mut idx, flag)?;
+            if pid.is_some() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "--pid is given more than once",
+                ));
+            }
+            pid = Some(parse_pid_value(&val)?);
+        } else if allow_force && arg == "--force" {
+            force = true;
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for {label}"),
+            ));
+        } else if device.is_none() {
+            device = Some(crate::lease::validate_lease_device(arg)?);
+            idx += 1;
+        } else {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("unexpected positional argument \"{arg}\" for {label}"),
+            ));
+        }
+    }
+
+    let resolved_ttl = ttl_secs.unwrap_or(crate::lease::DEFAULT_LEASE_TTL_SECS);
+    if allow_force {
+        Ok(LeaseAction::Claim {
+            device,
+            ttl_secs: resolved_ttl,
+            holder,
+            pid,
+            force,
+        })
+    } else {
+        Ok(LeaseAction::Acquire {
+            device,
+            ttl_secs: resolved_ttl,
+            holder,
+            pid,
+        })
+    }
+}
+
+fn parse_lease_renew(args: &[String]) -> Result<LeaseAction, CliError> {
+    let mut device: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut ttl_secs: Option<u64> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--token" || arg.starts_with("--token=") {
+            let val = take_opt_value(args, &mut idx, "--token")?;
+            set_unique(&mut token, val, "--token")?;
+        } else if arg == "--ttl-secs"
+            || arg.starts_with("--ttl-secs=")
+            || arg == "--ttl"
+            || arg.starts_with("--ttl=")
+        {
+            let flag = if arg.starts_with("--ttl-secs") {
+                "--ttl-secs"
+            } else {
+                "--ttl"
+            };
+            let val = take_opt_value(args, &mut idx, flag)?;
+            if ttl_secs.is_some() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "--ttl-secs is given more than once",
+                ));
+            }
+            ttl_secs = Some(parse_ttl_secs_value(&val)?);
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for lease renew"),
+            ));
+        } else if device.is_none() {
+            device = Some(crate::lease::validate_lease_device(arg)?);
+            idx += 1;
+        } else {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("unexpected positional argument \"{arg}\" for lease renew"),
+            ));
+        }
+    }
+
+    Ok(LeaseAction::Renew {
+        device,
+        token,
+        ttl_secs,
+    })
+}
+
+fn parse_lease_release(args: &[String]) -> Result<LeaseAction, CliError> {
+    parse_lease_release_impl(args, "lease release")
+}
+
+fn parse_lease_release_impl(args: &[String], label: &str) -> Result<LeaseAction, CliError> {
+    let mut device: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut force = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--token" || arg.starts_with("--token=") {
+            let val = take_opt_value(args, &mut idx, "--token")?;
+            set_unique(&mut token, val, "--token")?;
+        } else if arg == "--force" {
+            force = true;
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for {label}"),
+            ));
+        } else if device.is_none() {
+            device = Some(crate::lease::validate_lease_device(arg)?);
+            idx += 1;
+        } else {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("unexpected positional argument \"{arg}\" for {label}"),
+            ));
+        }
+    }
+
+    Ok(LeaseAction::Release {
+        device,
+        token,
+        force,
+    })
+}
+
+fn parse_lease_status(args: &[String]) -> Result<LeaseAction, CliError> {
+    let mut device: Option<String> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for lease status"),
+            ));
+        } else if device.is_none() {
+            device = Some(crate::lease::validate_lease_device(arg)?);
+            idx += 1;
+        } else {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("unexpected positional argument \"{arg}\" for lease status"),
+            ));
+        }
+    }
+
+    Ok(LeaseAction::Status { device })
 }
 
 fn parse_doctor(args: &[String]) -> Result<Command, CliError> {
@@ -1561,25 +2758,41 @@ fn parse_doctor(args: &[String]) -> Result<Command, CliError> {
     let target = match args[0].trim().to_ascii_lowercase().as_str() {
         "ios" | "iphone" => DoctorTarget::Ios,
         "android" => DoctorTarget::Android,
+        "macos" | "mac" | "desktop" => DoctorTarget::MacOs,
         "cloud" => DoctorTarget::Cloud,
         other => {
             return Err(CliError::bad_request(
                 "bad_request",
-                format!("unknown doctor target \"{other}\": expected ios, android, or cloud"),
+                format!(
+                    "unknown doctor target \"{other}\": expected ios, android, macos, or cloud"
+                ),
             ));
         }
     };
     Ok(Command::Doctor(target))
 }
 
+type ParsedSnapshotFlags = (
+    bool,
+    SnapshotReadMode,
+    Option<SnapshotScreenshotSpec>,
+    Option<SnapshotSomSpec>,
+    bool,
+);
+
+#[allow(clippy::too_many_lines)]
 fn parse_snapshot_or_read(
     args: &[String],
     verb: &str,
-) -> Result<(bool, Option<SnapshotScreenshotSpec>, bool), CliError> {
+    cloud: bool,
+) -> Result<ParsedSnapshotFlags, CliError> {
     let mut interactive = false;
+    let mut read_explicit: Option<SnapshotReadMode> = None;
     let mut diff = false;
     let mut screenshot_seen = false;
     let mut screenshot_path: Option<String> = None;
+    let mut som_seen = false;
+    let mut som_out: Option<String> = None;
     let mut base64 = false;
     let mut idx = 0usize;
 
@@ -1597,6 +2810,22 @@ fn parse_snapshot_or_read(
         } else if arg == "-i" || arg == "--interactive" {
             interactive = true;
             idx += 1;
+        } else if arg == "--read" || arg.starts_with("--read=") {
+            if read_explicit.is_some() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    "--read is given more than once",
+                ));
+            }
+            let val = take_opt_value(args, &mut idx, "--read")?;
+            read_explicit = Some(SnapshotReadMode::parse(&val)?);
+        } else if arg == "--som" {
+            som_seen = true;
+            idx += 1;
+        } else if arg == "--som-out" || arg.starts_with("--som-out=") {
+            let val = take_opt_value(args, &mut idx, "--som-out")?;
+            set_unique(&mut som_out, val, "--som-out")?;
+            som_seen = true;
         } else if arg == "--base64" {
             base64 = true;
             idx += 1;
@@ -1640,34 +2869,65 @@ fn parse_snapshot_or_read(
         }
     }
 
-    if base64 && !screenshot_seen {
+    if base64 && !screenshot_seen && !som_seen {
         return Err(CliError::bad_request(
             "bad_request",
-            format!("--base64 requires --screenshot on {verb}"),
+            format!("--base64 requires --screenshot or --som on {verb}"),
         ));
     }
 
+    if cloud && som_seen {
+        return Err(CliError::bad_request(
+            "unsupported_cloud_option",
+            "--som is not supported with --cloud because Cloud state and screenshot requests are separate captures and cannot guarantee atomic frame alignment; use local `phone snapshot --som` or a single-frame capture",
+        ));
+    }
+    if let Some(explicit_mode) = read_explicit {
+        if cloud {
+            return Err(CliError::bad_request(
+                "unsupported_cloud_option",
+                format!(
+                    "--read {} is not supported with --cloud because Cloud direct state does not apply local read modes; omit --read on --cloud",
+                    explicit_mode.as_str()
+                ),
+            ));
+        }
+    }
+
+    let read = read_explicit.unwrap_or(if som_seen {
+        SnapshotReadMode::Hybrid
+    } else {
+        SnapshotReadMode::Tree
+    });
     let screenshot = screenshot_seen.then_some(SnapshotScreenshotSpec {
         path: screenshot_path,
         base64,
     });
-    Ok((interactive, screenshot, diff))
+    let som = som_seen.then_some(SnapshotSomSpec {
+        out_path: som_out,
+        base64,
+    });
+    Ok((interactive, read, screenshot, som, diff))
 }
 
-fn parse_snapshot(args: &[String]) -> Result<Command, CliError> {
-    let (interactive, screenshot, diff) = parse_snapshot_or_read(args, "snapshot")?;
+fn parse_snapshot(args: &[String], cloud: bool) -> Result<Command, CliError> {
+    let (interactive, read, screenshot, som, diff) = parse_snapshot_or_read(args, "snapshot", cloud)?;
     Ok(Command::Snapshot {
         interactive,
+        read,
         screenshot,
+        som,
         diff,
     })
 }
 
-fn parse_read(args: &[String]) -> Result<Command, CliError> {
-    let (interactive, screenshot, _diff) = parse_snapshot_or_read(args, "read")?;
+fn parse_read(args: &[String], cloud: bool) -> Result<Command, CliError> {
+    let (interactive, read, screenshot, som, _diff) = parse_snapshot_or_read(args, "read", cloud)?;
     Ok(Command::Read {
         interactive,
+        read,
         screenshot,
+        som,
     })
 }
 
@@ -1854,15 +3114,123 @@ fn parse_logcat(args: &[String]) -> Result<LogcatSpec, CliError> {
     }
     Ok(LogcatSpec { tail, grep })
 }
+fn parse_setup(args: &[String]) -> Result<VisionAction, CliError> {
+    let Some(first) = args.first() else {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "setup requires a target subcommand (e.g. `phone setup vision [--status] [--dry-run]`)",
+        ));
+    };
+    match first.trim().to_ascii_lowercase().as_str() {
+        "vision" => parse_vision_setup_flags(&args[1..], true),
+        other => Err(CliError::bad_request(
+            "bad_request",
+            format!("unknown setup target \"{other}\": expected vision"),
+        )),
+    }
+}
+
+fn parse_vision(args: &[String]) -> Result<VisionAction, CliError> {
+    let Some(first) = args.first() else {
+        return Ok(VisionAction::Status { dir: None });
+    };
+    match first.trim().to_ascii_lowercase().as_str() {
+        "setup" => parse_vision_setup_flags(&args[1..], true),
+        "status" => parse_vision_status_flags(&args[1..]),
+        other => Err(CliError::bad_request(
+            "bad_request",
+            format!("unknown vision subcommand \"{other}\": expected setup or status"),
+        )),
+    }
+}
+
+fn parse_vision_status_flags(args: &[String]) -> Result<VisionAction, CliError> {
+    let mut dir: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--dir" || arg.starts_with("--dir=") {
+            let val = take_opt_value(args, &mut idx, "--dir")?;
+            set_unique(&mut dir, val, "--dir")?;
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for vision status"),
+            ));
+        } else {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("unexpected argument \"{arg}\" for vision status"),
+            ));
+        }
+    }
+    Ok(VisionAction::Status { dir })
+}
+
+fn parse_vision_setup_flags(
+    args: &[String],
+    allow_status_flag: bool,
+) -> Result<VisionAction, CliError> {
+    let mut model: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut status = false;
+    let mut dry_run = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--model" || arg.starts_with("--model=") {
+            let val = take_opt_value(args, &mut idx, "--model")?;
+            set_unique(&mut model, val, "--model")?;
+        } else if arg == "--dir" || arg.starts_with("--dir=") {
+            let val = take_opt_value(args, &mut idx, "--dir")?;
+            set_unique(&mut dir, val, "--dir")?;
+        } else if arg == "--status" && allow_status_flag {
+            status = true;
+            idx += 1;
+        } else if arg == "--dry-run" {
+            dry_run = true;
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for setup vision"),
+            ));
+        } else {
+            return Err(CliError::bad_request(
+                "bad_request",
+                format!("unexpected argument \"{arg}\" for setup vision"),
+            ));
+        }
+    }
+
+    if status && (dry_run || model.is_some()) {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "--status cannot be combined with --dry-run or --model",
+        ));
+    }
+
+    Ok(VisionAction::Setup {
+        model,
+        dir,
+        status,
+        dry_run,
+    })
+}
+
+const DEFAULT_LONG_TAP_MS: u32 = 600;
 
 #[allow(clippy::too_many_lines)]
-fn parse_tap(args: &[String]) -> Result<TapSpec, CliError> {
+fn parse_tap_command(args: &[String], force_long: bool) -> Result<Command, CliError> {
     let mut text: Option<String> = None;
     let mut desc: Option<String> = None;
     let mut res: Option<String> = None;
     let mut index: Option<usize> = None;
     let mut seq: Option<u64> = None;
     let mut ref_flag: Option<String> = None;
+    let mut long_flag = force_long;
+    let mut duration_ms: Option<u32> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut idx = 0usize;
 
@@ -1872,7 +3240,33 @@ fn parse_tap(args: &[String]) -> Result<TapSpec, CliError> {
             positionals.extend(args[idx + 1..].iter().cloned());
             break;
         }
-        if arg == "--text" || arg.starts_with("--text=") {
+        if arg == "--long" {
+            long_flag = true;
+            idx += 1;
+        } else if arg == "--ms"
+            || arg.starts_with("--ms=")
+            || arg == "--duration-ms"
+            || arg.starts_with("--duration-ms=")
+        {
+            let flag = if arg.starts_with("--duration-ms") {
+                "--duration-ms"
+            } else {
+                "--ms"
+            };
+            let val = take_opt_value(args, &mut idx, flag)?;
+            let parsed = val
+                .parse::<u32>()
+                .ok()
+                .filter(|&ms| (50..=10_000).contains(&ms))
+                .ok_or_else(|| {
+                    CliError::bad_request(
+                        "bad_request",
+                        format!("{flag} must be an integer between 50 and 10000"),
+                    )
+                })?;
+            duration_ms = Some(parsed);
+            long_flag = true;
+        } else if arg == "--text" || arg.starts_with("--text=") {
             let val = take_opt_value(args, &mut idx, "--text")?;
             set_unique(&mut text, val, "--text")?;
         } else if arg == "--desc" || arg.starts_with("--desc=") {
@@ -1907,6 +3301,17 @@ fn parse_tap(args: &[String]) -> Result<TapSpec, CliError> {
         }
     }
 
+    let wrap = |target: Target| {
+        if long_flag {
+            Command::LongTap(LongTapSpec {
+                target,
+                duration_ms: duration_ms.unwrap_or(DEFAULT_LONG_TAP_MS),
+            })
+        } else {
+            Command::Tap(TapSpec { target })
+        }
+    };
+
     let selector_count =
         usize::from(text.is_some()) + usize::from(desc.is_some()) + usize::from(res.is_some());
     if selector_count > 1 {
@@ -1933,9 +3338,7 @@ fn parse_tap(args: &[String]) -> Result<TapSpec, CliError> {
         if let Some(i) = index {
             sel = sel.with_index(i);
         }
-        return Ok(TapSpec {
-            target: Target::Selector(sel),
-        });
+        return Ok(wrap(Target::Selector(sel)));
     }
 
     if index.is_some() {
@@ -1953,18 +3356,14 @@ fn parse_tap(args: &[String]) -> Result<TapSpec, CliError> {
             ));
         }
         validate_ref_syntax(&r, seq)?;
-        return Ok(TapSpec {
-            target: Target::Ref { r#ref: r, seq },
-        });
+        return Ok(wrap(Target::Ref { r#ref: r, seq }));
     }
 
     match positionals.len() {
         1 => {
             let r = positionals.remove(0);
             validate_ref_syntax(&r, seq)?;
-            Ok(TapSpec {
-                target: Target::Ref { r#ref: r, seq },
-            })
+            Ok(wrap(Target::Ref { r#ref: r, seq }))
         }
         2 => {
             if seq.is_some() {
@@ -1975,9 +3374,7 @@ fn parse_tap(args: &[String]) -> Result<TapSpec, CliError> {
             }
             let x = parse_coord(&positionals[0], "x")?;
             let y = parse_coord(&positionals[1], "y")?;
-            Ok(TapSpec {
-                target: Target::Coords(Point { x, y }),
-            })
+            Ok(wrap(Target::Coords(Point { x, y })))
         }
         _ => Err(CliError::bad_request(
             "bad_request",
@@ -2265,11 +3662,19 @@ pub fn normalize_press_key_name(raw: &str) -> Result<String, CliError> {
         "volume-up" | "volume_up" | "vol-up" | "volup" => "volume-up",
         "volume-down" | "volume_down" | "vol-down" | "voldown" => "volume-down",
         "power" | "lock" => "power",
+        "space" => "space",
+        "end" => "end",
+        "pageup" | "page-up" | "page_up" => "pageup",
+        "pagedown" | "page-down" | "page_down" => "pagedown",
+        "forward_delete" | "forwarddelete" => "forward_delete",
         other => {
+            if let Ok(chord) = crate::macos::parse_macos_key_chord(other) {
+                return Ok(chord.canonical_string());
+            }
             return Err(CliError::bad_request(
                 "bad_request",
                 format!(
-                    "unsupported key \"{other}\": expected core keys (home, back, enter, backspace, tab, escape, up, down, left, right, recent, search, volume-up, volume-down, power), TV/D-pad keys (dpad_up, dpad_down, dpad_left, dpad_right, dpad_center, select, ok, menu, play_pause, media_play, media_pause, media_next, media_prev, rewind, fast_forward, channel_up, channel_down, mute, captions, guide, info), or watch keys (stem_primary, crown, watch_button, stem_1, stem_2, stem_3, sleep, wakeup)"
+                    "unsupported key \"{other}\": expected core keys (home, back, enter, backspace, tab, escape, up, down, left, right, recent, search, volume-up, volume-down, power), desktop keys/chords (space, end, pageup, pagedown, f1..f12, cmd+c, cmd+shift+p, ...), TV/D-pad keys (dpad_up, dpad_down, dpad_left, dpad_right, dpad_center, select, ok, menu, play_pause, media_play, media_pause, media_next, media_prev, rewind, fast_forward, channel_up, channel_down, mute, captions, guide, info), or watch keys (stem_primary, crown, watch_button, stem_1, stem_2, stem_3, sleep, wakeup)"
                 ),
             ));
         }
@@ -3681,6 +5086,199 @@ fn parse_skill(args: &[String]) -> Result<SkillAction, CliError> {
         other => Err(CliError::bad_request(
             "bad_request",
             format!("unknown skill subcommand \"{other}\": expected show or install"),
+        )),
+    }
+}
+
+fn parse_android(args: &[String]) -> Result<AndroidAction, CliError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "android requires a subcommand: pair <host:port> <code>",
+        ));
+    };
+    if !sub.eq_ignore_ascii_case("pair") {
+        return Err(CliError::bad_request(
+            "bad_request",
+            format!("unknown android subcommand \"{sub}\": expected pair"),
+        ));
+    }
+    let tail = &args[1..];
+    let mut code_env: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < tail.len() {
+        let arg = tail[idx].as_str();
+        if arg == "--" {
+            positionals.extend(tail[idx + 1..].iter().cloned());
+            break;
+        }
+        if arg == "--code-env" || arg.starts_with("--code-env=") {
+            let val = take_opt_value(tail, &mut idx, "--code-env")?;
+            crate::mcp::validate_env_var_name(&val)?;
+            set_unique(&mut code_env, val, "--code-env")?;
+        } else if arg.starts_with('-') {
+            return Err(CliError::bad_request(
+                "unsupported_option",
+                format!("unknown option \"{arg}\" for android pair"),
+            ));
+        } else {
+            positionals.push(tail[idx].clone());
+            idx += 1;
+        }
+    }
+
+    let Some(host_port_raw) = positionals.first() else {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "android pair requires <host:port> <code> (or --code-env <ENV_VAR>)",
+        ));
+    };
+    let host_port = host_port_raw.trim().to_string();
+    if !crate::direct_adb::is_wireless_adb_target(&host_port) {
+        return Err(CliError::bad_request(
+            "bad_request",
+            format!(
+                "invalid Wireless ADB pairing address \"{host_port}\": expected host:port (for example 192.168.1.42:37123)"
+            ),
+        ));
+    }
+
+    let code = if let Some(env_name) = code_env {
+        if positionals.len() > 1 {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "cannot pass both a positional pairing code and --code-env",
+            ));
+        }
+        std::env::var(&env_name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                CliError::bad_request(
+                    "bad_request",
+                    format!("environment variable {env_name} is unset or empty"),
+                )
+            })?
+    } else if let Some(raw_code) = positionals.get(1) {
+        if positionals.len() > 2 {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "unexpected extra arguments for android pair",
+            ));
+        }
+        raw_code.trim().to_string()
+    } else if let Ok(env_code) = std::env::var("PHONE_CLI_PAIRING_CODE") {
+        env_code.trim().to_string()
+    } else {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "android pair requires a pairing code (<host:port> <code>, --code-env <ENV_VAR>, or PHONE_CLI_PAIRING_CODE)",
+        ));
+    };
+
+    if code.is_empty() || code.chars().any(char::is_control) {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "pairing code must be non-empty without control characters",
+        ));
+    }
+
+    Ok(AndroidAction::Pair { host_port, code })
+}
+
+fn parse_daemon(args: &[String]) -> Result<DaemonAction, CliError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "daemon requires a subcommand: start, stop, or status",
+        ));
+    };
+    let tail = &args[1..];
+    match sub {
+        "start" | "__serve" => {
+            let is_serve = sub == "__serve";
+            let mut idle_secs: Option<u64> = None;
+            let mut foreground = false;
+            let mut idx = 0usize;
+            while idx < tail.len() {
+                let arg = tail[idx].as_str();
+                if arg == "--idle-secs" || arg.starts_with("--idle-secs=") {
+                    let raw = take_opt_value(tail, &mut idx, "--idle-secs")?;
+                    if idle_secs.is_some() {
+                        return Err(CliError::bad_request(
+                            "bad_request",
+                            "--idle-secs is given more than once",
+                        ));
+                    }
+                    let parsed = raw.trim().parse::<u64>().map_err(|_| {
+                        CliError::bad_request(
+                            "bad_request",
+                            format!(
+                                "invalid --idle-secs \"{raw}\": expected integer in 0..={}",
+                                crate::daemon::MAX_DAEMON_IDLE_SECS
+                            ),
+                        )
+                    })?;
+                    if parsed > crate::daemon::MAX_DAEMON_IDLE_SECS {
+                        return Err(CliError::bad_request(
+                            "bad_request",
+                            format!(
+                                "--idle-secs {parsed} exceeds maximum of {}",
+                                crate::daemon::MAX_DAEMON_IDLE_SECS
+                            ),
+                        ));
+                    }
+                    idle_secs = Some(parsed);
+                } else if arg == "--foreground" && !is_serve {
+                    foreground = true;
+                    idx += 1;
+                } else if arg.starts_with('-') {
+                    return Err(CliError::bad_request(
+                        "unsupported_option",
+                        format!("unknown option \"{arg}\" for daemon {sub}"),
+                    ));
+                } else {
+                    return Err(CliError::bad_request(
+                        "bad_request",
+                        format!("unexpected argument \"{arg}\" for daemon {sub}"),
+                    ));
+                }
+            }
+            let resolved_idle = idle_secs.unwrap_or(crate::daemon::DEFAULT_DAEMON_IDLE_SECS);
+            if is_serve {
+                Ok(DaemonAction::Serve {
+                    idle_secs: resolved_idle,
+                })
+            } else {
+                Ok(DaemonAction::Start {
+                    idle_secs: resolved_idle,
+                    foreground,
+                })
+            }
+        }
+        "stop" => {
+            if let Some(extra) = tail.first() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    format!("unexpected argument \"{extra}\" for daemon stop"),
+                ));
+            }
+            Ok(DaemonAction::Stop)
+        }
+        "status" => {
+            if let Some(extra) = tail.first() {
+                return Err(CliError::bad_request(
+                    "bad_request",
+                    format!("unexpected argument \"{extra}\" for daemon status"),
+                ));
+            }
+            Ok(DaemonAction::Status)
+        }
+        other => Err(CliError::bad_request(
+            "bad_request",
+            format!("unknown daemon subcommand \"{other}\": expected start, stop, or status"),
         )),
     }
 }

@@ -1,0 +1,2235 @@
+namespace phone_cli_blood
+
+/// Environment variable overriding the scanned vphone machines directory.
+pub const VPHONE_MACHINES_DIR_ENV: str = "VPHONE_MACHINES_DIR"
+
+/// Environment variable specifying an explicit local vphone.sock path.
+pub const VPHONE_SOCK_ENV: str = "VPHONE_SOCK"
+
+priv const VPHONE_CONNECT_PING_TIMEOUT_MS: u64 = 300
+priv const VPHONE_DISCOVERY_RPC_TIMEOUT_MS: u64 = 2_000
+priv const VPHONE_ACTION_RPC_TIMEOUT_MS: u64 = 10_000
+priv const VPHONE_SCREENSHOT_RPC_TIMEOUT_MS: u64 = 15_000
+priv const VPHONE_MAX_JSON_LINE_BYTES: u64 = 33_554_432
+priv const VPHONE_MAX_UI_TREE_ELEMENTS: u64 = 200
+
+/// Wire protocol spoken by a local vphone.sock daemon (`vphone-cli` 3.x / 3.5.1 or `vphone-blood`).
+@derive(Copy, Eq, Show)
+pub enum VphoneProtocol {
+    /// vphone-cli 3.x (verified through 3.5.1) newline-delimited `{"t":"ping"}` / `{"t":"rpc","method":...,"params":...}`.
+    Vphone3x,
+    /// vphone-blood (3.5.1 ABI) newline-delimited JSON-RPC 2.0 `{"jsonrpc":"2.0","id":1,"method":...,"params":...}`.
+    VphoneBloodJsonRpc,
+}
+
+/// Returns the lowercase protocol label for diagnostics.
+pub fn VphoneProtocol.as_str(p: VphoneProtocol) -> str {
+    match p {
+        VphoneProtocol.Vphone3x => "vphone-3x",
+        VphoneProtocol.VphoneBloodJsonRpc => "vphone-blood",
+    }
+}
+
+/// Discovered local vphone virtual Apple device metadata.
+@derive(Eq)
+pub struct VphoneDeviceInfo {
+    pub id: str,
+    pub vm_name: Option<str> = .None,
+    pub udid: Option<str> = .None,
+    pub name: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub device_type: Option<str> = .None,
+    pub ios_version: Option<str> = .None,
+    pub sock_path: str,
+    pub protocol: VphoneProtocol = VphoneProtocol.Vphone3x,
+    pub form_factor: Option<FormFactor> = .None,
+    pub device_os: Option<DeviceOs> = .None,
+}
+
+/// Mapped vphone press action distinguishing hardware buttons, keyboard keys, and USB HID usages.
+@derive(Eq, Show)
+pub enum VphonePressAction {
+    Button { name: str },
+    Key { name: str },
+    Hid { page: u16, usage: u16 },
+}
+
+/// Returns true when name is a safe single-segment vphone machine directory name.
+pub fn is_valid_vphone_machine_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 128 || name == "." || name == ".." || name.starts_with(".") {
+        return false
+    }
+    if name.trim().is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Infers a valid machine directory name from a `<dir>/<vm-name>/vphone.sock` path.
+pub fn infer_vphone_vm_name(sock_path: str) -> Option<str> {
+    let norm = std.path.normalize(sock_path)
+    let parent_opt: Option<str> = try { .Some(std.path.parent(norm)?) } catch { NotFound { .. } => .None }
+    let .Some(parent) = parent_opt else { return .None }
+    let slash_opt: Option<u64> = try { .Some(parent.rfind("/")?) } catch { NotFound { .. } => .None }
+    let base = if slash_opt is .Some(s) {
+        parent[s + 1..parent.len()].clone()
+    } else {
+        parent
+    }
+    if is_valid_vphone_machine_name(base) {
+        .Some(base)
+    } else {
+        .None
+    }
+}
+
+/// Validates a local Unix domain socket path for vphone.sock, refusing symlinks and non-socket files.
+pub fn validate_vphone_socket_path(raw: str) -> str needs { std.sys.Fs } fails { TransportError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail TransportError { message: "vphone socket path must not be empty" }
+    }
+    if contains_nul_byte(trimmed) {
+        fail TransportError { message: "vphone socket path must not contain NUL bytes" }
+    }
+    if std.os.windows() {
+        fail TransportError { message: "Unix domain sockets (--vphone-sock) are only supported on macOS and Linux" }
+    }
+    let norm = std.path.normalize(trimmed)
+    check_path_no_symlinks(norm) catch {
+        SessionError { message, .. } => fail TransportError { message },
+    }
+    let st = std.sys.Fs.lstat(norm) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail TransportError { message: "vphone socket not found at \"$norm\"" }
+            }
+            fail TransportError { message: "failed to inspect vphone socket \"$norm\": ${kind.message()}" }
+        }
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        fail TransportError { message: "refusing symbolic link for vphone socket: \"$norm\"" }
+    }
+    if st.kind != std.sys.FileKind.Other {
+        fail TransportError { message: "vphone socket path \"$norm\" is not a Unix domain socket" }
+    }
+    // INVARIANT: POSIX S_IFMT = 0o170000, S_IFSOCK = 0o140000.
+    if st.mode != 0u16 && (st.mode & 0o170000u16) != 0o140000u16 {
+        fail TransportError { message: "vphone socket path \"$norm\" is not a Unix domain socket" }
+    }
+    let canonical = std.sys.Fs.resolve(norm) catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "failed to canonicalize vphone socket \"$norm\": ${kind.message()}" }
+        }
+    }
+    let st_canon = std.sys.Fs.lstat(canonical) catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "failed to inspect canonical vphone socket \"$canonical\": ${kind.message()}" }
+        }
+    }
+    if st_canon.kind == std.sys.FileKind.Symlink {
+        fail TransportError { message: "refusing symbolic link for vphone socket: \"$canonical\"" }
+    }
+    if st_canon.kind != std.sys.FileKind.Other
+        || (st_canon.mode != 0u16 && (st_canon.mode & 0o170000u16) != 0o140000u16) {
+        fail TransportError { message: "vphone socket path \"$canonical\" is not a Unix domain socket" }
+    }
+    canonical
+}
+
+priv fn unix_send_all_timeout(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ms: u64,
+    label: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    if data.len() == 0 {
+        return
+    }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "$label poller open failed: ${kind.message()}" }
+        }
+    }
+    std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(std.sys.InterestFlag.Writable),
+    ) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            fail TransportError { message: "$label poller register failed: ${kind.message()}" }
+        }
+    }
+
+    let timer = std.time.Timer.start()
+    let deadline_ns = timeout_ms * 1_000_000
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let err_msg: Option<str> = .None
+    let sent = false
+
+    while !sent {
+        let elapsed_ns = timer.elapsed_ns()
+        if elapsed_ns >= deadline_ns {
+            err_msg = .Some("$label write timed out after ${timeout_ms}ms")
+            break
+        }
+        let rem_ns = deadline_ns - elapsed_ns
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            std.sys.IoError { kind, .. } => {
+                err_msg = .Some("$label write poll failed: ${kind.message()}")
+                break
+            }
+        }
+        if ready == 0 {
+            if poller.was_interrupted() {
+                continue
+            }
+            err_msg = .Some("$label write timed out after ${timeout_ms}ms")
+            break
+        }
+        let send_res: Result<(), std.sys.IoKind> = try {
+            std.sys.Net.send(fd, data)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match send_res {
+            .Ok(_) => { sent = true }
+            .Err(kind) => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    continue
+                }
+                err_msg = .Some("$label send failed: ${kind.message()}")
+                break
+            }
+        }
+    }
+
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    if err_msg is .Some(msg) {
+        fail TransportError { message: msg }
+    }
+}
+
+priv fn find_newline_from(buf: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i < buf.len() {
+        if buf[i] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reads one newline-delimited response line from a Unix socket with bounded timeout and byte cap.
+priv fn unix_read_line_timeout(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    timeout_ms: u64,
+    label: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "$label poller open failed: ${kind.message()}" }
+        }
+    }
+    std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    ) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            fail TransportError { message: "$label poller register failed: ${kind.message()}" }
+        }
+    }
+
+    let timer = std.time.Timer.start()
+    let deadline_ns = timeout_ms * 1_000_000
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let err_msg: Option<str> = .None
+    let line_end: Option<u64> = .None
+
+    while line_end.is_none() {
+        if out.len() > max_bytes {
+            err_msg = .Some("$label response exceeded $max_bytes byte safety limit")
+            break
+        }
+        let elapsed_ns = timer.elapsed_ns()
+        if elapsed_ns >= deadline_ns {
+            err_msg = .Some("$label timed out after ${timeout_ms}ms")
+            break
+        }
+        let rem_ns = deadline_ns - elapsed_ns
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            std.sys.IoError { kind, .. } => {
+                err_msg = .Some("$label poll failed: ${kind.message()}")
+                break
+            }
+        }
+        if ready == 0 {
+            if poller.was_interrupted() {
+                continue
+            }
+            err_msg = .Some("$label timed out after ${timeout_ms}ms")
+            break
+        }
+        let prev_len = out.len()
+        let remain_cap = (max_bytes + 1) - prev_len
+        let chunk_max = std.num.min(remain_cap, 65_536u64)
+        let got_res: Result<u64, std.sys.IoKind> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut out, chunk_max)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match got_res {
+            .Ok(got) => {
+                if got == 0 {
+                    if out.len() == 0 {
+                        err_msg = .Some("$label closed without responding")
+                    } else {
+                        line_end = .Some(out.len())
+                    }
+                    break
+                }
+                if find_newline_from(out.view_of(), prev_len) is .Some(nl) {
+                    line_end = .Some(nl)
+                    break
+                }
+            }
+            .Err(kind) => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    continue
+                }
+                err_msg = .Some("$label recv failed: ${kind.message()}")
+                break
+            }
+        }
+    }
+
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    if err_msg is .Some(msg) {
+        fail TransportError { message: msg }
+    }
+    let end_pos = line_end ?? out.len()
+    if end_pos > max_bytes {
+        fail TransportError { message: "$label response exceeded $max_bytes byte safety limit" }
+    }
+    let view = out.view_of()
+    let slice_bytes = std.bytes.Bytes.with_capacity(end_pos)
+    let i: u64 = 0
+    while i < end_pos {
+        slice_bytes.push_byte(view[i])
+        i += 1
+    }
+    let text = slice_bytes.to_str() catch {
+        std.Malformed { .. } => fail TransportError { message: "$label returned non-UTF-8 response" },
+    }
+    text.trim()
+}
+
+/// Connects to an AF_UNIX socket under a bounded deadline, retrying transient WouldBlock/Interrupted
+/// errors until timeout_ms and switching the connected fd to non-blocking mode for timed I/O.
+pub fn vphone_unix_connect_timeout(
+    sock_path: str,
+    timeout_ms: u64,
+    label: str,
+) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { TransportError } {
+    let timer = std.time.Timer.start()
+    let deadline_ns = timeout_ms * 1_000_000
+    let retry_sleep_ns: u64 = 5_000_000
+
+    while true {
+        if timer.elapsed_ns() >= deadline_ns {
+            fail TransportError {
+                message: "connecting to vphone socket $sock_path ($label) timed out after ${timeout_ms}ms",
+            }
+        }
+        let conn_res: Result<std.os.Fd, std.sys.IoKind> = try {
+            .Ok(std.sys.Unix.connect(sock_path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match move conn_res {
+            .Ok(fd) => {
+                if timer.elapsed_ns() >= deadline_ns {
+                    std.sys.Net.close_quiet(move fd)
+                    fail TransportError {
+                        message: "connecting to vphone socket $sock_path ($label) timed out after ${timeout_ms}ms",
+                    }
+                }
+                std.sys.Net.set_nonblocking(fd, true) catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail TransportError {
+                            message: "failed to set vphone socket non-blocking ($label): ${kind.message()}",
+                        }
+                    }
+                }
+                return move fd
+            }
+            .Err(kind) => {
+                if kind == std.sys.IoKind.WouldBlock || kind.is_interrupted() {
+                    let elapsed_now = timer.elapsed_ns()
+                    if elapsed_now >= deadline_ns {
+                        fail TransportError {
+                            message: "connecting to vphone socket $sock_path ($label) timed out after ${timeout_ms}ms",
+                        }
+                    }
+                    let wait_ns = std.num.min(retry_sleep_ns, deadline_ns - elapsed_now)
+                    std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
+                    continue
+                }
+                fail TransportError {
+                    message: "failed to connect to vphone socket $sock_path: ${kind.message()}",
+                }
+            }
+        }
+    }
+    fail TransportError {
+        message: "connecting to vphone socket $sock_path ($label) timed out after ${timeout_ms}ms",
+    }
+}
+
+/// Sends one newline-delimited JSON line over an AF_UNIX vphone.sock and parses the JSON response.
+pub fn vphone_unix_json_roundtrip(
+    sock_path: str,
+    req_json: str,
+    timeout_ms: u64,
+    label: str,
+) -> std.json.Value needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let timer = std.time.Timer.start()
+    let total_ns = timeout_ms * 1_000_000
+    let fd = vphone_unix_connect_timeout(sock_path, timeout_ms, label)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let rem_send_ms = if timer.elapsed_ns() >= total_ns {
+        fail TransportError { message: "$label timed out after ${timeout_ms}ms" }
+    } else {
+        std.num.max(1u64, (total_ns - timer.elapsed_ns() + 999_999) / 1_000_000)
+    }
+    let line_bytes = std.bytes.Bytes.with_capacity(req_json.len() + 1)
+    line_bytes.push_str(req_json)
+    line_bytes.push_byte('\n')
+    unix_send_all_timeout(fd, line_bytes.view_of(), rem_send_ms, label)?
+
+    let rem_read_ms = if timer.elapsed_ns() >= total_ns {
+        fail TransportError { message: "$label timed out after ${timeout_ms}ms" }
+    } else {
+        std.num.max(1u64, (total_ns - timer.elapsed_ns() + 999_999) / 1_000_000)
+    }
+    let resp_line = unix_read_line_timeout(fd, VPHONE_MAX_JSON_LINE_BYTES, rem_read_ms, label)?
+    if resp_line.is_empty() {
+        fail TransportError { message: "$label returned empty response" }
+    }
+    std.json.Value.parse(resp_line) catch {
+        std.json.Bad { .. } => fail TransportError { message: "invalid JSON response from vphone socket ($label)" },
+    }
+}
+
+priv fn vphone_nonempty_str(val: std.json.Value) -> Option<str> {
+    if val.as_str() is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn vphone_first_str(obj: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if obj.get_view(k) is .Some(v) {
+            if vphone_nonempty_str(v.to_owned()) is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn vphone_value_to_i64(val: std.json.Value) -> Option<i64> {
+    if val.as_i64() is .Some(i) {
+        return .Some(i)
+    }
+    if val.as_u64() is .Some(u) {
+        if u <= 9_223_372_036_854_775_807u64 {
+            return .Some(u.to_i64())
+        }
+        return .None
+    }
+    if val.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) {
+            return .Some(std.f64.round(f).to_i64())
+        }
+    }
+    .None
+}
+
+priv fn vphone_value_to_nonempty_str(val: std.json.Value) -> Option<str> {
+    if val.as_str() is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+        return .None
+    }
+    if val.as_bool() is .Some(b) {
+        return .Some(if b { "true" } else { "false" })
+    }
+    if val.as_i64() is .Some(n) {
+        return .Some("$n")
+    }
+    if val.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) {
+            return .Some(format_js_number(f))
+        }
+    }
+    .None
+}
+
+/// One guest application entry returned by `apps.list` over vphone.sock.
+@derive(Eq)
+pub struct VphoneAppInfo {
+    pub bundle_id: str,
+    pub name: Option<str> = .None,
+    pub state: Option<str> = .None,
+}
+
+priv fn vphone_is_method_not_found(err_msg: str) -> bool {
+    let lower = std.text.ascii_lower_str(err_msg)
+    lower.contains("-32601") || lower.contains("unknown control method") || lower.contains("method not found")
+}
+
+priv fn vphone_extract_error_message(resp: std.json.Value) -> str {
+    if resp.get_view("error") is .Some(ev) {
+        if ev.as_str() is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() {
+                return t
+            }
+        }
+        if ev.is_object() {
+            let data_code_opt: Option<str> = if ev.get_view("data") is .Some(dv) {
+                if dv.is_object() {
+                    if dv.get_view("code") is .Some(dcv) {
+                        vphone_value_to_nonempty_str(dcv.to_owned())
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let code_opt: Option<str> = if data_code_opt.is_some() {
+                data_code_opt
+            } else if ev.get_view("code") is .Some(cv) {
+                vphone_value_to_nonempty_str(cv.to_owned())
+            } else {
+                .None
+            }
+            let msg_opt: Option<str> = if ev.get_view("message") is .Some(mv) {
+                vphone_nonempty_str(mv.to_owned())
+            } else if ev.get_view("error") is .Some(mv2) {
+                vphone_nonempty_str(mv2.to_owned())
+            } else {
+                .None
+            }
+            if code_opt is .Some(c) {
+                if msg_opt is .Some(m) {
+                    return "$c: $m"
+                }
+                return c
+            }
+            if msg_opt is .Some(m) {
+                return m
+            }
+            return "vphone RPC returned an error"
+        }
+    }
+    if resp.get_view("message") is .Some(mv) {
+        if vphone_nonempty_str(mv.to_owned()) is .Some(m) {
+            return m
+        }
+    }
+    "vphone RPC returned ok=false"
+}
+
+priv fn vphone_ensure_ok_envelope(resp: std.json.Value) fails { TransportError } {
+    if resp.get_view("ok") is .Some(okv) {
+        if okv.as_bool() == .Some(false) {
+            fail TransportError { message: vphone_extract_error_message(resp) }
+        }
+    }
+    let ok_is_true = if resp.get_view("ok") is .Some(okv2) {
+        okv2.as_bool() == .Some(true)
+    } else {
+        false
+    }
+    if !ok_is_true && resp.get_view("error").is_some() {
+        fail TransportError { message: vphone_extract_error_message(resp) }
+    }
+}
+
+priv fn vphone_unwrap_3x_rpc(resp: std.json.Value) -> std.json.Value fails { TransportError } {
+    vphone_ensure_ok_envelope(resp)?
+    if resp.get_view("result") is .Some(rv) {
+        return rv.to_owned()
+    }
+    if resp.get_view("data") is .Some(dv) {
+        return dv.to_owned()
+    }
+    resp.clone()
+}
+
+priv fn vphone_unwrap_jsonrpc(resp: std.json.Value) -> std.json.Value fails { TransportError } {
+    if resp.get_view("error") is .Some(ev) {
+        if !ev.is_null() {
+            fail TransportError { message: vphone_extract_error_message(resp) }
+        }
+    }
+    if resp.get_view("result") is .Some(rv) {
+        return rv.to_owned()
+    }
+    fail TransportError { message: "vphone JSON-RPC response missing result" }
+}
+
+/// Sends one vphone-cli 3.x RPC request (`{"t":"rpc","method":...,"params":...}`).
+pub fn vphone_3x_rpc(
+    sock_path: str,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> std.json.Value needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("t", "rpc")
+    w.field_str("method", method)
+    let _ = try {
+        w.field_raw("params", params_json)?
+        true
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("params")
+            w.begin_object()
+            w.end_object()
+            false
+        }
+    }
+    w.end_object()
+    let resp = vphone_unix_json_roundtrip(sock_path, w.finish(), timeout_ms, "vphone rpc $method")?
+    vphone_unwrap_3x_rpc(resp)?
+}
+
+/// Sends one vphone-blood JSON-RPC 2.0 request (`{"jsonrpc":"2.0","id":1,"method":...,"params":...}`).
+pub fn vphone_blood_jsonrpc(
+    sock_path: str,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> std.json.Value needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", 1)
+    w.field_str("method", method)
+    let _ = try {
+        w.field_raw("params", params_json)?
+        true
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("params")
+            w.begin_object()
+            w.end_object()
+            false
+        }
+    }
+    w.end_object()
+    let resp = vphone_unix_json_roundtrip(sock_path, w.finish(), timeout_ms, "vphone-blood $method")?
+    vphone_unwrap_jsonrpc(resp)?
+}
+
+priv fn parse_vphone_screen_size(val: std.json.Value) -> Option<ScreenSize> {
+    let target = if val.get_view("screen") is .Some(sv) {
+        sv.to_owned()
+    } else if val.get_view("display") is .Some(dv) {
+        dv.to_owned()
+    } else if val.get_view("bounds") is .Some(bv) {
+        bv.to_owned()
+    } else if val.get_view("size") is .Some(szv) {
+        szv.to_owned()
+    } else {
+        val
+    }
+    let w_val: Option<std.json.Value> = if target.get_view("coordWidth") is .Some(v) {
+        .Some(v.to_owned())
+    } else if target.get_view("points_width") is .Some(v) {
+        .Some(v.to_owned())
+    } else if target.get_view("logical_width") is .Some(v) {
+        .Some(v.to_owned())
+    } else if target.get_view("width") is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+    let h_val: Option<std.json.Value> = if target.get_view("coordHeight") is .Some(v) {
+        .Some(v.to_owned())
+    } else if target.get_view("points_height") is .Some(v) {
+        .Some(v.to_owned())
+    } else if target.get_view("logical_height") is .Some(v) {
+        .Some(v.to_owned())
+    } else if target.get_view("height") is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+    let .Some(wv) = w_val else { return .None }
+    let .Some(hv) = h_val else { return .None }
+    let .Some(wi) = vphone_value_to_i64(wv) else { return .None }
+    let .Some(hi) = vphone_value_to_i64(hv) else { return .None }
+    if wi > 0 && hi > 0 && wi <= 4_294_967_295 && hi <= 4_294_967_295 {
+        .Some(ScreenSize { width: wi.to_u32(), height: hi.to_u32() })
+    } else {
+        .None
+    }
+}
+
+/// Probes a validated vphone Unix socket, auto-detecting vphone 3.x vs vphone-blood JSON-RPC 2.0.
+pub fn probe_vphone_socket(
+    sock_path: str,
+    vm_name: Option<str>,
+) -> VphoneDeviceInfo needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let ping_resp = vphone_unix_json_roundtrip(
+        sock_path,
+        "{\"t\":\"ping\"}",
+        VPHONE_CONNECT_PING_TIMEOUT_MS,
+        "vphone ping",
+    )?
+
+    let is_jsonrpc_peer = if ping_resp.get_view("jsonrpc") is .Some(jv) {
+        jv.as_str() == .Some("2.0") && ping_resp.get_view("error").is_some()
+    } else {
+        false
+    }
+
+    if is_jsonrpc_peer {
+        let jping = vphone_blood_jsonrpc(sock_path, "ping", "{}", VPHONE_CONNECT_PING_TIMEOUT_MS)?
+        vphone_ensure_ok_envelope(jping)?
+
+        let name: Option<str> = .None
+        let udid: Option<str> = .None
+        let model: Option<str> = .None
+        let device_type: Option<str> = .None
+        let ios_version: Option<str> = .None
+
+        if (try vphone_blood_jsonrpc(sock_path, "status", "{}", VPHONE_DISCOVERY_RPC_TIMEOUT_MS)) is .Ok(st_val) {
+            if st_val.get_view("backend") is .Some(bv) {
+                if bv.as_str() == .Some("mock") {
+                    fail TransportError {
+                        message: "vphone-blood socket $sock_path is running the mock backend; start vphone-blood with a real hypervisor backend (macos-hv)",
+                    }
+                }
+            }
+            if st_val.get_view("running") is .Some(rv) {
+                if rv.as_bool() == .Some(false) {
+                    let st_lbl = vphone_first_str(st_val, ["state"]) ?? "stopped"
+                    fail TransportError {
+                        message: "vphone-blood session at $sock_path is not running (state: $st_lbl)",
+                    }
+                }
+            }
+            if st_val.get_view("state") is .Some(sv) {
+                if sv.as_str() == .Some("stopped") || sv.as_str() == .Some("idle") {
+                    let st_lbl = sv.as_str() ?? "stopped"
+                    fail TransportError {
+                        message: "vphone-blood session at $sock_path is not running (state: $st_lbl)",
+                    }
+                }
+            }
+            name = vphone_first_str(st_val, ["name", "vm_name", "vmName", "displayName"])
+            udid = vphone_first_str(st_val, ["udid", "ecid", "id"])
+            model = vphone_first_str(st_val, ["model", "productType", "hardwareModel", "backend"])
+            device_type = vphone_first_str(st_val, ["deviceType", "device_type", "formFactor", "os"])
+            ios_version = vphone_first_str(st_val, ["iosVersion", "osVersion", "os_version", "version"])
+            if st_val.get_view("config") is .Some(cfg) {
+                let cfg_owned = cfg.to_owned()
+                if name.is_none() {
+                    name = vphone_first_str(cfg_owned, ["name", "vmName", "vm_name"])
+                }
+                if udid.is_none() {
+                    udid = vphone_first_str(cfg_owned, ["ecid", "udid"])
+                }
+                if model.is_none() {
+                    model = vphone_first_str(cfg_owned, ["model", "board", "productType"])
+                }
+            }
+        }
+
+        let resolved_name = if name.is_some() { name } else { vm_name.clone() }
+        let resolved_model: Option<str> = if model.is_some() {
+            model
+        } else if device_type.is_some() {
+            device_type.clone()
+        } else {
+            .Some("vphone-blood")
+        }
+        let classified = classify_apple_device(
+            resolved_model,
+            device_type,
+            .None,
+            resolved_name,
+        )
+        let ff: Option<FormFactor> = if classified is .Some((f, _)) { .Some(f) } else { .Some(FormFactor.Phone) }
+        let dos: Option<DeviceOs> = if classified is .Some((_, o)) { .Some(o) } else { .Some(DeviceOs.Ios) }
+        let id = if vm_name is .Some(vm) {
+            "vphone:$vm"
+        } else if udid is .Some(u) {
+            u.clone()
+        } else {
+            "vphone:$sock_path"
+        }
+
+        return VphoneDeviceInfo {
+            id,
+            vm_name: vm_name.clone(),
+            udid,
+            name: resolved_name,
+            model: resolved_model,
+            device_type,
+            ios_version,
+            sock_path: sock_path.clone(),
+            protocol: VphoneProtocol.VphoneBloodJsonRpc,
+            form_factor: ff,
+            device_os: dos,
+        }
+    }
+
+    vphone_ensure_ok_envelope(ping_resp)?
+
+    let name: Option<str> = .None
+    let udid: Option<str> = .None
+    let model: Option<str> = .None
+    let device_type: Option<str> = .None
+    let ios_version: Option<str> = .None
+    let any_rpc_ok = false
+
+    if (try vphone_3x_rpc(sock_path, "device.info", "{}", VPHONE_DISCOVERY_RPC_TIMEOUT_MS)) is .Ok(info_val) {
+        any_rpc_ok = true
+        name = vphone_first_str(info_val, ["name", "device_name", "deviceName", "display_name", "displayName", "vm_name", "vmName"])
+        udid = vphone_first_str(info_val, ["udid", "ecid", "serial", "id"])
+        model = vphone_first_str(info_val, ["model", "product_type", "productType", "hardware_model", "hardwareModel", "device_model"])
+        device_type = vphone_first_str(info_val, ["device_type", "deviceType", "device_class", "deviceClass", "form_factor", "formFactor", "os"])
+        ios_version = vphone_first_str(info_val, ["os_version", "osVersion", "ios_version", "iosVersion", "product_version", "productVersion", "version"])
+    }
+
+    if udid.is_none() {
+        if (try vphone_3x_rpc(sock_path, "udid.get", "{}", VPHONE_DISCOVERY_RPC_TIMEOUT_MS)) is .Ok(uval) {
+            any_rpc_ok = true
+            udid = if vphone_nonempty_str(uval) is .Some(s) {
+                .Some(s)
+            } else {
+                vphone_first_str(uval, ["udid", "id", "value"])
+            }
+        }
+    }
+
+    if !any_rpc_ok {
+        let _ = vphone_3x_rpc(sock_path, "device.screen", "{}", VPHONE_DISCOVERY_RPC_TIMEOUT_MS) catch {
+            TransportError { message } => fail TransportError {
+                message: "vphone guest is not ready (device.info, udid.get, and device.screen all failed): $message",
+            },
+        }
+    }
+
+    let resolved_name = if name.is_some() { name } else { vm_name.clone() }
+    let resolved_model = if model.is_some() { model } else { device_type.clone() }
+    let classified = classify_apple_device(
+        resolved_model,
+        device_type,
+        .None,
+        resolved_name,
+    )
+    let ff: Option<FormFactor> = if classified is .Some((f, _)) { .Some(f) } else { .Some(FormFactor.Phone) }
+    let dos: Option<DeviceOs> = if classified is .Some((_, o)) { .Some(o) } else { .Some(DeviceOs.Ios) }
+    let id = if vm_name is .Some(vm) {
+        "vphone:$vm"
+    } else if udid is .Some(u) {
+        u.clone()
+    } else {
+        "vphone:$sock_path"
+    }
+
+    VphoneDeviceInfo {
+        id,
+        vm_name: vm_name.clone(),
+        udid,
+        name: resolved_name,
+        model: resolved_model,
+        device_type,
+        ios_version,
+        sock_path: sock_path.clone(),
+        protocol: VphoneProtocol.Vphone3x,
+        form_factor: ff,
+        device_os: dos,
+    }
+}
+
+/// Returns default local machine directories scanned for `*/vphone.sock`.
+pub fn default_vphone_machines_dirs() -> Vec<str> needs { std.sys.Env } {
+    if std.sys.Env.var(VPHONE_MACHINES_DIR_ENV) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return [trimmed]
+        }
+    }
+    let out: Vec<str> = []
+    if std.sys.home_dir() is .Some(home) {
+        out.push(std.path.join(std.path.join(home, ".vphone"), "machines"))
+        if std.os.macos() {
+            let lp = std.path.join(
+                std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "vphone-launchpad"),
+                "machines",
+            )
+            out.push(move lp)
+        }
+    }
+    out
+}
+
+priv fn sort_str_pairs_by_first(mut items: Vec<(str, str)>) {
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && items[j].0 < items[j - 1].0 {
+            let tmp = items[j].clone()
+            items[j] = items[j - 1].clone()
+            items[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn disambiguate_vphone_ids(mut devices: Vec<VphoneDeviceInfo>) {
+    let n = devices.len()
+    let base_ids: Vec<str> = Vec.with_capacity(n)
+    for d in devices {
+        if d.vm_name is .Some(vm) {
+            base_ids.push("vphone:$vm")
+        } else {
+            base_ids.push(d.id.clone())
+        }
+    }
+    let i: u64 = 0
+    while i < n {
+        let count: u64 = 0
+        let j: u64 = 0
+        while j < n {
+            if base_ids[j] == base_ids[i] {
+                count += 1
+            }
+            j += 1
+        }
+        if count > 1 {
+            let suffix = i + 1
+            devices[i].id = "${base_ids[i]}-$suffix"
+        } else {
+            devices[i].id = base_ids[i].clone()
+        }
+        i += 1
+    }
+}
+
+/// Scans `dirs` for `<dir>/<machine-name>/vphone.sock`, refusing symlinks/non-sockets and skipping dead sockets.
+pub fn discover_vphone_devices_in_dirs(
+    dirs: Vec<str>,
+) -> Vec<VphoneDeviceInfo> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if std.os.windows() {
+        return []
+    }
+    let seen_paths: Vec<str> = []
+    let candidates: Vec<(str, str)> = []
+
+    for dir in dirs {
+        let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+        let .Ok(entries) = entries_res else { continue }
+        let dir_items: Vec<(str, str)> = []
+        for entry in entries {
+            if entry.kind == std.sys.FileKind.Symlink {
+                continue
+            }
+            if !is_valid_vphone_machine_name(entry.name) {
+                continue
+            }
+            let sock_candidate = std.path.join(std.path.join(dir, entry.name), "vphone.sock")
+            let valid_res: Result<str, TransportError> = try validate_vphone_socket_path(sock_candidate)
+            let .Ok(norm_sock) = valid_res else { continue }
+            if !seen_paths.contains(norm_sock) {
+                seen_paths.push(norm_sock.clone())
+                dir_items.push((entry.name.clone(), norm_sock))
+            }
+        }
+        sort_str_pairs_by_first(mut dir_items)
+        for item in dir_items {
+            candidates.push(item.clone())
+        }
+    }
+
+    let found: Vec<VphoneDeviceInfo> = []
+    for (vm_name, sock_path) in candidates {
+        if (try probe_vphone_socket(sock_path, .Some(vm_name.clone()))) is .Ok(info) {
+            found.push(move info)
+        }
+    }
+    disambiguate_vphone_ids(mut found)
+    found
+}
+
+/// Discovers live local vphone virtual devices from machine directories and optional VPHONE_SOCK env var.
+pub fn discover_vphone_devices() -> Vec<VphoneDeviceInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dirs = default_vphone_machines_dirs()
+    let devices = discover_vphone_devices_in_dirs(dirs)
+
+    if std.sys.Env.var(VPHONE_SOCK_ENV) is .Some(raw_sock) {
+        let trimmed = raw_sock.trim()
+        if !trimmed.is_empty() {
+            if (try validate_vphone_socket_path(trimmed)) is .Ok(norm_sock) {
+                let already = for d in devices {
+                    if d.sock_path == norm_sock {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !already {
+                    let vm_name = infer_vphone_vm_name(norm_sock)
+                    if (try probe_vphone_socket(norm_sock, vm_name)) is .Ok(info) {
+                        devices.push(move info)
+                    }
+                }
+            }
+        }
+    }
+    disambiguate_vphone_ids(mut devices)
+    devices
+}
+
+/// Returns true when query matches a discovered vphone device by ID, vm_name, UDID, socket path, or display name.
+pub fn vphone_device_matches_query(dev: VphoneDeviceInfo, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if dev.id == trimmed || std.text.ascii_lower_str(dev.id) == lower {
+        return true
+    }
+    if dev.sock_path == trimmed || std.path.normalize(trimmed) == dev.sock_path {
+        return true
+    }
+    if trimmed.starts_with("vphone:") {
+        let tail = trimmed[7..trimmed.len()].clone()
+        if tail == dev.sock_path || std.path.normalize(tail) == dev.sock_path {
+            return true
+        }
+        if dev.vm_name is .Some(vm) {
+            if tail == vm {
+                return true
+            }
+        }
+    }
+    if dev.vm_name is .Some(vm) {
+        if vm == trimmed {
+            return true
+        }
+    }
+    if dev.udid is .Some(u) {
+        if u == trimmed || same_ios_udid(u, trimmed) {
+            return true
+        }
+    }
+    if dev.name is .Some(n) {
+        if std.text.ascii_lower_str(n.trim()) == lower {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats a readable label for a discovered vphone virtual device.
+pub fn vphone_display_label(dev: VphoneDeviceInfo) -> str {
+    let base: str = if dev.name is .Some(n) {
+        let t = n.trim()
+        if !t.is_empty() { t } else { "-" }
+    } else if dev.model is .Some(m) {
+        let t = m.trim()
+        if !t.is_empty() { t } else { "-" }
+    } else if dev.vm_name is .Some(vm) {
+        vm.clone()
+    } else {
+        "-"
+    }
+    if dev.ios_version is .Some(v) {
+        let tv = v.trim()
+        if !tv.is_empty() {
+            let os_lbl = if dev.device_os is .Some(dos) {
+                match dos {
+                    DeviceOs.IpadOs => "iPadOS",
+                    DeviceOs.TvOs => "tvOS",
+                    DeviceOs.WatchOs => "watchOS",
+                    DeviceOs.VisionOs => "visionOS",
+                    _ => "iOS",
+                }
+            } else {
+                "iOS"
+            }
+            if base == "-" {
+                return "$os_lbl $tv"
+            }
+            return "$base ($os_lbl $tv)"
+        }
+    }
+    base
+}
+
+/// Returns true when a ui.tree RPC error indicates a SpringBoard / Home Screen refusal rather than a transport error.
+pub fn is_vphone_springboard_refusal(err_msg: str) -> bool {
+    let lower = std.text.ascii_lower_str(err_msg)
+    lower.contains("frontmost app could not be verified")
+        || lower.contains("springboard")
+        || lower.contains("home screen")
+        || lower.contains("no frontmost app")
+}
+
+/// Maps a CLI press key name into a vphone input.button, input.key, or input.hid action.
+pub fn map_vphone_press_action(key: str) -> VphonePressAction fails { TransportError } {
+    let lower = std.text.ascii_lower_str(key.trim())
+    match lower {
+        "home" | "stem_primary" | "stem-primary" | "crown" | "watch_button" | "watch-button" => {
+            VphonePressAction.Button { name: "home" }
+        }
+        "power" | "lock" => VphonePressAction.Button { name: "power" },
+        "volume-up" | "volume_up" | "volumeup" | "vol-up" | "vol_up" | "volup" => {
+            VphonePressAction.Button { name: "volume_up" }
+        }
+        "volume-down" | "volume_down" | "volumedown" | "vol-down" | "vol_down" | "voldown" => {
+            VphonePressAction.Button { name: "volume_down" }
+        }
+        "stem_1" | "stem-1" => VphonePressAction.Button { name: "side" },
+        "enter" | "return" | "search" | "dpad_center" | "dpad-center" | "dpadcenter" | "select" | "ok" => {
+            VphonePressAction.Key { name: "return" }
+        }
+        "backspace" | "delete" | "del" => VphonePressAction.Key { name: "delete" },
+        "escape" | "esc" => VphonePressAction.Key { name: "escape" },
+        "tab" => VphonePressAction.Key { name: "tab" },
+        "space" => VphonePressAction.Key { name: "space" },
+        "up" | "arrow-up" | "arrow_up" | "arrowup" | "dpad_up" | "dpad-up" => {
+            VphonePressAction.Key { name: "up" }
+        }
+        "down" | "arrow-down" | "arrow_down" | "arrowdown" | "dpad_down" | "dpad-down" => {
+            VphonePressAction.Key { name: "down" }
+        }
+        "left" | "arrow-left" | "arrow_left" | "arrowleft" | "dpad_left" | "dpad-left" => {
+            VphonePressAction.Key { name: "left" }
+        }
+        "right" | "arrow-right" | "arrow_right" | "arrowright" | "dpad_right" | "dpad-right" => {
+            VphonePressAction.Key { name: "right" }
+        }
+        "menu" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x0040u16 },
+        "play_pause" | "play-pause" | "playpause" | "media_play_pause" | "media-play-pause" => {
+            VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00CDu16 }
+        }
+        "media_play" | "media-play" | "play" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00B0u16 },
+        "media_pause" | "media-pause" | "pause" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00B1u16 },
+        "media_next" | "media-next" | "next" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00B5u16 },
+        "media_prev" | "media-prev" | "media_previous" | "media-previous" | "prev" | "previous" => {
+            VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00B6u16 }
+        }
+        "rewind" | "media_rewind" | "media-rewind" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00B4u16 },
+        "fast_forward" | "fast-forward" | "fastforward" | "ff" | "media_fast_forward" | "media-fast-forward" => {
+            VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00B3u16 }
+        }
+        "channel_up" | "channel-up" | "ch_up" | "ch-up" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x009Cu16 },
+        "channel_down" | "channel-down" | "ch_down" | "ch-down" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x009Du16 },
+        "mute" | "volume_mute" | "volume-mute" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x00E2u16 },
+        "captions" | "cc" | "subtitles" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x0061u16 },
+        "guide" | "tv_guide" | "tv-guide" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x008Du16 },
+        "info" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x0209u16 },
+        "stem_2" | "stem-2" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x0095u16 },
+        "stem_3" | "stem-3" => VphonePressAction.Hid { page: 0x0Cu16, usage: 0x0096u16 },
+        "sleep" => VphonePressAction.Hid { page: 0x01u16, usage: 0x0082u16 },
+        "wakeup" | "wake_up" | "wake-up" | "wake" => VphonePressAction.Hid { page: 0x01u16, usage: 0x0083u16 },
+        "back" => fail TransportError {
+            message: "iOS has no hardware back button; tap an in-app Back button by ref or swipe right from the left edge",
+        },
+        "recent" | "recents" | "app_switcher" | "app-switcher" => fail TransportError {
+            message: "app switcher key is not supported on iOS; use `blood-phone press home` or `blood-phone open <app>`",
+        },
+        other => fail TransportError { message: "unsupported iOS key \"$other\"" },
+    }
+}
+
+priv fn parse_vphone_frame_xywh(val: std.json.Value) -> Option<Frame> {
+    if val.is_array() && val.len() == 4 {
+        let .Some(v0) = val.at_view(0) else { return .None }
+        let .Some(v1) = val.at_view(1) else { return .None }
+        let .Some(v2) = val.at_view(2) else { return .None }
+        let .Some(v3) = val.at_view(3) else { return .None }
+        let .Some(x) = vphone_value_to_i64(v0.to_owned()) else { return .None }
+        let .Some(y) = vphone_value_to_i64(v1.to_owned()) else { return .None }
+        let .Some(w) = vphone_value_to_i64(v2.to_owned()) else { return .None }
+        let .Some(h) = vphone_value_to_i64(v3.to_owned()) else { return .None }
+        return .Some(Frame { x, y, width: w, height: h })
+    }
+    if val.is_object() {
+        let .Some(xv) = val.get_view("x") else { return .None }
+        let .Some(yv) = val.get_view("y") else { return .None }
+        let wv_opt: Option<std.json.Value> = if val.get_view("width") is .Some(v) {
+            .Some(v.to_owned())
+        } else if val.get_view("w") is .Some(v) {
+            .Some(v.to_owned())
+        } else {
+            .None
+        }
+        let hv_opt: Option<std.json.Value> = if val.get_view("height") is .Some(v) {
+            .Some(v.to_owned())
+        } else if val.get_view("h") is .Some(v) {
+            .Some(v.to_owned())
+        } else {
+            .None
+        }
+        let .Some(wv) = wv_opt else { return .None }
+        let .Some(hv) = hv_opt else { return .None }
+        let .Some(x) = vphone_value_to_i64(xv.to_owned()) else { return .None }
+        let .Some(y) = vphone_value_to_i64(yv.to_owned()) else { return .None }
+        let .Some(w) = vphone_value_to_i64(wv) else { return .None }
+        let .Some(h) = vphone_value_to_i64(hv) else { return .None }
+        return .Some(Frame { x, y, width: w, height: h })
+    }
+    .None
+}
+
+priv fn extract_vphone_frame(obj: std.json.Value) -> Option<Frame> {
+    if obj.get_view("frame") is .Some(fv) {
+        if parse_vphone_frame_xywh(fv.to_owned()) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    if obj.get_view("bounds") is .Some(bv) {
+        if parse_vphone_frame_xywh(bv.to_owned()) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    let .Some(xv) = obj.get_view("x") else { return .None }
+    let .Some(yv) = obj.get_view("y") else { return .None }
+    let .Some(wv) = obj.get_view("width") else { return .None }
+    let .Some(hv) = obj.get_view("height") else { return .None }
+    let .Some(x) = vphone_value_to_i64(xv.to_owned()) else { return .None }
+    let .Some(y) = vphone_value_to_i64(yv.to_owned()) else { return .None }
+    let .Some(w) = vphone_value_to_i64(wv.to_owned()) else { return .None }
+    let .Some(h) = vphone_value_to_i64(hv.to_owned()) else { return .None }
+    .Some(Frame { x, y, width: w, height: h })
+}
+
+priv fn extract_vphone_traits(obj: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(tv) = obj.get_view("traits") else { return out }
+    if tv.is_array() {
+        let i: u64 = 0
+        while i < tv.len() {
+            if tv.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    let t = std.text.ascii_lower_str(s.trim())
+                    if !t.is_empty() {
+                        out.push(move t)
+                    }
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+    if tv.as_str() is .Some(s) {
+        let norm = s.replace("|", ",").replace(" ", ",")
+        for tok in norm.split(",") {
+            let t = std.text.ascii_lower_str(tok.trim())
+            if !t.is_empty() {
+                out.push(move t)
+            }
+        }
+        return out
+    }
+    if tv.as_u64() is .Some(bits) {
+        if (bits & 0x1u64) != 0u64 { out.push("button") }
+        if (bits & 0x2u64) != 0u64 { out.push("link") }
+        if (bits & 0x10u64) != 0u64 { out.push("selected") }
+        if (bits & 0x100u64) != 0u64 { out.push("not_enabled") }
+        if (bits & 0x1000u64) != 0u64 { out.push("adjustable") }
+        if (bits & 0x20_0000u64) != 0u64 { out.push("focused") }
+    }
+    out
+}
+
+priv fn normalize_vphone_role(raw_role: str, traits: Vec<str>, clickable: bool) -> str {
+    let trimmed = raw_role.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let mapped: Option<str> = match lower {
+        "button" | "axbutton" | "uibutton" => .Some("XCUIElementTypeButton"),
+        "text_field" | "textfield" | "axtextfield" | "uitextfield" | "text_input" | "textinput" => {
+            .Some("XCUIElementTypeTextField")
+        }
+        "secure_text_field" | "securetextfield" | "password" => .Some("XCUIElementTypeSecureTextField"),
+        "search_field" | "searchfield" | "search_bar" | "searchbar" => .Some("XCUIElementTypeSearchField"),
+        "text_view" | "textview" | "uitextview" => .Some("XCUIElementTypeTextView"),
+        "static_text" | "statictext" | "text" | "label" | "axstatictext" => .Some("XCUIElementTypeStaticText"),
+        "switch" | "toggle" | "axswitch" => .Some("XCUIElementTypeSwitch"),
+        "checkbox" | "check_box" | "axcheckbox" => .Some("XCUIElementTypeCheckBox"),
+        "slider" | "axslider" => .Some("XCUIElementTypeSlider"),
+        "picker" | "picker_wheel" | "pickerwheel" => .Some("XCUIElementTypePickerWheel"),
+        "link" | "axlink" => .Some("XCUIElementTypeLink"),
+        "tab" | "tab_item" | "axtab" => .Some("XCUIElementTypeTab"),
+        "cell" | "table_cell" | "axcell" => .Some("XCUIElementTypeCell"),
+        "image" | "aximage" | "icon" => .Some("XCUIElementTypeImage"),
+        _ => .None,
+    }
+    if mapped is .Some(m) {
+        return m
+    }
+    let is_generic = trimmed.is_empty()
+        || lower == "other"
+        || lower == "view"
+        || lower == "group"
+        || lower == "container"
+        || lower == "element"
+        || lower == "xcuielementtypeother"
+    if is_generic {
+        if traits.contains("search_field") || traits.contains("searchfield") {
+            return "XCUIElementTypeSearchField"
+        }
+        if traits.contains("link") {
+            return "XCUIElementTypeLink"
+        }
+        if traits.contains("adjustable") {
+            return "XCUIElementTypeSlider"
+        }
+        if clickable || traits.contains("button") {
+            return "XCUIElementTypeButton"
+        }
+    }
+    if trimmed.is_empty() { "XCUIElementTypeOther" } else { trimmed }
+}
+
+priv fn parse_vphone_node_range(obj: std.json.Value) -> Option<NodeRange> {
+    let target = if obj.get_view("range") is .Some(rv) {
+        if rv.is_object() { rv.to_owned() } else { obj }
+    } else {
+        obj
+    }
+    let .Some(mnv) = target.get_view("min") else { return .None }
+    let .Some(mxv) = target.get_view("max") else { return .None }
+    let .Some(mn) = mnv.as_f64() else { return .None }
+    let .Some(mx) = mxv.as_f64() else { return .None }
+    if !std.f64.is_finite(mn) || !std.f64.is_finite(mx) || mx <= mn {
+        return .None
+    }
+    let cur = if target.get_view("current") is .Some(cv) {
+        if cv.as_f64() is .Some(v) {
+            if std.f64.is_finite(v) { v } else { mn }
+        } else {
+            mn
+        }
+    } else if target.get_view("value") is .Some(vv) {
+        if vv.as_f64() is .Some(v) {
+            if std.f64.is_finite(v) { v } else { mn }
+        } else {
+            mn
+        }
+    } else {
+        mn
+    }
+    .Some(NodeRange { current: cur, min: mn, max: mx })
+}
+
+priv fn collect_vphone_elements(node: std.json.Value, depth: u64, mut out: Vec<InteractElement>) {
+    if depth > 64 || !node.is_object() {
+        return
+    }
+    if node.get_view("visible") is .Some(vv) {
+        if vv.as_bool() == .Some(false) {
+            return
+        }
+    }
+
+    if extract_vphone_frame(node) is .Some(frame) {
+        let traits = extract_vphone_traits(node)
+        let clickable = if node.get_view("clickable") is .Some(cv) {
+            cv.as_bool() ?? false
+        } else if node.get_view("interactive") is .Some(iv) {
+            iv.as_bool() ?? false
+        } else {
+            false
+        }
+        let raw_role = vphone_first_str(node, ["role", "type", "class"]) ?? ""
+        let cls = normalize_vphone_role(raw_role, traits, clickable)
+
+        let label = vphone_first_str(node, ["label", "title", "text"])
+        let desc = vphone_first_str(node, ["desc", "description", "hint"])
+        let id = vphone_first_str(node, ["identifier", "id", "res", "resId"])
+        let value: Option<str> = if node.get_view("value") is .Some(vv) {
+            vphone_value_to_nonempty_str(vv.to_owned())
+        } else {
+            .None
+        }
+
+        let disabled: Option<bool> = if node.get_view("enabled") is .Some(ev) {
+            if ev.as_bool() == .Some(false) { .Some(true) } else { .None }
+        } else if traits.contains("not_enabled") || traits.contains("disabled") || traits.contains("notenabled") {
+            .Some(true)
+        } else {
+            .None
+        }
+
+        let selected: Option<bool> = if node.get_view("selected") is .Some(sv) {
+            if sv.as_bool() == .Some(true) { .Some(true) } else { .None }
+        } else if traits.contains("selected") {
+            .Some(true)
+        } else {
+            .None
+        }
+
+        let checked: Option<bool> = if node.get_view("checked") is .Some(cv) {
+            cv.as_bool()
+        } else {
+            let lower_cls = std.text.ascii_lower_str(cls)
+            if lower_cls.contains("switch") || lower_cls.contains("checkbox") {
+                if value is .Some(v) {
+                    let vl = std.text.ascii_lower_str(v.trim())
+                    if vl == "1" || vl == "on" || vl == "true" {
+                        .Some(true)
+                    } else if vl == "0" || vl == "off" || vl == "false" {
+                        .Some(false)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+
+        let range = parse_vphone_node_range(node)
+
+        let keep = frame.width > 0
+            && frame.height > 0
+            && (label.is_some()
+                || desc.is_some()
+                || id.is_some()
+                || value.is_some()
+                || clickable
+                || !raw_role.is_empty())
+        if keep {
+            let draft = InteractElement {
+                ref_id: .None,
+                frame,
+                text: label,
+                desc,
+                id,
+                class_name: cls,
+                value,
+                range,
+                interactive: clickable,
+                checked,
+                selected,
+                disabled,
+            }
+            let interactive = is_element_interactive(draft)
+            out.push(InteractElement { interactive, ..move draft })
+        }
+    }
+
+    if node.get_view("children") is .Some(ch) {
+        if ch.is_array() {
+            let i: u64 = 0
+            while i < ch.len() {
+                if ch.at_view(i) is .Some(child) {
+                    collect_vphone_elements(child.to_owned(), depth + 1, mut out)
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Parses a vphone `ui.tree` or vphone-blood `snapshot.ui` payload into flat InteractElements.
+pub fn parse_vphone_ui_tree(payload: std.json.Value) -> Vec<InteractElement> {
+    let out: Vec<InteractElement> = []
+    let list_opt: Option<std.json.Value> = if payload.is_array() {
+        .Some(payload.clone())
+    } else if payload.get_view("elements") is .Some(v) {
+        if v.is_array() { .Some(v.to_owned()) } else { .None }
+    } else if payload.get_view("nodes") is .Some(v) {
+        if v.is_array() { .Some(v.to_owned()) } else { .None }
+    } else if payload.get_view("tree") is .Some(v) {
+        if v.is_array() { .Some(v.to_owned()) } else { .None }
+    } else {
+        .None
+    }
+
+    if list_opt is .Some(items) {
+        let i: u64 = 0
+        while i < items.len() {
+            if items.at_view(i) is .Some(item) {
+                collect_vphone_elements(item.to_owned(), 0, mut out)
+            }
+            i += 1
+        }
+    } else if payload.is_object()
+        && (payload.get_view("frame").is_some()
+            || payload.get_view("bounds").is_some()
+            || payload.get_view("children").is_some())
+    {
+        collect_vphone_elements(payload, 0, mut out)
+    }
+    out
+}
+
+priv fn fetch_vphone_3x_screen_size(sock_path: str) -> Option<ScreenSize> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try vphone_3x_rpc(sock_path, "device.screen", "{}", VPHONE_DISCOVERY_RPC_TIMEOUT_MS)) is .Ok(v) {
+        return parse_vphone_screen_size(v)
+    }
+    .None
+}
+
+priv fn fetch_vphone_3x_foreground_app(sock_path: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(val) = (try vphone_3x_rpc(sock_path, "apps.foreground", "{}", VPHONE_DISCOVERY_RPC_TIMEOUT_MS)) else {
+        return .None
+    }
+    if vphone_nonempty_str(val) is .Some(s) {
+        return .Some(s)
+    }
+    vphone_first_str(val, ["bundle_id", "bundleId", "app", "identifier", "frontmost_bundle_id", "frontmostBundleId"])
+}
+
+/// Reads the current screen UI tree over a local vphone.sock.
+pub fn vphone_read_screen(
+    sock_path: str,
+    protocol: VphoneProtocol,
+) -> RawScreen needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    match protocol {
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            let snap_val = vphone_blood_jsonrpc(sock_path, "snapshot.ui", "{}", VPHONE_ACTION_RPC_TIMEOUT_MS)?
+            if snap_val.get_view("simulated") is .Some(sv) {
+                if sv.as_bool() == .Some(true) {
+                    fail TransportError {
+                        message: "vphone-blood snapshot.ui returned simulated mock data; refusing mock fallback",
+                    }
+                }
+            }
+            let sz = parse_vphone_screen_size(snap_val)
+            let app = vphone_first_str(snap_val, ["app", "bundle_id", "bundleId"])
+            let source = vphone_first_str(snap_val, ["source"]) ?? ""
+            if source == "display_fallback" {
+                let agent_err = vphone_first_str(snap_val, ["guestAgentError"]) ?? "guest ui.tree unavailable"
+                if is_vphone_springboard_refusal(agent_err) {
+                    let sb_app: Option<str> = if app.is_some() { app } else { .Some("com.apple.springboard") }
+                    return RawScreen { size: sz, app: sb_app, elements: [], formatted: .None }
+                }
+                fail TransportError {
+                    message: "vphone-blood guest UI tree unavailable ($agent_err); refusing display_fallback",
+                }
+            }
+            let elements = parse_vphone_ui_tree(snap_val)
+            RawScreen { size: sz, app, elements, formatted: .None }
+        }
+        VphoneProtocol.Vphone3x => {
+            let size = fetch_vphone_3x_screen_size(sock_path)
+            let app = fetch_vphone_3x_foreground_app(sock_path)
+            let tree_res: Result<std.json.Value, TransportError> = try vphone_3x_rpc(
+                sock_path,
+                "ui.tree",
+                "{\"max_elements\":$VPHONE_MAX_UI_TREE_ELEMENTS}",
+                VPHONE_ACTION_RPC_TIMEOUT_MS,
+            )
+            match tree_res {
+                .Ok(tree_val) => {
+                    let resolved_size = if size.is_some() { size } else { parse_vphone_screen_size(tree_val) }
+                    let resolved_app = if app.is_some() {
+                        app
+                    } else {
+                        vphone_first_str(tree_val, ["bundle_id", "bundleId", "app"])
+                    }
+                    let elements = parse_vphone_ui_tree(tree_val)
+                    RawScreen { size: resolved_size, app: resolved_app, elements, formatted: .None }
+                }
+                .Err(TransportError { message }) => {
+                    if is_vphone_springboard_refusal(message) {
+                        let sb_app: Option<str> = if app.is_some() { app } else { .Some("com.apple.springboard") }
+                        return RawScreen { size, app: sb_app, elements: [], formatted: .None }
+                    }
+                    fail TransportError { message }
+                }
+            }
+        }
+    }
+}
+
+/// Sends a tap at point over vphone.sock.
+pub fn vphone_tap(
+    sock_path: str,
+    protocol: VphoneProtocol,
+    point: Point,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    match protocol {
+        VphoneProtocol.Vphone3x => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_i64("x", point.x)
+            w.field_i64("y", point.y)
+            w.end_object()
+            let _ = vphone_3x_rpc(sock_path, "input.tap", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+        }
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            let x = std.num.clamp(point.x, 0i64, 65_535i64)
+            let y = std.num.clamp(point.y, 0i64, 65_535i64)
+            let tap_res: Result<std.json.Value, TransportError> = try vphone_blood_jsonrpc(
+                sock_path,
+                "input.tap",
+                "{\"x\":$x,\"y\":$y,\"useSnapshotSpace\":true}",
+                VPHONE_ACTION_RPC_TIMEOUT_MS,
+            )
+            match tap_res {
+                .Ok(_) => {}
+                .Err(TransportError { message }) => {
+                    if !vphone_is_method_not_found(message) {
+                        fail TransportError { message }
+                    }
+                    let _ = vphone_blood_jsonrpc(
+                        sock_path,
+                        "input.touch",
+                        "{\"x\":$x,\"y\":$y,\"down\":true,\"useSnapshotSpace\":true}",
+                        VPHONE_ACTION_RPC_TIMEOUT_MS,
+                    )?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+                    let _ = vphone_blood_jsonrpc(
+                        sock_path,
+                        "input.touch",
+                        "{\"x\":$x,\"y\":$y,\"down\":false,\"useSnapshotSpace\":true}",
+                        VPHONE_ACTION_RPC_TIMEOUT_MS,
+                    )?
+                }
+            }
+        }
+    }
+}
+
+/// Sends a long press at point for duration_ms over vphone.sock.
+pub fn vphone_long_tap(
+    sock_path: str,
+    protocol: VphoneProtocol,
+    point: Point,
+    duration_ms: u32,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let clamped_ms = std.num.clamp(duration_ms, MIN_LONG_TAP_MS, MAX_LONG_TAP_MS)
+    match protocol {
+        VphoneProtocol.Vphone3x => {
+            let seconds = clamped_ms.to_f64() / 1000.0
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_i64("x", point.x)
+            w.field_i64("y", point.y)
+            w.field_f64("seconds", seconds)
+            w.end_object()
+            let _ = vphone_3x_rpc(sock_path, "input.long_press", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+        }
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            let x = std.num.clamp(point.x, 0i64, 65_535i64)
+            let y = std.num.clamp(point.y, 0i64, 65_535i64)
+            let lp_res: Result<std.json.Value, TransportError> = try vphone_blood_jsonrpc(
+                sock_path,
+                "input.long_press",
+                "{\"x\":$x,\"y\":$y,\"durationMs\":$clamped_ms,\"useSnapshotSpace\":true}",
+                VPHONE_ACTION_RPC_TIMEOUT_MS + clamped_ms.to_u64(),
+            )
+            match lp_res {
+                .Ok(_) => {}
+                .Err(TransportError { message }) => {
+                    if !vphone_is_method_not_found(message) {
+                        fail TransportError { message }
+                    }
+                    let _ = vphone_blood_jsonrpc(
+                        sock_path,
+                        "input.touch",
+                        "{\"x\":$x,\"y\":$y,\"down\":true,\"useSnapshotSpace\":true}",
+                        VPHONE_ACTION_RPC_TIMEOUT_MS,
+                    )?
+                    std.sys.Clock.sleep(std.time.Duration { ns: clamped_ms.to_i64() * 1_000_000i64 })
+                    let _ = vphone_blood_jsonrpc(
+                        sock_path,
+                        "input.touch",
+                        "{\"x\":$x,\"y\":$y,\"down\":false,\"useSnapshotSpace\":true}",
+                        VPHONE_ACTION_RPC_TIMEOUT_MS,
+                    )?
+                }
+            }
+        }
+    }
+}
+
+/// Sends text input (optionally clearing with Cmd+A + Delete first) over vphone.sock.
+pub fn vphone_type_text(
+    sock_path: str,
+    protocol: VphoneProtocol,
+    text: str,
+    clear: bool,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    if text.is_empty() {
+        fail TransportError { message: "text must not be empty" }
+    }
+    if contains_nul_byte(text) {
+        fail TransportError { message: "text must not contain NUL bytes" }
+    }
+    match protocol {
+        VphoneProtocol.Vphone3x => {
+            if clear {
+                let _ = vphone_3x_rpc(
+                    sock_path,
+                    "input.key",
+                    "{\"name\":\"a\",\"modifiers\":[\"command\"]}",
+                    VPHONE_ACTION_RPC_TIMEOUT_MS,
+                )?
+                let _ = vphone_3x_rpc(
+                    sock_path,
+                    "input.key",
+                    "{\"name\":\"delete\"}",
+                    VPHONE_ACTION_RPC_TIMEOUT_MS,
+                )?
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("text", text)
+            w.end_object()
+            let _ = vphone_3x_rpc(sock_path, "input.type", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+        }
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("text", text)
+            w.field_bool("clear", clear)
+            w.end_object()
+            let _ = vphone_blood_jsonrpc(sock_path, "input.type", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+        }
+    }
+}
+
+/// Sends a swipe gesture from start to end over vphone.sock.
+pub fn vphone_swipe(
+    sock_path: str,
+    protocol: VphoneProtocol,
+    start: Point,
+    end: Point,
+    duration_ms: u32,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let ms = std.num.clamp(duration_ms, 1u32, 60_000u32)
+    match protocol {
+        VphoneProtocol.Vphone3x => {
+            let seconds = std.num.clamp(ms.to_f64() / 1000.0, 0.05, 60.0)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("from")
+            w.begin_array()
+            w.i64(start.x)
+            w.i64(start.y)
+            w.end_array()
+            w.key("to")
+            w.begin_array()
+            w.i64(end.x)
+            w.i64(end.y)
+            w.end_array()
+            w.field_f64("seconds", seconds)
+            w.end_object()
+            let _ = vphone_3x_rpc(sock_path, "input.swipe", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+        }
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            let sx = std.num.clamp(start.x, 0i64, 65_535i64)
+            let sy = std.num.clamp(start.y, 0i64, 65_535i64)
+            let ex = std.num.clamp(end.x, 0i64, 65_535i64)
+            let ey = std.num.clamp(end.y, 0i64, 65_535i64)
+            let sw = std.json.Writer.new()
+            sw.begin_object()
+            sw.key("from")
+            sw.begin_array()
+            sw.i64(sx)
+            sw.i64(sy)
+            sw.end_array()
+            sw.key("to")
+            sw.begin_array()
+            sw.i64(ex)
+            sw.i64(ey)
+            sw.end_array()
+            sw.field_u64("durationMs", ms.to_u64())
+            sw.field_bool("useSnapshotSpace", true)
+            sw.end_object()
+            let swipe_res: Result<std.json.Value, TransportError> = try vphone_blood_jsonrpc(
+                sock_path,
+                "input.swipe",
+                sw.finish(),
+                VPHONE_ACTION_RPC_TIMEOUT_MS + ms.to_u64(),
+            )
+            match swipe_res {
+                .Ok(_) => {}
+                .Err(TransportError { message }) => {
+                    if !vphone_is_method_not_found(message) {
+                        fail TransportError { message }
+                    }
+                    let steps = std.num.clamp(ms / 25u32, 4u32, 16u32)
+                    let step_ns = std.num.max((ms / steps).to_i64(), 1i64) * 1_000_000i64
+                    let _ = vphone_blood_jsonrpc(
+                        sock_path,
+                        "input.touch",
+                        "{\"x\":$sx,\"y\":$sy,\"down\":true,\"useSnapshotSpace\":true}",
+                        VPHONE_ACTION_RPC_TIMEOUT_MS,
+                    )?
+                    let si: u32 = 1u32
+                    while si <= steps {
+                        std.sys.Clock.sleep(std.time.Duration { ns: step_ns })
+                        let ix = sx + ((ex - sx) * si.to_i64()) / steps.to_i64()
+                        let iy = sy + ((ey - sy) * si.to_i64()) / steps.to_i64()
+                        let _ = vphone_blood_jsonrpc(
+                            sock_path,
+                            "input.touch",
+                            "{\"x\":$ix,\"y\":$iy,\"down\":true,\"useSnapshotSpace\":true}",
+                            VPHONE_ACTION_RPC_TIMEOUT_MS,
+                        )?
+                        si += 1u32
+                    }
+                    let _ = vphone_blood_jsonrpc(
+                        sock_path,
+                        "input.touch",
+                        "{\"x\":$ex,\"y\":$ey,\"down\":false,\"useSnapshotSpace\":true}",
+                        VPHONE_ACTION_RPC_TIMEOUT_MS,
+                    )?
+                }
+            }
+        }
+    }
+}
+
+priv fn vphone_blood_button_pin(name: str) -> Option<u64> {
+    match name {
+        "home" => .Some(0u64),
+        "power" | "side" => .Some(1u64),
+        "volume_up" => .Some(2u64),
+        "volume_down" => .Some(3u64),
+        _ => .None,
+    }
+}
+
+priv fn vphone_blood_evdev_code(name: str) -> Option<u64> {
+    match name {
+        "return" => .Some(28u64),
+        "delete" => .Some(14u64),
+        "escape" => .Some(1u64),
+        "tab" => .Some(15u64),
+        "space" => .Some(57u64),
+        "up" => .Some(103u64),
+        "down" => .Some(108u64),
+        "left" => .Some(105u64),
+        "right" => .Some(106u64),
+        _ => .None,
+    }
+}
+
+/// Sends a mobile or TV/Watch remote key action over vphone.sock.
+pub fn vphone_press_key(
+    sock_path: str,
+    protocol: VphoneProtocol,
+    key: str,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let action = map_vphone_press_action(key)?
+    match protocol {
+        VphoneProtocol.Vphone3x => {
+            match action {
+                VphonePressAction.Button { name } => {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("name", name)
+                    w.end_object()
+                    let _ = vphone_3x_rpc(sock_path, "input.button", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+                }
+                VphonePressAction.Key { name } => {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("name", name)
+                    w.end_object()
+                    let _ = vphone_3x_rpc(sock_path, "input.key", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+                }
+                VphonePressAction.Hid { page, usage } => {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_u64("page", page.to_u64())
+                    w.field_u64("usage", usage.to_u64())
+                    w.end_object()
+                    let _ = vphone_3x_rpc(sock_path, "input.hid", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+                }
+            }
+        }
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            match action {
+                VphonePressAction.Button { name } => {
+                    let .Some(pin) = vphone_blood_button_pin(name) else {
+                        fail TransportError { message: "vphone-blood button \"$name\" is not mapped" }
+                    }
+                    let _ = vphone_blood_jsonrpc(sock_path, "input.button", "{\"pin\":$pin,\"down\":true}", VPHONE_ACTION_RPC_TIMEOUT_MS)?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 80_000_000i64 })
+                    let _ = vphone_blood_jsonrpc(sock_path, "input.button", "{\"pin\":$pin,\"down\":false}", VPHONE_ACTION_RPC_TIMEOUT_MS)?
+                }
+                VphonePressAction.Key { name } => {
+                    let .Some(code) = vphone_blood_evdev_code(name) else {
+                        fail TransportError { message: "vphone-blood key \"$name\" is not mapped" }
+                    }
+                    let _ = vphone_blood_jsonrpc(sock_path, "input.key", "{\"code\":$code,\"down\":true}", VPHONE_ACTION_RPC_TIMEOUT_MS)?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+                    let _ = vphone_blood_jsonrpc(sock_path, "input.key", "{\"code\":$code,\"down\":false}", VPHONE_ACTION_RPC_TIMEOUT_MS)?
+                }
+                VphonePressAction.Hid { page, usage } => {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_u64("page", page.to_u64())
+                    w.field_u64("usage", usage.to_u64())
+                    w.end_object()
+                    let _ = vphone_blood_jsonrpc(sock_path, "input.hid", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+                }
+            }
+        }
+    }
+}
+
+/// Opens a bundle ID or URL over vphone.sock.
+pub fn vphone_open_app(
+    sock_path: str,
+    protocol: VphoneProtocol,
+    target: str,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let trimmed = target.trim()
+    if trimmed.is_empty() {
+        fail TransportError { message: "open target must not be empty" }
+    }
+    match protocol {
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            let resp = if is_url_target(trimmed) {
+                validate_adb_url(trimmed)?
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("url", trimmed)
+                w.end_object()
+                vphone_blood_jsonrpc(sock_path, "apps.open_url", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+            } else {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("bundle_id", trimmed)
+                w.end_object()
+                vphone_blood_jsonrpc(sock_path, "apps.launch", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+            }
+            if resp.get_view("simulated") is .Some(sv) {
+                if sv.as_bool() == .Some(true) {
+                    fail TransportError {
+                        message: "vphone-blood apps action returned simulated mock response; refusing mock fallback",
+                    }
+                }
+            }
+        }
+        VphoneProtocol.Vphone3x => {
+            if is_url_target(trimmed) {
+                validate_adb_url(trimmed)?
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("url", trimmed)
+                w.end_object()
+                let _ = vphone_3x_rpc(sock_path, "apps.open_url", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+            } else {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("bundle_id", trimmed)
+                w.end_object()
+                let _ = vphone_3x_rpc(sock_path, "apps.launch", w.finish(), VPHONE_ACTION_RPC_TIMEOUT_MS)?
+            }
+        }
+    }
+}
+
+priv fn extract_vphone_screenshot_bytes(val: std.json.Value) -> Vec<u8> fails { TransportError } {
+    let b64_opt: Option<str> = if vphone_nonempty_str(val) is .Some(s) {
+        .Some(s)
+    } else {
+        vphone_first_str(val, ["png", "image", "data", "base64", "bytes"])
+    }
+    if b64_opt is .Some(raw_b64) {
+        let sep_opt: Option<u64> = try { .Some(raw_b64.find(";base64,")?) } catch { NotFound { .. } => .None }
+        let payload = if sep_opt is .Some(pos) {
+            raw_b64[pos + 8..raw_b64.len()].clone()
+        } else {
+            raw_b64
+        }
+        return decode_base64(payload)?
+    }
+
+    let arr_opt: Option<std.json.Value> = if val.is_array() {
+        .Some(val.clone())
+    } else if val.get_view("bytes") is .Some(v) {
+        if v.is_array() { .Some(v.to_owned()) } else { .None }
+    } else if val.get_view("data") is .Some(v) {
+        if v.is_array() { .Some(v.to_owned()) } else { .None }
+    } else {
+        .None
+    }
+    if arr_opt is .Some(arr) {
+        let bytes = std.bytes.Bytes.with_capacity(arr.len())
+        let i: u64 = 0
+        while i < arr.len() {
+            let .Some(item) = arr.at_view(i) else {
+                fail TransportError { message: "invalid byte array in vphone screenshot response" }
+            }
+            let .Some(n) = item.as_u64() else {
+                fail TransportError { message: "invalid byte value in vphone screenshot response" }
+            }
+            if n > 255u64 {
+                fail TransportError { message: "byte out of range in vphone screenshot response" }
+            }
+            bytes.push_byte(n.to_u8())
+            i += 1
+        }
+        if bytes.len() > 0 {
+            return bytes.into_vec()
+        }
+    }
+    fail TransportError { message: "screen.screenshot response did not contain image bytes" }
+}
+
+priv fn vphone_temp_png_screenshot_fallback(
+    sock_path: str,
+) -> Vec<u8> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { TransportError } {
+    let tmp_dir = std.sys.temp_dir()
+    let (pid, seed) = std.sys.Fs.temp_seed("vphone-shot")
+    let tmp_path = std.path.join(tmp_dir, "blood-vphone-shot-$pid-$seed.png")
+    let fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(tmp_path),
+        std.sys.OpenHow.ReadWriteCreateNew,
+        0o600,
+    ) catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "failed to create temporary screenshot file $tmp_path: ${kind.message()}" }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    defer {
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("t", "screenshot")
+    w.field_str("path", tmp_path)
+    w.end_object()
+    let resp = vphone_unix_json_roundtrip(
+        sock_path,
+        w.finish(),
+        VPHONE_SCREENSHOT_RPC_TIMEOUT_MS,
+        "vphone screenshot fallback",
+    )?
+    vphone_ensure_ok_envelope(resp)?
+
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(tmp_path, VPHONE_MAX_JSON_LINE_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            fail TransportError { message: "failed to read vphone fallback screenshot $tmp_path: ${kind.message()}" }
+        }
+    }
+    if !is_valid_png(bytes.view_of()) {
+        fail TransportError { message: "vphone screenshot fallback did not produce a valid PNG file" }
+    }
+    bytes.into_vec()
+}
+
+/// Lists guest applications over vphone.sock (`apps.list`), rejecting simulated mock responses.
+pub fn vphone_list_apps(
+    sock_path: str,
+    protocol: VphoneProtocol,
+    filter: Option<str>,
+) -> Vec<VphoneAppInfo> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let pw = std.json.Writer.new()
+    pw.begin_object()
+    if filter is .Some(f) {
+        let tf = f.trim()
+        if !tf.is_empty() {
+            pw.field_str("filter", tf)
+        }
+    }
+    pw.end_object()
+    let params_json = pw.finish()
+
+    let val = match protocol {
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            let v = vphone_blood_jsonrpc(sock_path, "apps.list", params_json, VPHONE_ACTION_RPC_TIMEOUT_MS)?
+            if v.get_view("simulated") is .Some(sv) {
+                if sv.as_bool() == .Some(true) {
+                    fail TransportError {
+                        message: "vphone-blood apps.list returned simulated mock data; refusing mock fallback",
+                    }
+                }
+            }
+            v
+        }
+        VphoneProtocol.Vphone3x => vphone_3x_rpc(sock_path, "apps.list", params_json, VPHONE_ACTION_RPC_TIMEOUT_MS)?,
+    }
+
+    let arr_opt: Option<std.json.Value> = if val.is_array() {
+        .Some(val.clone())
+    } else if val.get_view("apps") is .Some(av) {
+        if av.is_array() { .Some(av.to_owned()) } else { .None }
+    } else {
+        .None
+    }
+
+    let out: Vec<VphoneAppInfo> = []
+    if arr_opt is .Some(arr) {
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                let obj = item.to_owned()
+                if vphone_first_str(obj, ["bundle_id", "bundleId", "id", "identifier"]) is .Some(bid) {
+                    let name = vphone_first_str(obj, ["name", "display_name", "displayName", "title"])
+                    let state = vphone_first_str(obj, ["state", "status"])
+                    out.push(VphoneAppInfo { bundle_id: bid, name, state })
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Captures a validated PNG screenshot from a vphone guest over vphone.sock.
+pub fn vphone_screenshot(
+    sock_path: str,
+    protocol: VphoneProtocol,
+) -> Vec<u8> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { TransportError } {
+    match protocol {
+        VphoneProtocol.VphoneBloodJsonRpc => {
+            let val = vphone_blood_jsonrpc(sock_path, "screen.screenshot", "{}", VPHONE_SCREENSHOT_RPC_TIMEOUT_MS)?
+            if val.get_view("simulated") is .Some(sv) {
+                if sv.as_bool() == .Some(true) {
+                    fail TransportError {
+                        message: "vphone-blood screen.screenshot returned simulated PNG; refusing mock fallback",
+                    }
+                }
+            }
+            let bytes = extract_vphone_screenshot_bytes(val)?
+            if !is_valid_png(bytes.view_of()) {
+                fail TransportError { message: "vphone-blood screen.screenshot returned non-PNG image bytes" }
+            }
+            bytes
+        }
+        VphoneProtocol.Vphone3x => {
+            let rpc_err = ""
+            match try vphone_3x_rpc(sock_path, "screen.screenshot", "{}", VPHONE_SCREENSHOT_RPC_TIMEOUT_MS) {
+                .Ok(val) => {
+                    match try extract_vphone_screenshot_bytes(val) {
+                        .Ok(bytes) => {
+                            if is_valid_png(bytes.view_of()) {
+                                return bytes
+                            }
+                            rpc_err = "screen.screenshot returned non-PNG image bytes"
+                        }
+                        .Err(TransportError { message }) => {
+                            rpc_err = message
+                        }
+                    }
+                }
+                .Err(TransportError { message }) => {
+                    rpc_err = message
+                }
+            }
+            vphone_temp_png_screenshot_fallback(sock_path) catch {
+                TransportError { message } => {
+                    fail TransportError { message: "vphone screenshot failed ($rpc_err); fallback failed: $message" }
+                }
+            }
+        }
+    }
+}
+
+/// Blood effect layer binding DeviceTransport to a local vphone 3.x / vphone-blood Unix domain socket.
+pub layer VphoneTransport(
+    move sock_path: str,
+    protocol: VphoneProtocol,
+): DeviceTransport needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn platform() -> Platform {
+        Platform.Ios
+    }
+    fn read_screen() -> RawScreen fails { TransportError } {
+        vphone_read_screen(sock_path, protocol)?
+    }
+    fn tap(point: Point) fails { TransportError } {
+        vphone_tap(sock_path, protocol, point)?
+    }
+    fn long_tap(point: Point, duration_ms: u32) fails { TransportError } {
+        vphone_long_tap(sock_path, protocol, point, duration_ms)?
+    }
+    fn check_untargeted_type() fails { TransportError } {
+    }
+    fn type_text(text: str, clear: bool) fails { TransportError } {
+        vphone_type_text(sock_path, protocol, text, clear)?
+    }
+    fn set_value(_frame: Frame, _value: str) fails { TransportError } {
+        fail TransportError { message: "set_value is not supported by the vphone driver" }
+    }
+    fn swipe(start: Point, end: Point, duration_ms: u32) fails { TransportError } {
+        vphone_swipe(sock_path, protocol, start, end, duration_ms)?
+    }
+    fn key(key_name: Option<str>, key_code: Option<u32>) fails { TransportError } {
+        if key_code.is_some() {
+            fail TransportError { message: "numeric keyCode is not supported on iOS" }
+        }
+        let .Some(name) = key_name else {
+            fail TransportError { message: "key requires a key name on iOS" }
+        }
+        vphone_press_key(sock_path, protocol, name)?
+    }
+    fn back() fails { TransportError } {
+        fail TransportError {
+            message: "iOS has no hardware back button; tap an in-app Back button by ref or swipe right from the left edge",
+        }
+    }
+    fn home() fails { TransportError } {
+        vphone_press_key(sock_path, protocol, "home")?
+    }
+    fn recent() fails { TransportError } {
+        fail TransportError {
+            message: "app switcher key is not supported on iOS; use `blood-phone press home` or `blood-phone open <app>`",
+        }
+    }
+    fn open_app(app: str, activity: Option<str>) fails { TransportError } {
+        if activity.is_some() {
+            fail TransportError { message: "activity is not supported on iOS" }
+        }
+        vphone_open_app(sock_path, protocol, app)?
+    }
+}

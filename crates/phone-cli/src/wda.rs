@@ -25,7 +25,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::wda::WdaStatus;
-use lusor_format::Platform;
 use lusor_ios_native::{same_udid, start_usbmux_forward, UsbmuxForwardHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,7 +40,7 @@ use crate::ios_native::{
     auto_enable_ios_wifi_best_effort, find_executable_on_path, probe_wda_ready,
 };
 use crate::output::{
-    write_json_stdout, write_stderr_line, write_stdout_line, CliError, CommandOutput, EXIT_OK,
+    emit_interactive_notice, write_json_stdout, write_stdout_line, CliError, CommandOutput, EXIT_OK,
 };
 
 /// Default loopback TCP port bound by `phone wda`.
@@ -87,6 +86,9 @@ pub struct SimulatorDevice {
     pub name: String,
     /// Formatted runtime label (for example `iOS 18.2`).
     pub runtime: String,
+    /// Raw `CoreSimulator` runtime identifier key (for example `com.apple.CoreSimulator.SimRuntime.tvOS-18-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_identifier: Option<String>,
     /// Simulator state (`Booted`).
     pub state: String,
     /// `CoreSimulator` device type identifier (for example `com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4`).
@@ -710,7 +712,7 @@ pub fn parse_booted_simulators(raw: &[u8]) -> Result<Vec<SimulatorDevice>, Strin
     let mut booted = Vec::new();
     if let Some(runtimes) = json.get("devices").and_then(Value::as_object) {
         for (runtime_key, devices) in runtimes {
-            let runtime = format_sim_runtime(runtime_key);
+            let trimmed_runtime_key = runtime_key.trim();
             let Some(list) = devices.as_array() else {
                 continue;
             };
@@ -736,6 +738,17 @@ pub fn parse_booted_simulators(raw: &[u8]) -> Result<Vec<SimulatorDevice>, Strin
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("iOS Simulator");
+                let raw_runtime_id = if trimmed_runtime_key.is_empty() {
+                    item.get("runtime")
+                        .or_else(|| item.get("runtimeIdentifier"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                } else {
+                    Some(trimmed_runtime_key)
+                };
+                let runtime_identifier = raw_runtime_id.map(ToString::to_string);
+                let runtime = raw_runtime_id.map_or_else(String::new, format_sim_runtime);
                 let device_type_identifier = item
                     .get("deviceTypeIdentifier")
                     .and_then(Value::as_str)
@@ -745,7 +758,8 @@ pub fn parse_booted_simulators(raw: &[u8]) -> Result<Vec<SimulatorDevice>, Strin
                 booted.push(SimulatorDevice {
                     udid: udid.to_string(),
                     name: name.to_string(),
-                    runtime: runtime.clone(),
+                    runtime,
+                    runtime_identifier,
                     state: "Booted".to_string(),
                     device_type_identifier,
                 });
@@ -756,7 +770,7 @@ pub fn parse_booted_simulators(raw: &[u8]) -> Result<Vec<SimulatorDevice>, Strin
     Ok(booted)
 }
 
-fn format_sim_runtime(key: &str) -> String {
+pub(crate) fn format_sim_runtime(key: &str) -> String {
     let tail = key
         .strip_prefix("com.apple.CoreSimulator.SimRuntime.")
         .unwrap_or(key);
@@ -1628,10 +1642,12 @@ pub fn run_wda(global: &GlobalOptions, action: &WdaAction) -> Result<CommandOutp
             "phone wda manages local macOS Xcode WebDriverAgent; do not combine it with --cloud",
         ));
     }
-    if global.platform == Some(Platform::Android) {
+    if global.platform == Some(crate::cli::TargetPlatform::Android)
+        || global.platform == Some(crate::cli::TargetPlatform::MacOs)
+    {
         return Err(CliError::bad_request(
             "unsupported_platform",
-            "phone wda only supports iOS devices and booted iOS Simulators, not Android",
+            "phone wda only supports iOS devices and booted iOS Simulators, not Android or macOS desktop",
         ));
     }
 
@@ -2437,10 +2453,14 @@ fn run_wda_serve_inner(
                                 state.supervisor_pid
                             ));
                             if let Some(lp) = &state.log_path {
-                                write_stderr_line(&format!(
-                                    "serving in foreground (log: {lp}); press Ctrl-C or run `phone wda stop --port {}` to stop",
-                                    spec.port
-                                ));
+                                emit_interactive_notice(
+                                    &format!(
+                                        "serving in foreground (log: {lp}); press Ctrl-C or run `phone wda stop --port {}` to stop",
+                                        spec.port
+                                    ),
+                                    false,
+                                    false,
+                                );
                             }
                         }
                     }

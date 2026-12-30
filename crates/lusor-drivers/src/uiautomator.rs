@@ -186,7 +186,7 @@ impl<'a> Iterator for TagScanner<'a> {
                 cursor += 1;
             }
             let name = &self.xml[name_start..cursor];
-            if name != "hierarchy" && name != "node" {
+            if !matches!(name, "display" | "window" | "hierarchy" | "node") {
                 self.pos = cursor.max(start + 1);
                 continue;
             }
@@ -366,6 +366,119 @@ pub fn uiautomator_rotation(xml: &str) -> u32 {
     0
 }
 
+#[derive(Default)]
+struct WindowInfo<'a> {
+    parent: Option<usize>,
+    default_display: bool,
+    active: bool,
+    application: bool,
+    layer: i64,
+    package: Option<&'a str>,
+}
+
+impl<'a> WindowInfo<'a> {
+    fn parse(raw: &'a str, parent: Option<usize>, default_display: bool) -> Self {
+        let mut window = Self {
+            parent,
+            default_display,
+            ..Self::default()
+        };
+        visit_attributes(raw, |key, val| match key {
+            "active" => window.active = val == "true",
+            "type" => window.application = val == "TYPE_APPLICATION",
+            "layer" => window.layer = val.parse().unwrap_or(0),
+            _ => {}
+        });
+        window
+    }
+}
+
+fn display_is_default(attrs_raw: &str) -> bool {
+    let mut is_default = false;
+    visit_attributes(attrs_raw, |key, val| {
+        if key == "id" {
+            is_default = val == "0";
+        }
+    });
+    is_default
+}
+
+/// Selects the windows of a `uiautomator dump --windows` document to read, in document order:
+/// the active window on the default display and, when it is an application window, its own
+/// popups such as an open menu.
+///
+/// Android lists a popup by itself and again nested in its parent window, before the parent's own
+/// hierarchy. Only the nested copy proves which window owns it, so the other copy is left out, as
+/// are non-default displays, the status bar, the keyboard, and other windows of the same app.
+///
+/// Returns `None` for a plain dump, which has no `<window>` elements.
+fn select_windows(xml: &str) -> Option<Vec<bool>> {
+    let mut windows: Vec<WindowInfo<'_>> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut display_stack: Vec<bool> = Vec::new();
+    for token in TagScanner::new(xml) {
+        match token.name {
+            "display" if token.closing => {
+                display_stack.pop();
+            }
+            "display" if !token.self_closing => {
+                display_stack.push(display_is_default(token.attrs_raw));
+            }
+            "window" if token.closing => {
+                open.pop();
+            }
+            "window" => {
+                let default_display = display_stack.iter().all(|&is_default| is_default);
+                windows.push(WindowInfo::parse(
+                    token.attrs_raw,
+                    open.last().copied(),
+                    default_display,
+                ));
+                if !token.self_closing {
+                    open.push(windows.len() - 1);
+                }
+            }
+            "node" if !token.closing => {
+                let current = open.last().map(|&index| &mut windows[index]);
+                if let Some(window) = current.filter(|w| w.package.is_none()) {
+                    window.package = RawNodeAttrs::parse(token.attrs_raw)
+                        .package
+                        .filter(|package| !package.is_empty());
+                }
+            }
+            _ => {}
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let mut selected = vec![false; windows.len()];
+    if let Some(active) = windows
+        .iter()
+        .position(|w| w.default_display && w.active && w.package.is_some())
+    {
+        selected[active] = true;
+        if windows[active].application {
+            for (index, window) in windows.iter().enumerate() {
+                if window.default_display
+                    && window.parent == Some(active)
+                    && window.application
+                    && window.layer > windows[active].layer
+                    && window.package == windows[active].package
+                {
+                    selected[index] = true;
+                }
+            }
+        }
+    }
+    Some(selected)
+}
+
+/// Whether a `uiautomator dump --windows` document includes an active window with content.
+pub(crate) fn has_active_window(xml: &str) -> bool {
+    select_windows(xml).is_some_and(|selected| selected.contains(&true))
+}
+
 fn resolve_dominant_package(
     counts: &HashMap<String, usize>,
     order: Vec<String>,
@@ -482,8 +595,31 @@ fn parse_uiautomator_internal(
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut system_ui_count = 0usize;
+    let selected_windows = select_windows(xml);
+    let mut window_index = 0usize;
+    let mut open_windows: Vec<bool> = Vec::new();
 
     for token in TagScanner::new(xml) {
+        if token.name == "display" {
+            continue;
+        }
+        if token.name == "window" {
+            if token.closing {
+                open_windows.pop();
+            } else {
+                if !token.self_closing {
+                    open_windows.push(selected_windows.as_ref().is_some_and(|selected| {
+                        selected.get(window_index).copied().unwrap_or(false)
+                    }));
+                }
+                window_index += 1;
+            }
+            continue;
+        }
+        if open_windows.last() == Some(&false) {
+            continue;
+        }
+
         if token.name == "hierarchy" {
             if apply_rotation && !token.closing && !saw_hierarchy {
                 saw_hierarchy = true;
@@ -722,5 +858,127 @@ mod tests {
         assert_eq!(nodes[0].text, None);
         assert_eq!(nodes[0].content_desc, None);
         assert_eq!(nodes[0].flags.password, Some(true));
+    }
+
+    fn window_xml(attrs: &str, package: &str, text: &str) -> String {
+        format!(
+            r#"<window {attrs}><hierarchy rotation="0"><node class="android.widget.FrameLayout" package="{package}" enabled="true" bounds="[0,0][1080,2340]"><node class="android.widget.TextView" package="{package}" text="{text}" clickable="true" enabled="true" bounds="[48,200][528,320]" /></node></hierarchy></window>"#
+        )
+    }
+
+    fn visible_texts(xml: &str) -> Vec<String> {
+        parse_uiautomator_hierarchy(xml, Some(ScreenSize::new(1080, 2340)))
+            .nodes
+            .into_iter()
+            .filter_map(|node| node.text)
+            .collect()
+    }
+
+    const ACTIVE_APP: &str = r#"title="Maps" active="true" layer="1" type="TYPE_APPLICATION""#;
+
+    /// Nests `child` in the active window before the window's own hierarchy, as Android 16 does.
+    fn active_window_with(child: &str) -> String {
+        window_xml(ACTIVE_APP, "com.example.maps", "Hours").replacen(
+            "<hierarchy",
+            &format!("{child}<hierarchy"),
+            1,
+        )
+    }
+
+    #[test]
+    fn reads_open_menu_nested_in_active_window_once() {
+        let menu = window_xml(
+            r#"active="false" layer="2" type="TYPE_APPLICATION""#,
+            "com.example.maps",
+            "Friday",
+        );
+        let xml = format!(
+            r#"<displays><display id="0">{menu}{}</display></displays>"#,
+            active_window_with(&menu)
+        );
+        assert!(has_active_window(&xml));
+        assert_eq!(visible_texts(&xml), ["Friday", "Hours"]);
+        let parsed = parse_uiautomator_hierarchy(&xml, Some(ScreenSize::new(1080, 2340)));
+        assert_eq!(parsed.package_name.as_deref(), Some("com.example.maps"));
+        assert_eq!(parsed.nodes[2].depth, 0);
+    }
+
+    #[test]
+    fn drops_nested_windows_that_are_not_menus_of_the_active_app() {
+        let cases = [
+            (
+                r#"active="false" layer="4" type="TYPE_SYSTEM""#,
+                "com.example.maps",
+            ),
+            (
+                r#"active="false" layer="4" type="TYPE_APPLICATION""#,
+                "com.example.other",
+            ),
+            (
+                r#"active="false" layer="0" type="TYPE_APPLICATION""#,
+                "com.example.maps",
+            ),
+        ];
+        for (attrs, package) in cases {
+            let child = window_xml(attrs, package, "Unwanted");
+            let xml = format!(
+                r#"<displays><display id="0">{}</display></displays>"#,
+                active_window_with(&child)
+            );
+            assert_eq!(visible_texts(&xml), ["Hours"], "{attrs} {package}");
+        }
+    }
+
+    #[test]
+    fn drops_windows_beside_the_active_window() {
+        for window_type in ["TYPE_APPLICATION", "TYPE_INPUT_METHOD"] {
+            let xml = format!(
+                r#"<displays><display id="0">{}{}</display></displays>"#,
+                window_xml(
+                    &format!(r#"active="false" layer="4" type="{window_type}""#),
+                    "com.example.maps",
+                    "Unwanted"
+                ),
+                window_xml(ACTIVE_APP, "com.example.maps", "Hours"),
+            );
+            assert_eq!(visible_texts(&xml), ["Hours"], "{window_type}");
+        }
+    }
+
+    #[test]
+    fn ignores_non_zero_displays_in_multi_window_dump() {
+        let secondary_only = format!(
+            r#"<displays><display id="1">{}</display></displays>"#,
+            window_xml(ACTIVE_APP, "com.example.external", "External"),
+        );
+        assert!(!has_active_window(&secondary_only));
+        assert!(visible_texts(&secondary_only).is_empty());
+
+        let both_displays = format!(
+            r#"<displays><display id="1">{}</display><display id="0">{}</display></displays>"#,
+            window_xml(ACTIVE_APP, "com.example.external", "External"),
+            window_xml(ACTIVE_APP, "com.example.maps", "Hours"),
+        );
+        assert!(has_active_window(&both_displays));
+        assert_eq!(visible_texts(&both_displays), ["Hours"]);
+    }
+
+    #[test]
+    fn selects_active_system_dialog_without_merging_nested_app_popups() {
+        let nested_app = window_xml(
+            r#"active="false" layer="5" type="TYPE_APPLICATION""#,
+            "com.google.android.permissioncontroller",
+            "NestedPopup",
+        );
+        let active_system = window_xml(
+            r#"title="Permissions" active="true" layer="2" type="TYPE_SYSTEM""#,
+            "com.google.android.permissioncontroller",
+            "Allow",
+        )
+        .replacen("<hierarchy", &format!("{nested_app}<hierarchy"), 1);
+        let xml = format!(r#"<displays><display id="0">{active_system}</display></displays>"#);
+
+        assert!(has_active_window(&xml));
+        assert_eq!(visible_texts(&xml), ["Allow"]);
     }
 }

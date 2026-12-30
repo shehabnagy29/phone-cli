@@ -550,7 +550,13 @@ impl AxReader {
         ask: Option<Ask>,
         superseded: &mut impl FnMut(Instant) -> bool,
         soft_deadline: Option<Instant>,
-    ) -> Result<(serde_json::Value, Timing, Option<Instant>)> {
+    ) -> Result<(
+        serde_json::Value,
+        Timing,
+        Option<Instant>,
+        (f64, f64),
+        Vec<(f64, f64, f64, f64)>,
+    )> {
         let t0 = Instant::now();
         let round = self
             .read_round(tcp, hs, ask, superseded, soft_deadline)
@@ -607,6 +613,6 @@ impl AxReader {
         if both {
             j["a11y_tree_full"] = serde_json::Value::String(r.tree.clone());
         }
-        Ok((j, timing, round.used_ask))
+        Ok((j, timing, round.used_ask, r.screen, r.frames))
     }
 }

@@ -1,0 +1,9 @@
+blood-phone
+Copyright (c) 2026 Lusor, Inc.
+
+Licensed under the MIT License (see LICENSE).
+
+Built with the Blood programming language and standard library
+(https://github.com/anomalyco/blood, MIT License).
+
+Zero third-party dependencies.

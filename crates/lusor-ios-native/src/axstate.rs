@@ -368,6 +368,7 @@ pub struct Rendered {
     #[allow(dead_code)]
     pub app_pid: i64,
     pub screen: (f64, f64),
+    pub frames: Vec<(f64, f64, f64, f64)>,
     pub lines: usize,
     pub keyboard: bool,
     /// `phone_state.focusedElement`: the one editable element with keyboard
@@ -379,6 +380,7 @@ pub struct Rendered {
 struct Walk {
     seen: HashSet<u64>,
     out: Vec<String>,
+    frames: Vec<(f64, f64, f64, f64)>,
     keyboard: bool,
     focused: Vec<serde_json::Value>,
 }
@@ -397,7 +399,7 @@ pub fn render(els: &[AxElem]) -> Rendered {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let app = roots.first().copied();
-    let screen = app
+    let raw_screen = app
         .and_then(|a| a.frame())
         .map(|f| (f.2, f.3))
         .unwrap_or((0.0, 0.0));
@@ -420,8 +422,11 @@ pub fn render(els: &[AxElem]) -> Rendered {
             w.keyboard = true;
         }
         let mut line = format!("{}{}", " ".repeat(2 * depth), ty);
-        if !root && let Some((x, y, w, h)) = e.frame() {
-            line.push_str(&format!(", {{{{{x:.1}, {y:.1}}}, {{{w:.1}, {h:.1}}}}}"));
+        if !root && let Some((x, y, width, height)) = e.frame() {
+            w.frames.push((x, y, width, height));
+            line.push_str(&format!(
+                ", {{{{{x:.1}, {y:.1}}}, {{{width:.1}, {height:.1}}}}}"
+            ));
         }
         let ident = one_line(&e.s(ATTR_IDENT));
         let label = one_line(&e.label());
@@ -491,7 +496,8 @@ pub fn render(els: &[AxElem]) -> Rendered {
         tree: w.out.join("\n"),
         app_label: app.map(|a| a.label()).unwrap_or_default(),
         app_pid: app.map(|a| a.pid).unwrap_or(0),
-        screen,
+        screen: raw_screen,
+        frames: w.frames,
         keyboard: w.keyboard,
         focused: if w.focused.len() == 1 {
             w.focused.pop()

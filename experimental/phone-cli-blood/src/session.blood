@@ -1,0 +1,865 @@
+namespace phone_cli_blood
+
+/// Session persistence and resume-validation error.
+@derive(Eq, Show)
+pub struct SessionError {
+    pub code: str,
+    pub message: str,
+    pub exit_code: u8,
+}
+
+/// Persisted cross-turn session file stored in ~/.blood-phone/sessions/<id>.json.
+pub struct PersistedSession {
+    pub id: str,
+    pub platform: Platform,
+    pub device: str,
+    pub wda_url: Option<str> = .None,
+    pub vphone_sock: Option<str> = .None,
+    pub seq: u64 = 0,
+    pub snapshot: Option<SnapshotScreen> = .None,
+    pub stopped: bool = false,
+}
+
+/// Derives a safe default session key from platform and device identifier.
+pub fn default_session_key(platform: Platform, device: str) -> str {
+    let prefix = platform.as_str()
+    let raw = std.text.Builder.with_capacity(64)
+    let n = std.num.min(device.len(), 64u64)
+    let i: u64 = 0
+    while i < n {
+        let b = device.byte(i)
+        if b < 128 && (std.text.is_ascii_alnum(b) || b == '-' || b == '_') {
+            raw.push_byte(b)
+        } else {
+            raw.push_byte('_')
+        }
+        i += 1
+    }
+    let s = raw.finish()
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '_' {
+        start += 1
+    }
+    while end > start && s.byte(end - 1) == '_' {
+        end -= 1
+    }
+    let trimmed = s[start..end]
+    if trimmed.is_empty() {
+        "$prefix-default"
+    } else {
+        "$prefix-$trimmed"
+    }
+}
+
+/// Validates a session identifier so it cannot traverse outside the sessions directory.
+pub fn validate_session_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0 || n > 128 || id == "." || id == ".." {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Resolves the default sessions directory ($BLOOD_PHONE_SESSION_DIR, $PHONE_CLI_SESSION_DIR, $PHONE_CLI_SESSIONS_DIR, or ~/.blood-phone/sessions).
+pub fn default_sessions_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_PHONE_SESSION_DIR") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("PHONE_CLI_SESSION_DIR") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("PHONE_CLI_SESSIONS_DIR") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    let home = std.sys.home_dir() ?? "."
+    std.path.join(std.path.join(home, ".blood-phone"), "sessions")
+}
+
+priv fn is_macos_system_symlink_ancestor(prefix: str, full_norm: str, is_macos: bool) -> bool needs { std.sys.Fs } {
+    if !is_macos || prefix == full_norm {
+        return false
+    }
+    let expected = if prefix == "/tmp" {
+        "private/tmp"
+    } else if prefix == "/var" {
+        "private/var"
+    } else if prefix == "/etc" {
+        "private/etc"
+    } else {
+        return false
+    }
+    let target_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_link(prefix)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if target_opt is .Some(target) {
+        target == expected || target == "/$expected"
+    } else {
+        false
+    }
+}
+
+/// Validates every existing prefix component of path is not a symbolic link,
+/// permitting verified macOS root system symlinks strictly as ancestor prefixes when is_macos is true.
+pub fn check_path_no_symlinks_for_os(path: str, is_macos: bool) needs { std.sys.Fs } fails { SessionError } {
+    let norm = std.path.normalize(path)
+    let n = norm.len()
+    let i: u64 = 0
+    while i < n {
+        let next_slash = std.text.find_byte_in(norm, i + 1, n, '/')
+        let prefix = norm[0..next_slash].clone()
+        if !prefix.is_empty() && prefix != "/" && prefix != "." {
+            let st_opt: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.lstat(prefix)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.NotFound {
+                        .None
+                    } else {
+                        let msg = kind.message()
+                        fail SessionError { code: "io_error", message: "failed to inspect '$prefix': $msg", exit_code: 1 }
+                    }
+                }
+            }
+            if st_opt is .Some(st) {
+                if st.kind == std.sys.FileKind.Symlink && !is_macos_system_symlink_ancestor(prefix, norm, is_macos) {
+                    fail SessionError { code: "unsafe_path", message: "refusing symbolic link in session path: $prefix", exit_code: 2 }
+                }
+            }
+        }
+        i = next_slash
+    }
+}
+
+/// Validates every existing prefix component of path is not a symbolic link.
+pub fn check_path_no_symlinks(path: str) needs { std.sys.Fs } fails { SessionError } {
+    check_path_no_symlinks_for_os(path, std.os.target() is .MacOs)?
+}
+
+priv fn verify_dir_private_mode(norm: str, st: std.sys.Stat) fails { SessionError } {
+    if st.kind == std.sys.FileKind.Symlink {
+        fail SessionError { code: "unsafe_path", message: "refusing symbolic link as session directory: '$norm'", exit_code: 2 }
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        fail SessionError { code: "unsafe_path", message: "session directory is not a directory: '$norm'", exit_code: 2 }
+    }
+    if (st.mode & 0o077u16) != 0u16 {
+        fail SessionError {
+            code: "unsafe_path",
+            message: "refusing session directory with group/other permissions (expected 0700): '$norm'",
+            exit_code: 2,
+        }
+    }
+}
+
+priv fn verify_existing_private_sessions_dir(dir: str) needs { std.sys.Fs } fails { SessionError } {
+    check_path_no_symlinks(dir)?
+    let norm = std.path.normalize(dir)
+    let st = std.sys.Fs.lstat(norm) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail SessionError { code: "not_found", message: "no session directory found at '$norm'", exit_code: 2 }
+            }
+            let msg = kind.message()
+            fail SessionError { code: "io_error", message: "failed to inspect '$norm': $msg", exit_code: 1 }
+        }
+    }
+    verify_dir_private_mode(norm, st)?
+}
+
+/// Creates and validates a 0700 sessions directory, permitting verified macOS root system symlinks
+/// strictly as ancestor prefixes when is_macos is true.
+pub fn ensure_private_sessions_dir_for_os(dir: str, is_macos: bool) needs { std.sys.Fs } fails { SessionError } {
+    check_path_no_symlinks_for_os(dir, is_macos)?
+    let norm = std.path.normalize(dir)
+    let n = norm.len()
+    let i: u64 = 0
+    while i < n {
+        let next_slash = std.text.find_byte_in(norm, i + 1, n, '/')
+        let prefix = norm[0..next_slash].clone()
+        if !prefix.is_empty() && prefix != "/" && prefix != "." {
+            let exists = std.sys.Fs.exists(prefix) catch {
+                std.sys.IoError { kind, .. } => {
+                    let msg = kind.message()
+                    fail SessionError { code: "io_error", message: "failed to inspect '$prefix': $msg", exit_code: 1 }
+                }
+            }
+            if !exists {
+                std.sys.Fs.create_dir_mode(prefix, 0o700) catch {
+                    std.sys.IoError { kind, .. } => {
+                        let msg = kind.message()
+                        fail SessionError { code: "io_error", message: "failed to create session directory '$prefix': $msg", exit_code: 1 }
+                    }
+                }
+            } else {
+                let st = std.sys.Fs.lstat(prefix) catch {
+                    std.sys.IoError { kind, .. } => {
+                        let msg = kind.message()
+                        fail SessionError { code: "io_error", message: "failed to stat '$prefix': $msg", exit_code: 1 }
+                    }
+                }
+                if st.kind == std.sys.FileKind.Symlink {
+                    if !is_macos_system_symlink_ancestor(prefix, norm, is_macos) {
+                        fail SessionError { code: "unsafe_path", message: "refusing symbolic link at '$prefix'", exit_code: 2 }
+                    }
+                } else if st.kind != std.sys.FileKind.Dir {
+                    fail SessionError { code: "unsafe_path", message: "session ancestor is not a directory: '$prefix'", exit_code: 2 }
+                }
+            }
+        }
+        i = next_slash
+    }
+    let final_st = std.sys.Fs.lstat(norm) catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail SessionError { code: "io_error", message: "failed to stat '$norm': $msg", exit_code: 1 }
+        }
+    }
+    verify_dir_private_mode(norm, final_st)?
+}
+
+priv fn ensure_private_sessions_dir(dir: str) needs { std.sys.Fs } fails { SessionError } {
+    ensure_private_sessions_dir_for_os(dir, std.os.target() is .MacOs)?
+}
+
+/// Exclusive per-session advisory file lock held across load/execute/save and --stop.
+pub linear struct SessionLock {
+    fd: std.os.Fd,
+}
+
+/// Acquires a non-blocking exclusive advisory lock on <sessions_dir>/<id>.lock.
+/// Refuses symlinks and non-regular files; fails with code "busy" when another process holds the lock.
+pub fn acquire_session_lock(sessions_dir: str, id: str) -> SessionLock needs { std.sys.Fs } fails { SessionError } {
+    if !validate_session_id(id) {
+        fail SessionError {
+            code: "bad_request",
+            message: "invalid --id \"$id\": use letters, digits, hyphens, underscores, or dots only",
+            exit_code: 2,
+        }
+    }
+    ensure_private_sessions_dir(sessions_dir)?
+    let lock_path = std.path.join(sessions_dir, "$id.lock")
+    check_path_no_symlinks(lock_path)?
+
+    let fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(lock_path),
+        std.sys.OpenHow.ReadWriteCreateNoFollow,
+        0o600,
+    ) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Invalid {
+                fail SessionError { code: "unsafe_path", message: "refusing unsafe session lock path: $lock_path", exit_code: 2 }
+            }
+            let msg = kind.message()
+            fail SessionError { code: "io_error", message: "failed to open session lock '$lock_path': $msg", exit_code: 1 }
+        }
+    }
+
+    let err_opt: Option<SessionError> = try {
+        let st = std.sys.Fs.stat_fd(fd) catch {
+            std.sys.IoError { kind, .. } => {
+                let msg = kind.message()
+                fail SessionError { code: "io_error", message: "failed to stat session lock '$lock_path': $msg", exit_code: 1 }
+            }
+        }
+        if st.kind != std.sys.FileKind.File {
+            fail SessionError { code: "unsafe_path", message: "session lock path is not a regular file: $lock_path", exit_code: 2 }
+        }
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    fail SessionError {
+                        code: "busy",
+                        message: "interact \"$id\" already has a turn or --stop running; wait for it to finish before starting another",
+                        exit_code: 1,
+                    }
+                }
+                let msg = kind.message()
+                fail SessionError { code: "io_error", message: "failed to lock session '$id': $msg", exit_code: 1 }
+            }
+        }
+        .None
+    } catch {
+        e => .Some(move e),
+    }
+
+    if err_opt is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        fail err
+    }
+    SessionLock { fd }
+}
+
+/// Releases and closes an acquired SessionLock. The lock file stays in place to keep inode identity stable.
+pub fn release_session_lock(move lock: SessionLock) needs { std.sys.Fs } {
+    let SessionLock { fd } = move lock
+    let _ = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn session_is_ios_wda(saved: PersistedSession) -> bool {
+    if saved.platform != Platform.Ios {
+        return false
+    }
+    if saved.wda_url.is_some() {
+        return true
+    }
+    let lower = std.text.ascii_lower_str(saved.device.trim())
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Validates that any explicit --device, --wda-url, or --vphone-sock passed with an existing --id matches the saved session.
+/// Fails closed (exit 2) on any conflicting flag or platform/socket mismatch.
+pub fn validate_resume_target(
+    saved: PersistedSession,
+    explicit_device: Option<str>,
+    explicit_wda_url: Option<str>,
+    explicit_vphone_sock: Option<str>,
+) fails { SessionError } {
+    let target_flags: u64 = (if explicit_device.is_some() { 1 } else { 0 })
+        + (if explicit_wda_url.is_some() { 1 } else { 0 })
+        + (if explicit_vphone_sock.is_some() { 1 } else { 0 })
+    if target_flags > 1 {
+        fail SessionError {
+            code: "bad_request",
+            message: "pass only one of --device, --wda-url, or --vphone-sock",
+            exit_code: 2,
+        }
+    }
+
+    if saved.vphone_sock is .Some(saved_sock) {
+        let saved_norm = std.path.normalize(saved_sock)
+        if explicit_wda_url is .Some(raw_wda) {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to vphone socket \"$saved_norm\", not --wda-url \"$raw_wda\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+        if explicit_vphone_sock is .Some(raw_vs) {
+            let norm_vs = std.path.normalize(raw_vs.trim())
+            if norm_vs != saved_norm {
+                fail SessionError {
+                    code: "device_mismatch",
+                    message: "session \"${saved.id}\" is bound to vphone socket \"$saved_norm\", not \"$norm_vs\"; nothing was sent",
+                    exit_code: 2,
+                }
+            }
+        }
+        if explicit_device is .Some(raw_dev) {
+            let dev = raw_dev.trim()
+            let dev_norm = std.path.normalize(dev)
+            let matches_prefixed = if dev.starts_with("vphone:") {
+                let tail_s = dev[7..dev.len()].clone()
+                std.path.normalize(tail_s) == saved_norm
+            } else {
+                false
+            }
+            let matches_sock = dev_norm == saved_norm || matches_prefixed
+            let matches_id = dev == saved.device
+                || std.text.ascii_lower_str(dev) == std.text.ascii_lower_str(saved.device)
+                || (saved.device.starts_with("vphone:") && dev == saved.device[7..saved.device.len()])
+            if !matches_sock && !matches_id {
+                fail SessionError {
+                    code: "device_mismatch",
+                    message: "session \"${saved.id}\" is bound to vphone device \"${saved.device}\" ($saved_norm), not \"$dev\"; nothing was sent",
+                    exit_code: 2,
+                }
+            }
+        }
+        return
+    }
+
+    if explicit_vphone_sock is .Some(raw_vs) {
+        let norm_vs = std.path.normalize(raw_vs.trim())
+        fail SessionError {
+            code: "device_mismatch",
+            message: "session \"${saved.id}\" is bound to ${saved.platform.as_str()} device \"${saved.device}\", not --vphone-sock \"$norm_vs\"; nothing was sent",
+            exit_code: 2,
+        }
+    }
+
+    let saved_is_wda = session_is_ios_wda(saved)
+    if explicit_wda_url is .Some(raw_wda) {
+        let parsed = parse_loopback_wda_url(raw_wda) catch {
+            TransportError { message } => fail SessionError { code: "bad_request", message, exit_code: 2 },
+        }
+        if !saved_is_wda {
+            let bound_desc = if saved.platform == Platform.Android {
+                "android device \"${saved.device}\""
+            } else {
+                "native iOS device \"${saved.device}\""
+            }
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to $bound_desc, not --wda-url \"${parsed.normalized}\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+        let saved_wda = saved.wda_url ?? saved.device
+        if parsed.normalized != saved_wda {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to iOS WDA \"$saved_wda\", not \"${parsed.normalized}\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+    }
+    if explicit_device is .Some(raw_dev) {
+        let dev = raw_dev.trim()
+        let lower = std.text.ascii_lower_str(dev)
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let parsed = parse_loopback_wda_url(dev) catch {
+                TransportError { message } => fail SessionError { code: "bad_request", message, exit_code: 2 },
+            }
+            let saved_wda = saved.wda_url ?? saved.device
+            if !saved_is_wda || parsed.normalized != saved_wda {
+                fail SessionError {
+                    code: "device_mismatch",
+                    message: "session \"${saved.id}\" is bound to ${saved.platform.as_str()} device \"${saved.device}\", not \"${parsed.normalized}\"; nothing was sent",
+                    exit_code: 2,
+                }
+            }
+        } else if saved.platform == Platform.Android {
+            if dev != saved.device {
+                fail SessionError {
+                    code: "device_mismatch",
+                    message: "session \"${saved.id}\" is bound to android device \"${saved.device}\", not \"$dev\"; nothing was sent",
+                    exit_code: 2,
+                }
+            }
+        } else if saved_is_wda {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to iOS WDA \"${saved.device}\", not \"$dev\"; nothing was sent",
+                exit_code: 2,
+            }
+        } else if !same_ios_udid(dev, saved.device) {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to native iOS device \"${saved.device}\", not \"$dev\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+    }
+}
+
+/// Verifies under the session lock that an already resolved target matches the persisted session binding.
+pub fn verify_resolved_session_binding(
+    saved: PersistedSession,
+    resolved_platform: Platform,
+    resolved_device: str,
+    resolved_wda_url: Option<str>,
+    resolved_vphone_sock: Option<str>,
+) fails { SessionError } {
+    if saved.vphone_sock is .Some(saved_sock) {
+        let saved_norm = std.path.normalize(saved_sock)
+        let .Some(res_sock) = resolved_vphone_sock else {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to vphone socket \"$saved_norm\", not ${resolved_platform.as_str()} device \"$resolved_device\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+        let res_norm = std.path.normalize(res_sock)
+        if res_norm != saved_norm {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to vphone socket \"$saved_norm\", not \"$res_norm\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+        return
+    }
+
+    if resolved_vphone_sock is .Some(res_sock) {
+        let res_norm = std.path.normalize(res_sock)
+        fail SessionError {
+            code: "device_mismatch",
+            message: "session \"${saved.id}\" is bound to ${saved.platform.as_str()} device \"${saved.device}\", not vphone socket \"$res_norm\"; nothing was sent",
+            exit_code: 2,
+        }
+    }
+
+    let saved_is_wda = session_is_ios_wda(saved)
+    if saved_is_wda {
+        let saved_wda = saved.wda_url ?? saved.device
+        let .Some(res_wda) = resolved_wda_url else {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to iOS WDA \"$saved_wda\", not ${resolved_platform.as_str()} device \"$resolved_device\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+        if res_wda != saved_wda {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to iOS WDA \"$saved_wda\", not \"$res_wda\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+        return
+    }
+
+    if resolved_wda_url is .Some(res_wda) {
+        fail SessionError {
+            code: "device_mismatch",
+            message: "session \"${saved.id}\" is bound to ${saved.platform.as_str()} device \"${saved.device}\", not iOS WDA \"$res_wda\"; nothing was sent",
+            exit_code: 2,
+        }
+    }
+
+    if saved.platform != resolved_platform {
+        fail SessionError {
+            code: "device_mismatch",
+            message: "session \"${saved.id}\" is bound to ${saved.platform.as_str()} device \"${saved.device}\", not ${resolved_platform.as_str()} device \"$resolved_device\"; nothing was sent",
+            exit_code: 2,
+        }
+    }
+
+    if saved.platform == Platform.Android {
+        if resolved_device != saved.device {
+            fail SessionError {
+                code: "device_mismatch",
+                message: "session \"${saved.id}\" is bound to android device \"${saved.device}\", not \"$resolved_device\"; nothing was sent",
+                exit_code: 2,
+            }
+        }
+    } else if !same_ios_udid(resolved_device, saved.device) {
+        fail SessionError {
+            code: "device_mismatch",
+            message: "session \"${saved.id}\" is bound to native iOS device \"${saved.device}\", not \"$resolved_device\"; nothing was sent",
+            exit_code: 2,
+        }
+    }
+}
+
+/// Writes a SnapshotScreen into a JSON writer.
+pub fn write_snapshot_json(mut w: std.json.Writer, snap: SnapshotScreen) {
+    w.begin_object()
+    w.field_u64("seq", snap.seq)
+    if snap.size is .Some(sz) {
+        w.key("size")
+        w.begin_object()
+        w.field_u64("width", sz.width.to_u64())
+        w.field_u64("height", sz.height.to_u64())
+        w.end_object()
+    }
+    if snap.app is .Some(a) {
+        w.field_str("app", a)
+    }
+    w.key("elements")
+    w.begin_array()
+    for el in snap.elements {
+        w.begin_object()
+        if el.ref_id is .Some(r) {
+            w.field_str("ref", r)
+        }
+        w.key("frame")
+        w.begin_array()
+        w.i64(el.frame.x)
+        w.i64(el.frame.y)
+        w.i64(el.frame.width)
+        w.i64(el.frame.height)
+        w.end_array()
+        if el.text is .Some(t) {
+            w.field_str("text", t)
+        }
+        if el.desc is .Some(d) {
+            w.field_str("desc", d)
+        }
+        if el.id is .Some(rid) {
+            w.field_str("id", rid)
+        }
+        w.field_str("class", el.class_name)
+        if el.value is .Some(v) {
+            w.field_str("value", v)
+        }
+        if el.interactive {
+            w.field_bool("interactive", true)
+        }
+        if el.checked is .Some(c) {
+            w.field_bool("checked", c)
+        }
+        if el.selected is .Some(s) {
+            w.field_bool("selected", s)
+        }
+        if el.disabled is .Some(d) {
+            w.field_bool("disabled", d)
+        }
+        if el.range is .Some(r) {
+            w.key("range")
+            w.begin_object()
+            w.field_f64("current", r.current)
+            w.field_f64("min", r.min)
+            w.field_f64("max", r.max)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if snap.formatted is .Some(f) {
+        w.field_str("formatted", f)
+    }
+    w.end_object()
+}
+
+priv fn parse_range_json(rv: std.json.Value) -> Option<NodeRange> {
+    if rv.is_null() {
+        return .None
+    }
+    let .Some(cv) = rv.get_view("current") else { return .None }
+    let .Some(mnv) = rv.get_view("min") else { return .None }
+    let .Some(mxv) = rv.get_view("max") else { return .None }
+    let .Some(cur) = cv.as_f64() else { return .None }
+    let .Some(mn) = mnv.as_f64() else { return .None }
+    let .Some(mx) = mxv.as_f64() else { return .None }
+    .Some(NodeRange { current: cur, min: mn, max: mx })
+}
+
+priv fn parse_snapshot_json(val: std.json.Value) -> Option<SnapshotScreen> {
+    let .Some(seq_v) = val.get_view("seq") else { return .None }
+    let .Some(seq) = seq_v.as_u64() else { return .None }
+    let size: Option<ScreenSize> = .None
+    if val.get_view("size") is .Some(szv) {
+        if szv.get_view("width") is .Some(wv) {
+            if szv.get_view("height") is .Some(hv) {
+                if wv.as_u64() is .Some(w) {
+                    if hv.as_u64() is .Some(h) {
+                        size = .Some(ScreenSize { width: w.to_u32(), height: h.to_u32() })
+                    }
+                }
+            }
+        }
+    }
+    let app: Option<str> = if val.get_view("app") is .Some(av) { av.as_str() } else { .None }
+    let formatted: Option<str> = if val.get_view("formatted") is .Some(fv) { fv.as_str() } else { .None }
+    let elements: Vec<InteractElement> = []
+    if val.get_view("elements") is .Some(arr) {
+        let len = arr.len()
+        let i: u64 = 0
+        while i < len {
+            if arr.at_view(i) is .Some(ev) {
+                let frame = Frame { x: 0, y: 0, width: 0, height: 0 }
+                if ev.get_view("frame") is .Some(fv) {
+                    if fv.len() == 4 {
+                        let fx = if fv.at_view(0) is .Some(v0) { v0.as_i64() ?? 0 } else { 0 }
+                        let fy = if fv.at_view(1) is .Some(v1) { v1.as_i64() ?? 0 } else { 0 }
+                        let fw = if fv.at_view(2) is .Some(v2) { v2.as_i64() ?? 0 } else { 0 }
+                        let fh = if fv.at_view(3) is .Some(v3) { v3.as_i64() ?? 0 } else { 0 }
+                        frame = Frame { x: fx, y: fy, width: fw, height: fh }
+                    }
+                }
+                let ref_id: Option<str> = if ev.get_view("ref") is .Some(rv) { rv.as_str() } else { .None }
+                let text: Option<str> = if ev.get_view("text") is .Some(tv) { tv.as_str() } else { .None }
+                let desc: Option<str> = if ev.get_view("desc") is .Some(dv) { dv.as_str() } else { .None }
+                let id: Option<str> = if ev.get_view("id") is .Some(iv) { iv.as_str() } else { .None }
+                let cls = if ev.get_view("class") is .Some(cv) { cv.as_str() ?? "" } else { "" }
+                let value: Option<str> = if ev.get_view("value") is .Some(vv) { vv.as_str() } else { .None }
+                let interactive = if ev.get_view("interactive") is .Some(iv) { iv.as_bool() ?? false } else { false }
+                let checked: Option<bool> = if ev.get_view("checked") is .Some(cv) { cv.as_bool() } else { .None }
+                let selected: Option<bool> = if ev.get_view("selected") is .Some(sv) { sv.as_bool() } else { .None }
+                let disabled: Option<bool> = if ev.get_view("disabled") is .Some(dv) { dv.as_bool() } else { .None }
+                let range: Option<NodeRange> = if ev.get_view("range") is .Some(rv) {
+                    parse_range_json(rv.to_owned())
+                } else {
+                    .None
+                }
+                elements.push(InteractElement {
+                    ref_id,
+                    frame,
+                    text,
+                    desc,
+                    id,
+                    class_name: cls,
+                    value,
+                    range,
+                    interactive,
+                    checked,
+                    selected,
+                    disabled,
+                })
+            }
+            i += 1
+        }
+    }
+    .Some(SnapshotScreen { seq, size, app, elements, formatted })
+}
+
+/// Encodes a PersistedSession as pretty JSON.
+pub fn encode_session_json(session: PersistedSession) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", session.id)
+    w.field_str("platform", session.platform.as_str())
+    w.field_str("device", session.device)
+    if session.wda_url is .Some(u) {
+        w.field_str("wdaUrl", u)
+    }
+    if session.vphone_sock is .Some(vs) {
+        w.field_str("vphoneSock", vs)
+    }
+    w.field_u64("seq", session.seq)
+    if session.snapshot is .Some(snap) {
+        w.key("snapshot")
+        write_snapshot_json(mut w, snap)
+    }
+    w.field_bool("stopped", session.stopped)
+    w.end_object()
+    let raw = w.finish()
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+/// Loads a persisted session from <sessions_dir>/<id>.json, refusing unsafe session directories and symlinks.
+pub fn load_session(sessions_dir: str, id: str) -> PersistedSession needs { std.sys.Fs } fails { SessionError } {
+    if !validate_session_id(id) {
+        fail SessionError {
+            code: "bad_request",
+            message: "invalid --id \"$id\": use letters, digits, hyphens, underscores, or dots only",
+            exit_code: 2,
+        }
+    }
+    verify_existing_private_sessions_dir(sessions_dir)?
+    let path = std.path.join(sessions_dir, "$id.json")
+    check_path_no_symlinks(path)?
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail SessionError { code: "not_found", message: "no session \"$id\" found in $sessions_dir", exit_code: 2 }
+            }
+            let msg = kind.message()
+            fail SessionError { code: "io_error", message: "failed to inspect session file: $msg", exit_code: 1 }
+        }
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        fail SessionError { code: "unsafe_path", message: "refusing symbolic link at session file: $path", exit_code: 2 }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail SessionError { code: "unsafe_path", message: "session path is not a regular file: $path", exit_code: 2 }
+    }
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16_777_216) catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail SessionError { code: "io_error", message: "failed to read session file: $msg", exit_code: 1 }
+        }
+    }
+    let raw = raw_bytes.to_str() catch {
+        std.Malformed { .. } => fail SessionError { code: "invalid_session", message: "session file is not valid UTF-8", exit_code: 2 },
+    }
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail SessionError { code: "invalid_session", message: "corrupt session JSON for \"$id\"", exit_code: 2 },
+    }
+    let saved_id = if val.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if saved_id != id {
+        fail SessionError { code: "invalid_session", message: "session file id mismatch for \"$id\"", exit_code: 2 }
+    }
+    let plat_str = if val.get_view("platform") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let platform = if plat_str == "android" {
+        Platform.Android
+    } else if plat_str == "ios" {
+        Platform.Ios
+    } else {
+        fail SessionError { code: "invalid_session", message: "invalid platform in session \"$id\"", exit_code: 2 }
+    }
+    let device = if val.get_view("device") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if device.is_empty() {
+        fail SessionError { code: "invalid_session", message: "missing device in session \"$id\"", exit_code: 2 }
+    }
+    let wda_url: Option<str> = if val.get_view("wdaUrl") is .Some(v) { v.as_str() } else { .None }
+    let vphone_sock: Option<str> = if val.get_view("vphoneSock") is .Some(v) { v.as_str() } else { .None }
+    let seq = if val.get_view("seq") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let stopped = if val.get_view("stopped") is .Some(v) { v.as_bool() ?? false } else { false }
+    let snapshot: Option<SnapshotScreen> = if val.get_view("snapshot") is .Some(sv) {
+        parse_snapshot_json(sv.to_owned())
+    } else {
+        .None
+    }
+
+    PersistedSession {
+        id: saved_id,
+        platform,
+        device,
+        wda_url,
+        vphone_sock,
+        seq,
+        snapshot,
+        stopped,
+    }
+}
+
+/// Loads a persisted session if it exists, returning None on NotFound.
+pub fn load_session_optional(sessions_dir: str, id: str) -> Option<PersistedSession> needs { std.sys.Fs } fails { SessionError } {
+    try {
+        .Some(load_session(sessions_dir, id)?)
+    } catch {
+        SessionError { code, message, exit_code } => {
+            if code == "not_found" {
+                .None
+            } else {
+                fail SessionError { code, message, exit_code }
+            }
+        }
+    }
+}
+
+/// Saves a PersistedSession atomically with 0700 directory and 0600 file permissions, refusing symlinks.
+pub fn save_session(sessions_dir: str, session: PersistedSession) needs { std.sys.Fs } fails { SessionError } {
+    if !validate_session_id(session.id) {
+        fail SessionError {
+            code: "bad_request",
+            message: "invalid --id \"${session.id}\"",
+            exit_code: 2,
+        }
+    }
+    ensure_private_sessions_dir(sessions_dir)?
+    let path = std.path.join(sessions_dir, "${session.id}.json")
+    check_path_no_symlinks(path)?
+
+    let body = "${encode_session_json(session)}\n"
+    let af = std.sys.AtomicFile.create(path, 0o600) catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail SessionError { code: "io_error", message: "failed to stage session file: $msg", exit_code: 1 }
+        }
+    }
+    let write_res = try {
+        af.write_all(body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_res {
+        af.abort()
+        fail SessionError { code: "io_error", message: "failed to write session file", exit_code: 1 }
+    }
+    af.commit() catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail SessionError { code: "io_error", message: "failed to commit session file: $msg", exit_code: 1 }
+        }
+    }
+}

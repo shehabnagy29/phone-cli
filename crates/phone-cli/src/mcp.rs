@@ -1,26 +1,86 @@
-//! Stdio JSON-RPC 2.0 MCP server (`phone mcp`).
+//! Stdio and loopback Streamable HTTP JSON-RPC 2.0 MCP server (`phone mcp`).
 //!
 //! Handles `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`
 //! for all 15 phone tools (plus backwards-compatible `phone_cdp` alias), working identically
 //! locally or with `--cloud`.
+//!
+//! - `phone mcp` runs the zero-config stdio transport.
+//! - `phone mcp --http [127.0.0.1:<port>] [--bearer-token-env <VAR>]` runs a loopback-only
+//!   Streamable HTTP MCP server (`POST`/`GET`/`DELETE /mcp`) with `Mcp-Session-Id` session
+//!   isolation, strict `Host`/`Origin`/`Sec-Fetch-Site` DNS-rebinding guards, and optional
+//!   constant-time Bearer token auth read from an environment variable.
+//! - `phone mcp add` / `phone add-mcp` / `phone mcp --print-config` prints zero-network client
+//!   configuration snippets for Claude Code, Cursor, Codex, and Pi.
 
-use std::io::{self, BufRead, Write};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::{self, BufRead, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use lusor_drivers::interact::{Point, Selector, Target};
-use lusor_format::Platform;
 use serde_json::{json, Value};
+use url::Url;
 
+use crate::browser_bridge::{is_allowed_ws_origin, is_valid_loopback_host};
 use crate::cli::{
     normalize_press_key_name, BrowserProtocol, CdpAction, Command, DevicesAction, Direction,
-    DoctorTarget, GlobalOptions, MapAction, MapInput, MapShowFormat, OutputFormat,
-    SnapshotScreenshotSpec, SwipeSpec, TapSpec, TypeSpec, VERSION,
+    DoctorTarget, GlobalOptions, LongTapSpec, MapAction, MapInput, MapShowFormat, McpClient,
+    OutputFormat, SnapshotReadMode, SnapshotScreenshotSpec, SnapshotSomSpec, SwipeSpec, TapSpec,
+    TargetPlatform, TypeSpec, VERSION,
 };
 use crate::dispatch_command;
-use crate::output::{CliError, CommandOutput, EXIT_OK};
+use crate::lease::validate_wait_secs;
+use crate::live::{constant_time_eq, generate_csrf_token};
+use crate::output::{emit_interactive_notice, write_stdout_line, CliError, CommandOutput, EXIT_OK};
+use crate::session::validate_session_key;
+use crate::vision::sha256_bytes_hex;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const STREAMABLE_HTTP_PROTOCOL_VERSION: &str = "2025-03-26";
+const SUPPORTED_HTTP_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Default loopback bind address for `phone mcp --http`.
+pub const DEFAULT_MCP_HTTP_BIND: &str = "127.0.0.1:8788";
+/// Default Streamable HTTP MCP endpoint URL for `phone mcp add --http`.
+pub const DEFAULT_MCP_HTTP_URL: &str = "http://127.0.0.1:8788/mcp";
+/// Maximum accepted HTTP request header section size in bytes (64 KiB).
+pub const MAX_MCP_HTTP_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum accepted HTTP header count per request.
+pub const MAX_MCP_HTTP_HEADERS: usize = 128;
+/// Maximum accepted HTTP request body size in bytes (4 MiB).
+pub const MAX_MCP_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent active HTTP connections.
+pub const MAX_MCP_HTTP_CONNECTIONS: usize = 32;
+/// Maximum concurrent tracked `Mcp-Session-Id` sessions.
+pub const MAX_MCP_HTTP_SESSIONS: usize = 256;
+
+const MCP_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MCP_HTTP_READ_POLL_SLICE: Duration = Duration::from_millis(200);
+const MCP_HTTP_ACCEPT_POLL_SLICE: Duration = Duration::from_millis(25);
+const MCP_HTTP_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+const MCP_HTTP_SESSION_IDLE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const MCP_MAP_PATH_REJECTED_MSG: &str =
     "phone_map_* over MCP accepts inline 'map' JSON only and does not read host files; use CLI 'phone map ... <path>' locally";
+const MCP_X86SIM_BIN_REJECTED_MSG: &str =
+    "x86simBin is not accepted in MCP tool arguments; configure the x86sim executable at startup via --x86sim-bin, X86SIM_BIN, or PATH";
+const MCP_VISION_OVERRIDE_REJECTED_MSG: &str =
+    "vision binary, dylib, cache directory, output path, and model URL overrides are not accepted in MCP tool arguments; configure local vision models on the host via `phone setup vision`";
+const MCP_VISION_FORBIDDEN_KEYS: &[&str] = &[
+    "visionBin",
+    "visionOnnxBin",
+    "onnxBin",
+    "ortDylibPath",
+    "visionModelUrl",
+    "modelUrl",
+    "visionDir",
+    "somOut",
+    "somPath",
+];
 
 /// Runs the stdio MCP JSON-RPC 2.0 loop until EOF on stdin.
 #[must_use]
@@ -125,10 +185,53 @@ where
     }
 }
 
+fn namespace_http_session_key(
+    http_session_key: &str,
+    requested: Option<&str>,
+) -> Result<String, CliError> {
+    let Some(trimmed) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(http_session_key.to_string());
+    };
+    validate_session_key(trimmed)?;
+    let combined = format!("{http_session_key}--{trimmed}");
+    if combined.len() <= 128 {
+        Ok(combined)
+    } else {
+        let digest = sha256_bytes_hex(trimmed.as_bytes());
+        Ok(format!("{http_session_key}--{}", &digest[..32]))
+    }
+}
+
+struct McpHttpCallContext<'a> {
+    session_namespace: &'a str,
+    authenticated: bool,
+}
+
+fn mcp_call_targets_macos_desktop(global: &GlobalOptions, cmd: &Command) -> bool {
+    global.platform == Some(TargetPlatform::MacOs)
+        || matches!(cmd, Command::Doctor(DoctorTarget::MacOs))
+        || (global.platform.is_none()
+            && crate::backend::device_resolves_to_macos(global.device.as_deref()))
+}
+
 fn handle_tools_call<F>(
     req_id: &Value,
     params: &Value,
     defaults: &GlobalOptions,
+    executor: &F,
+) -> Value
+where
+    F: Fn(&GlobalOptions, &Command) -> Result<CommandOutput, CliError>,
+{
+    handle_tools_call_with_http_namespace(req_id, params, defaults, None, executor)
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_tools_call_with_http_namespace<F>(
+    req_id: &Value,
+    params: &Value,
+    defaults: &GlobalOptions,
+    http_ctx: Option<McpHttpCallContext<'_>>,
     executor: &F,
 ) -> Value
 where
@@ -150,7 +253,22 @@ where
         return jsonrpc_error(req_id, -32602, MCP_MAP_PATH_REJECTED_MSG);
     }
 
-    let (global, cmd) = match parse_mcp_tool_call(name, &args, defaults) {
+    if args
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("x86simBin"))
+    {
+        return jsonrpc_error(req_id, -32602, MCP_X86SIM_BIN_REJECTED_MSG);
+    }
+
+    if args.as_object().is_some_and(|obj| {
+        MCP_VISION_FORBIDDEN_KEYS
+            .iter()
+            .any(|key| obj.contains_key(*key))
+    }) {
+        return jsonrpc_error(req_id, -32602, MCP_VISION_OVERRIDE_REJECTED_MSG);
+    }
+
+    let (mut global, cmd) = match parse_mcp_tool_call(name, &args, defaults) {
         Ok(pair) => pair,
         Err(err) => {
             let text = serde_json::to_string_pretty(&err.to_json_value())
@@ -164,6 +282,40 @@ where
             );
         }
     };
+
+    if let Some(ctx) = http_ctx {
+        if !ctx.authenticated {
+            global.disallow_macos_desktop = true;
+            if mcp_call_targets_macos_desktop(&global, &cmd) {
+                let err = crate::backend::macos_http_auth_required_error();
+                let text = serde_json::to_string_pretty(&err.to_json_value())
+                    .unwrap_or_else(|_| err.to_compact_text());
+                return jsonrpc_ok(
+                    req_id,
+                    &json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": err.to_json_value(),
+                        "isError": true
+                    }),
+                );
+            }
+        }
+        match namespace_http_session_key(ctx.session_namespace, global.session.as_deref()) {
+            Ok(scoped) => global.session = Some(scoped),
+            Err(err) => {
+                let text = serde_json::to_string_pretty(&err.to_json_value())
+                    .unwrap_or_else(|_| err.to_compact_text());
+                return jsonrpc_ok(
+                    req_id,
+                    &json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": err.to_json_value(),
+                        "isError": true
+                    }),
+                );
+            }
+        }
+    }
 
     match executor(&global, &cmd) {
         Ok(out) => {
@@ -192,6 +344,26 @@ where
                 {
                     let mime = structured
                         .pointer("/screenshot/mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": mime
+                    }));
+                }
+            }
+            if matches!(
+                cmd,
+                Command::Snapshot { som: Some(_), .. } | Command::Read { som: Some(_), .. }
+            ) {
+                if let Some(b64) = structured
+                    .pointer("/som/base64")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mime = structured
+                        .pointer("/som/mimeType")
                         .and_then(Value::as_str)
                         .unwrap_or("image/png");
                     content.push(json!({
@@ -242,16 +414,42 @@ pub fn parse_mcp_tool_call(
         }
     }
     if let Some(plat) = args.get("platform").and_then(Value::as_str) {
-        global.platform = Some(match plat.trim().to_ascii_lowercase().as_str() {
-            "ios" | "iphone" => Platform::Ios,
-            "android" => Platform::Android,
-            other => {
-                return Err(CliError::bad_request(
-                    "bad_request",
-                    format!("unknown platform \"{other}\""),
-                ));
+        global.platform = Some(TargetPlatform::parse(plat)?);
+    }
+    let parse_opt_ios_host = |key: &str| -> Result<Option<String>, CliError> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    let parsed = crate::ios_native::parse_ios_host(trimmed)
+                        .map_err(|e| CliError::bad_request("bad_request", e))?;
+                    Ok(Some(parsed.normalized()))
+                }
             }
-        });
+            Some(_) => Err(CliError::bad_request(
+                "bad_request",
+                format!("{key} must be a string (<ip-or-host>[:port])"),
+            )),
+        }
+    };
+    let chosen_ios_host = match (
+        parse_opt_ios_host("ios_host")?,
+        parse_opt_ios_host("iosHost")?,
+    ) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "cannot pass conflicting ios_host and iosHost values",
+            ));
+        }
+        (Some(host), _) | (None, Some(host)) => Some(host),
+        (None, None) => None,
+    };
+    if let Some(host) = chosen_ios_host {
+        global.ios_host = Some(host);
     }
     if let Some(wda) = args.get("wdaUrl").and_then(Value::as_str) {
         if !wda.trim().is_empty() {
@@ -268,24 +466,109 @@ pub fn parse_mcp_tool_call(
             global.vphone_url = Some(url.trim().to_string());
         }
     }
+    if args
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("x86simBin"))
+    {
+        return Err(CliError::bad_request(
+            "invalid_params",
+            MCP_X86SIM_BIN_REJECTED_MSG,
+        ));
+    }
+    if args.as_object().is_some_and(|obj| {
+        MCP_VISION_FORBIDDEN_KEYS
+            .iter()
+            .any(|key| obj.contains_key(*key))
+    }) {
+        return Err(CliError::bad_request(
+            "invalid_params",
+            MCP_VISION_OVERRIDE_REJECTED_MSG,
+        ));
+    }
+    if let Some(url) = args.get("x86simUrl").and_then(Value::as_str) {
+        if !url.trim().is_empty() {
+            global.x86sim_url = Some(url.trim().to_string());
+        }
+    }
+    if let Some(sock) = args.get("x86simSock").and_then(Value::as_str) {
+        if !sock.trim().is_empty() {
+            global.x86sim_sock = Some(sock.trim().to_string());
+        }
+    }
     if global.vphone_sock.is_some() && global.vphone_url.is_some() {
         return Err(CliError::bad_request(
             "bad_request",
             "cannot combine vphoneSock with vphoneUrl; pass only one",
         ));
     }
-    if global.wda_url.is_some() && (global.vphone_sock.is_some() || global.vphone_url.is_some()) {
+    let x86sim_count = usize::from(global.x86sim_bin.is_some())
+        + usize::from(global.x86sim_url.is_some())
+        + usize::from(global.x86sim_sock.is_some());
+    if x86sim_count > 1 {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine --x86sim-bin, x86simUrl, and x86simSock; pass only one",
+        ));
+    }
+    let has_vphone = global.vphone_sock.is_some() || global.vphone_url.is_some();
+    let has_x86sim = x86sim_count > 0;
+    if global.wda_url.is_some() && has_vphone {
         return Err(CliError::bad_request(
             "bad_request",
             "cannot combine wdaUrl with vphoneSock or vphoneUrl; pass only one",
         ));
     }
+    if has_x86sim && (global.wda_url.is_some() || has_vphone) {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "cannot combine x86sim* options with wdaUrl or vphone*; pass only one",
+        ));
+    }
     if let Some(cloud) = args.get("cloud").and_then(Value::as_bool) {
         global.cloud = cloud;
     }
+    if global.ios_host.is_some() {
+        if global.cloud {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "cannot combine ios_host with cloud: true; pass only one",
+            ));
+        }
+        if global.platform == Some(TargetPlatform::Android) {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "cannot combine ios_host with platform: \"android\"; ios_host targets iOS 27+ RemotePairing",
+            ));
+        }
+        if global.wda_url.is_some()
+            || has_vphone
+            || has_x86sim
+            || global.direct_adb
+            || global.embedded_usbmuxd
+        {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "cannot combine ios_host with wdaUrl, vphone*, x86sim*, direct-adb, or embedded-usbmuxd; pass only one",
+            ));
+        }
+    }
+    crate::backend::validate_effective_macos_target_conflicts(&global)?;
     if let Some(session) = args.get("session").and_then(Value::as_str) {
         if !session.trim().is_empty() {
             global.session = Some(session.trim().to_string());
+        }
+    }
+    if let Some(lease) = args.get("lease").and_then(Value::as_str) {
+        if !lease.trim().is_empty() {
+            global.lease = Some(lease.trim().to_string());
+        }
+    }
+    if let Some(wait_val) = args.get("waitSecs") {
+        if !wait_val.is_null() {
+            let secs = wait_val.as_u64().ok_or_else(|| {
+                CliError::bad_request("bad_request", "waitSecs must be a non-negative integer")
+            })?;
+            global.wait_secs = Some(validate_wait_secs(secs)?);
         }
     }
 
@@ -304,6 +587,7 @@ pub fn parse_mcp_tool_call(
                 None | Some("" | "all") => DoctorTarget::All,
                 Some("ios" | "iphone") => DoctorTarget::Ios,
                 Some("android") => DoctorTarget::Android,
+                Some("macos" | "mac" | "desktop") => DoctorTarget::MacOs,
                 Some("cloud") => DoctorTarget::Cloud,
                 Some(other) => {
                     return Err(CliError::bad_request(
@@ -319,6 +603,30 @@ pub fn parse_mcp_tool_call(
                 .get("interactive")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let som_flag = args.get("som").and_then(Value::as_bool).unwrap_or(false);
+            if global.cloud && som_flag {
+                return Err(CliError::bad_request(
+                    "unsupported_cloud_option",
+                    "som is not supported with cloud: true because Cloud state and screenshot requests are separate captures and cannot guarantee atomic frame alignment",
+                ));
+            }
+            let read = if let Some(raw_read) = args.get("read").and_then(Value::as_str) {
+                let parsed = SnapshotReadMode::parse(raw_read)?;
+                if global.cloud {
+                    return Err(CliError::bad_request(
+                        "unsupported_cloud_option",
+                        format!(
+                            "read \"{}\" is not supported with cloud: true; omit read on cloud snapshots",
+                            parsed.as_str()
+                        ),
+                    ));
+                }
+                parsed
+            } else if som_flag {
+                SnapshotReadMode::Hybrid
+            } else {
+                SnapshotReadMode::Tree
+            };
             let screenshot = args
                 .get("screenshot")
                 .and_then(Value::as_bool)
@@ -327,6 +635,10 @@ pub fn parse_mcp_tool_call(
                     path: None,
                     base64: true,
                 });
+            let som = som_flag.then_some(SnapshotSomSpec {
+                out_path: None,
+                base64: true,
+            });
             if let Some(raw_fmt) = args.get("format").and_then(Value::as_str) {
                 let fmt = OutputFormat::parse(raw_fmt)?;
                 global.format = fmt;
@@ -335,7 +647,9 @@ pub fn parse_mcp_tool_call(
             }
             Command::Snapshot {
                 interactive,
+                read,
                 screenshot,
+                som,
                 diff: false,
             }
         }
@@ -344,6 +658,30 @@ pub fn parse_mcp_tool_call(
                 .get("interactive")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let som_flag = args.get("som").and_then(Value::as_bool).unwrap_or(false);
+            if global.cloud && som_flag {
+                return Err(CliError::bad_request(
+                    "unsupported_cloud_option",
+                    "som is not supported with cloud: true because Cloud state and screenshot requests are separate captures and cannot guarantee atomic frame alignment",
+                ));
+            }
+            let read = if let Some(raw_read) = args.get("read").and_then(Value::as_str) {
+                let parsed = SnapshotReadMode::parse(raw_read)?;
+                if global.cloud {
+                    return Err(CliError::bad_request(
+                        "unsupported_cloud_option",
+                        format!(
+                            "read \"{}\" is not supported with cloud: true; omit read on cloud reads",
+                            parsed.as_str()
+                        ),
+                    ));
+                }
+                parsed
+            } else if som_flag {
+                SnapshotReadMode::Hybrid
+            } else {
+                SnapshotReadMode::Tree
+            };
             let screenshot = args
                 .get("screenshot")
                 .and_then(Value::as_bool)
@@ -352,6 +690,10 @@ pub fn parse_mcp_tool_call(
                     path: None,
                     base64: true,
                 });
+            let som = som_flag.then_some(SnapshotSomSpec {
+                out_path: None,
+                base64: true,
+            });
             if let Some(raw_fmt) = args.get("format").and_then(Value::as_str) {
                 let fmt = OutputFormat::parse(raw_fmt)?;
                 global.format = fmt;
@@ -360,10 +702,12 @@ pub fn parse_mcp_tool_call(
             }
             Command::Read {
                 interactive,
+                read,
                 screenshot,
+                som,
             }
         }
-        "phone_tap" => Command::Tap(parse_mcp_tap(args)?),
+        "phone_tap" => parse_mcp_tap_command(args)?,
         "phone_type" => Command::Type(parse_mcp_type(args)?),
         "phone_swipe" => Command::Swipe(parse_mcp_swipe(args)?),
         "phone_scroll" => {
@@ -586,6 +930,36 @@ pub fn parse_mcp_tool_call(
     Ok((global, cmd))
 }
 
+fn parse_mcp_tap_command(args: &Value) -> Result<Command, CliError> {
+    let spec = parse_mcp_tap(args)?;
+    let long_flag = args.get("long").and_then(Value::as_bool).unwrap_or(false);
+    let duration_val = args.get("durationMs").or_else(|| args.get("ms"));
+    let duration_ms = match duration_val {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let parsed = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&ms| (50..=10_000).contains(&ms))
+                .ok_or_else(|| {
+                    CliError::bad_request(
+                        "bad_request",
+                        "durationMs must be an integer between 50 and 10000",
+                    )
+                })?;
+            Some(parsed)
+        }
+    };
+    if long_flag || duration_ms.is_some() {
+        Ok(Command::LongTap(LongTapSpec {
+            target: spec.target,
+            duration_ms: duration_ms.unwrap_or(600),
+        }))
+    } else {
+        Ok(Command::Tap(spec))
+    }
+}
+
 fn parse_mcp_tap(args: &Value) -> Result<TapSpec, CliError> {
     let seq = args.get("seq").and_then(Value::as_u64);
     let index = args
@@ -769,68 +1143,81 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
     vec![
         tool_def(
             "phone_devices",
-            "List connected local Apple devices (iPhones, iPads, Simulators, vphone-cli 3.x virtual iOS/iPadOS/tvOS/watchOS/visionOS guests), Android devices (phones, tablets, Android TV, Fire TV, Wear OS), or Lusor Cloud phones with formFactor and deviceOs metadata.",
+            "List connected local Apple devices (iPhones, iPads, Simulators, vphone-cli 3.x virtual guests, out-of-process Linux x86sim iOS/iPadOS/tvOS/watchOS/visionOS simulators, native macOS desktop), Android devices (phones, tablets, Android TV, Fire TV, Wear OS), or Lusor Cloud phones with formFactor and deviceOs metadata.",
             json!({
                 "type": "object",
                 "properties": {
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "format": { "type": "string", "enum": ["compact", "markdown", "json"] },
                     "cloud": { "type": "boolean" },
                     "wdaUrl": { "type": "string" },
                     "vphoneSock": { "type": "string" },
-                    "vphoneUrl": { "type": "string" }
+                    "vphoneUrl": { "type": "string" },
+                    "x86simUrl": { "type": "string" },
+                    "x86simSock": { "type": "string" }
                 }
             }),
         ),
         tool_def(
             "phone_doctor",
-            "Check local iOS/vphone/Android drivers or Lusor Cloud authentication.",
+            "Check local iOS/vphone/x86sim/Android/macOS desktop drivers or Lusor Cloud authentication.",
             json!({
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "enum": ["all", "ios", "android", "cloud"] },
+                    "target": { "type": "string", "enum": ["all", "ios", "android", "macos", "cloud"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
                     "wdaUrl": { "type": "string" },
                     "vphoneSock": { "type": "string" },
-                    "vphoneUrl": { "type": "string" }
+                    "vphoneUrl": { "type": "string" },
+                    "x86simUrl": { "type": "string" },
+                    "x86simSock": { "type": "string" }
                 }
             }),
         ),
         tool_def(
             "phone_snapshot",
-            "Read the current phone UI tree stamped with generational seq and e0..eN refs, optionally including a PNG screenshot in the same call.",
+            "Read the current UI tree stamped with generational seq and e0..eN refs (iOS, Android, or native macOS desktop), optionally fusing zero-key local hybrid vision (read: \"hybrid\") and returning a PNG screenshot or Set-of-Mark (som: true) overlay.",
             json!({
                 "type": "object",
                 "properties": {
                     "interactive": { "type": "boolean" },
+                    "read": { "type": "string", "enum": ["tree", "hybrid"], "description": "Screen read mode: 'tree' (default fast AX tree) or 'hybrid' (AX tree fused with zero-key local vision)." },
+                    "som": { "type": "boolean", "description": "Render a Set-of-Mark (SoM) annotated PNG overlay with e0..eN boxes/badges and return it as an image content block (default false; implies read='hybrid' unless read='tree' is passed)." },
                     "screenshot": { "type": "boolean", "description": "Capture a PNG screenshot alongside the UI tree and return it as an image content block (default false)." },
                     "format": { "type": "string", "enum": ["compact", "markdown", "json"] },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
         tool_def(
             "phone_read",
-            "Read the current phone screen as clean Markdown with generational seq and e0..eN refs, optionally including a PNG screenshot in the same call.",
+            "Read the current screen as clean Markdown with generational seq and e0..eN refs (iOS, Android, or native macOS desktop), optionally fusing zero-key local hybrid vision (read: \"hybrid\") and returning a PNG screenshot or Set-of-Mark (som: true) overlay.",
             json!({
                 "type": "object",
                 "properties": {
                     "interactive": { "type": "boolean" },
+                    "read": { "type": "string", "enum": ["tree", "hybrid"], "description": "Screen read mode: 'tree' (default fast AX tree) or 'hybrid' (AX tree fused with zero-key local vision)." },
+                    "som": { "type": "boolean", "description": "Render a Set-of-Mark (SoM) annotated PNG overlay with e0..eN boxes/badges and return it as an image content block (default false)." },
                     "screenshot": { "type": "boolean", "description": "Capture a PNG screenshot alongside the screen read and return it as an image content block (default false)." },
                     "format": { "type": "string", "enum": ["markdown", "compact", "json"] },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
         tool_def(
             "phone_tap",
-            "Tap an element by generational ref (e0), coordinates (x, y), or selector (text, desc, res).",
+            "Tap (or press-and-hold with long: true / durationMs) an element by generational ref (e0), coordinates (x, y), or selector (text, desc, res).",
             json!({
                 "type": "object",
                 "properties": {
@@ -842,10 +1229,14 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "desc": { "type": "string" },
                     "res": { "type": "string" },
                     "index": { "type": "integer" },
+                    "long": { "type": "boolean", "description": "Press and hold instead of a quick tap (default false)." },
+                    "durationMs": { "type": "integer", "minimum": 50, "maximum": 10000, "description": "Hold duration in milliseconds for long tap (implies long: true; default 600)." },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
@@ -866,15 +1257,17 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "clear": { "type": "boolean" },
                     "submit": { "type": "boolean" },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
         tool_def(
             "phone_swipe",
-            "Swipe by cardinal direction or explicit start/end coordinates.",
+            "Swipe or drag by cardinal direction or explicit start/end coordinates.",
             json!({
                 "type": "object",
                 "properties": {
@@ -885,9 +1278,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "y2": { "type": "integer" },
                     "ms": { "type": "integer" },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
@@ -901,27 +1296,31 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                     "amount": { "type": "number" },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
         tool_def(
             "phone_press",
-            "Press a hardware, keyboard, TV D-pad/media remote, or Wear OS/Watch key (core: home, back, enter, backspace, tab, escape, up, down, left, right, recent, search, volume-up, volume-down, power; TV/remote: dpad_up, dpad_down, dpad_left, dpad_right, dpad_center/select/ok, menu, play_pause, media_play, media_pause, media_next, media_prev, rewind, fast_forward, channel_up, channel_down, mute, captions, guide, info; watch: stem_primary/crown/watch_button, stem_1, stem_2, stem_3, sleep, wakeup).",
+            "Press a hardware, keyboard, desktop chord (cmd+c, cmd+shift+p), TV D-pad/media remote, or Wear OS/Watch key (core: home, back, enter, backspace, tab, escape, up, down, left, right, recent, search, volume-up, volume-down, power; desktop: space, end, pageup, pagedown, f1..f12, cmd+...; TV/remote: dpad_up, dpad_down, dpad_left, dpad_right, dpad_center/select/ok, menu, play_pause, media_play, media_pause, media_next, media_prev, rewind, fast_forward, channel_up, channel_down, mute, captions, guide, info; watch: stem_primary/crown/watch_button, stem_1, stem_2, stem_3, sleep, wakeup).",
             json!({
                 "type": "object",
                 "required": ["key"],
                 "properties": {
                     "key": {
                         "type": "string",
-                        "description": "Key name or alias (for example home, back, enter, dpad_up, dpad_center, select, menu, play_pause, media_next, channel_up, mute, captions, guide, info, stem_primary, crown, stem_1, sleep, wakeup)."
+                        "description": "Key name, alias, or macOS modifier chord (for example home, back, enter, cmd+c, cmd+shift+p, dpad_up, dpad_center, select, menu, play_pause, stem_primary, crown)."
                     },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
@@ -934,24 +1333,28 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": { "type": "string" },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
         tool_def(
             "phone_screenshot",
-            "Capture a PNG screenshot of the phone screen (save to path or return base64).",
+            "Capture a PNG screenshot of the screen (save to path or return base64).",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "base64": { "type": "boolean" },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android"] },
+                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
                     "cloud": { "type": "boolean" },
-                    "session": { "type": "string" }
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
@@ -973,7 +1376,9 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "cdpCompat": { "type": "boolean" },
                     "device": { "type": "string" },
                     "platform": { "type": "string", "enum": ["ios", "android"] },
-                    "cloud": { "type": "boolean" }
+                    "cloud": { "type": "boolean" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
         ),
@@ -1019,7 +1424,35 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
+fn tool_def(name: &str, description: &str, mut input_schema: Value) -> Value {
+    const IOS_HOST_TOOLS: &[&str] = &[
+        "phone_devices",
+        "phone_doctor",
+        "phone_snapshot",
+        "phone_read",
+        "phone_tap",
+        "phone_type",
+        "phone_swipe",
+        "phone_scroll",
+        "phone_press",
+        "phone_open",
+        "phone_screenshot",
+        "phone_browser",
+    ];
+    if IOS_HOST_TOOLS.contains(&name) {
+        if let Some(props) = input_schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.insert(
+                "ios_host".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "Explicit paired iOS 27+ RemotePairing host (<ip-or-host>[:port], default port 49152) over Wi-Fi or Tailscale."
+                }),
+            );
+        }
+    }
     let mut obj = serde_json::Map::with_capacity(3);
     obj.insert("name".to_string(), json!(name));
     obj.insert("description".to_string(), json!(description));
@@ -1044,4 +1477,1663 @@ fn jsonrpc_error(id: &Value, code: i32, message: &str) -> Value {
             "message": message
         }
     })
+}
+
+/// Validates an environment variable name passed to `--bearer-token-env`.
+///
+/// # Errors
+///
+/// Returns exit-2 [`CliError`] if `name` is empty, too long, or not a valid POSIX env var identifier.
+pub fn validate_env_var_name(name: &str) -> Result<(), CliError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "--bearer-token-env must be a non-empty environment variable name",
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+    let rest_ok = bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !first_ok || !rest_ok {
+        return Err(CliError::bad_request(
+            "bad_request",
+            format!(
+                "invalid environment variable name \"{trimmed}\" for --bearer-token-env; expected [A-Za-z_][A-Za-z0-9_]* (never pass raw secrets on argv)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses and validates a loopback-only bind address for `phone mcp --http`.
+///
+/// Accepts `127.0.0.1:<port>`, `[::1]:<port>`, `localhost:<port>`, `:<port>`, or a bare loopback
+/// host (defaulting to port `8788`). Rejects non-loopback hosts such as `0.0.0.0`, `[::]`, or
+/// LAN/remote addresses.
+///
+/// # Errors
+///
+/// Returns exit-2 [`CliError`] with code `forbidden_bind` or `bad_request` on non-loopback or
+/// malformed addresses.
+pub fn parse_loopback_bind_addr(raw: &str) -> Result<SocketAddr, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::bad_request(
+            "bad_request",
+            "bind address must be non-empty",
+        ));
+    }
+
+    let candidate = trimmed
+        .strip_prefix("http://")
+        .unwrap_or(trimmed)
+        .trim_end_matches("/mcp")
+        .trim_end_matches('/');
+
+    if let Some(port_str) = candidate.strip_prefix(':') {
+        let port = parse_bind_port(port_str, raw)?;
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+
+    if candidate.eq_ignore_ascii_case("localhost") || candidate == "127.0.0.1" {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788));
+    }
+    if candidate == "[::1]" || candidate == "::1" {
+        return Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8788));
+    }
+
+    if let Some(rest) = candidate
+        .strip_prefix("localhost:")
+        .or_else(|| candidate.strip_prefix("LOCALHOST:"))
+    {
+        let port = parse_bind_port(rest, raw)?;
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+
+    if let Some((host, port_str)) = candidate.rsplit_once(':') {
+        if host.eq_ignore_ascii_case("localhost") {
+            let port = parse_bind_port(port_str, raw)?;
+            return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+    }
+
+    let addr = candidate.parse::<SocketAddr>().map_err(|_| {
+        CliError::bad_request(
+            "forbidden_bind",
+            format!(
+                "invalid or non-loopback bind address \"{raw}\"; `phone mcp --http` only binds to loopback (127.0.0.1:<port>, [::1]:<port>, or localhost:<port>)"
+            ),
+        )
+    })?;
+
+    if !addr.ip().is_loopback() {
+        return Err(CliError::bad_request(
+            "forbidden_bind",
+            format!(
+                "refusing non-loopback bind address \"{raw}\"; `phone mcp --http` only binds to loopback (127.0.0.1 or [::1])"
+            ),
+        ));
+    }
+
+    Ok(addr)
+}
+
+fn parse_bind_port(port_str: &str, raw: &str) -> Result<u16, CliError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::bad_request(
+            "bad_request",
+            format!("invalid port in bind address \"{raw}\""),
+        ));
+    }
+    port_str.parse::<u16>().map_err(|_| {
+        CliError::bad_request(
+            "bad_request",
+            format!("port out of range (0..=65535) in bind address \"{raw}\""),
+        )
+    })
+}
+
+/// Normalizes a validated loopback bind address into canonical `ip:port` form.
+///
+/// # Errors
+///
+/// Returns exit-2 [`CliError`] if `raw` is not a valid loopback bind address.
+pub fn normalize_loopback_bind_str(raw: &str) -> Result<String, CliError> {
+    let addr = parse_loopback_bind_addr(raw)?;
+    Ok(addr.to_string())
+}
+
+/// Normalizes a Streamable HTTP MCP URL for `phone mcp add --http`.
+///
+/// # Errors
+///
+/// Returns exit-2 [`CliError`] if the URL is malformed, uses an unsupported scheme, or embeds
+/// credentials in userinfo.
+pub fn normalize_mcp_http_url(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_MCP_HTTP_URL.to_string());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let mut parsed = Url::parse(trimmed).map_err(|err| {
+            CliError::bad_request(
+                "bad_request",
+                format!("invalid MCP HTTP URL \"{raw}\": {err}"),
+            )
+        })?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "MCP HTTP URL must not embed credentials; use --bearer-token-env <ENV_VAR>",
+            ));
+        }
+        if parsed.path().is_empty() || parsed.path() == "/" {
+            parsed.set_path("/mcp");
+        }
+        return Ok(parsed.to_string());
+    }
+
+    let addr = parse_loopback_bind_addr(trimmed)?;
+    Ok(format_mcp_http_url(addr))
+}
+
+fn format_mcp_http_url(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => format!("http://{}:{}/mcp", v4.ip(), v4.port()),
+        SocketAddr::V6(v6) => format!("http://[{}]:{}/mcp", v6.ip(), v6.port()),
+    }
+}
+
+/// Configuration for [`McpHttpServer`].
+#[derive(Debug, Clone)]
+pub struct McpHttpConfig {
+    /// Loopback bind address (`127.0.0.1:<port>` or `[::1]:<port>`).
+    pub bind: SocketAddr,
+    /// Default [`GlobalOptions`] inherited by MCP tool calls.
+    pub defaults: GlobalOptions,
+    /// Optional secret bearer token enforced via constant-time comparison on all `/mcp` requests.
+    pub bearer_token: Option<String>,
+    /// Optional name of the environment variable from which `bearer_token` was read (never the value).
+    pub bearer_token_env: Option<String>,
+}
+
+/// Public startup metadata reported by [`McpHttpServer::info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpHttpServerInfo {
+    /// Bound `SocketAddr` formatted as `ip:port`.
+    pub bind: String,
+    /// Bound TCP port.
+    pub port: u16,
+    /// Full Streamable HTTP endpoint URL (`http://127.0.0.1:<port>/mcp`).
+    pub url: String,
+    /// Whether `Authorization: Bearer` authentication is enabled.
+    pub auth_required: bool,
+    /// Environment variable name holding the bearer token when enabled.
+    pub bearer_token_env: Option<String>,
+}
+
+impl McpHttpServerInfo {
+    /// Encodes startup metadata as a JSON object (never including any token value).
+    #[must_use]
+    pub fn to_json_value(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("ok".to_string(), json!(true));
+        obj.insert("transport".to_string(), json!("http"));
+        obj.insert(
+            "protocolVersion".to_string(),
+            json!(STREAMABLE_HTTP_PROTOCOL_VERSION),
+        );
+        obj.insert("bind".to_string(), json!(self.bind));
+        obj.insert("port".to_string(), json!(self.port));
+        obj.insert("url".to_string(), json!(self.url));
+        obj.insert("authRequired".to_string(), json!(self.auth_required));
+        if let Some(env_name) = &self.bearer_token_env {
+            obj.insert("bearerTokenEnv".to_string(), json!(env_name));
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct McpHttpSession {
+    protocol_version: String,
+    session_key: String,
+    initialized: bool,
+    last_active_at: Instant,
+}
+
+struct ToolDispatchJob {
+    req_id: Value,
+    params: Value,
+    defaults: GlobalOptions,
+    http_session_key: String,
+    http_authenticated: bool,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    reply_tx: mpsc::SyncSender<Value>,
+}
+
+struct McpHttpState {
+    port: u16,
+    defaults: GlobalOptions,
+    bearer_token: Option<String>,
+    tool_timeout: Duration,
+    sessions: Mutex<HashMap<String, McpHttpSession>>,
+    tool_tx: mpsc::SyncSender<ToolDispatchJob>,
+    shutdown: Arc<AtomicBool>,
+    active_conns: AtomicUsize,
+}
+
+/// Loopback-only Streamable HTTP MCP server (`POST`/`GET`/`DELETE /mcp`).
+pub struct McpHttpServer {
+    listener: TcpListener,
+    info: McpHttpServerInfo,
+    state: Arc<McpHttpState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl McpHttpServer {
+    /// Binds a loopback Streamable HTTP MCP server backed by [`dispatch_command`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if `config.bind` is non-loopback or binding the TCP socket fails.
+    pub fn bind(config: McpHttpConfig) -> Result<Self, CliError> {
+        Self::bind_with_executor(config, dispatch_command)
+    }
+
+    /// Binds a loopback Streamable HTTP MCP server backed by a custom command `executor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if `config.bind` is non-loopback or binding the TCP socket fails.
+    pub fn bind_with_executor<F>(config: McpHttpConfig, executor: F) -> Result<Self, CliError>
+    where
+        F: Fn(&GlobalOptions, &Command) -> Result<CommandOutput, CliError> + Send + 'static,
+    {
+        Self::bind_with_executor_and_timeout(config, MCP_HTTP_TOOL_TIMEOUT, executor)
+    }
+
+    pub(crate) fn bind_with_executor_and_timeout<F>(
+        config: McpHttpConfig,
+        tool_timeout: Duration,
+        executor: F,
+    ) -> Result<Self, CliError>
+    where
+        F: Fn(&GlobalOptions, &Command) -> Result<CommandOutput, CliError> + Send + 'static,
+    {
+        if !config.bind.ip().is_loopback() {
+            return Err(CliError::bad_request(
+                "forbidden_bind",
+                format!(
+                    "refusing non-loopback bind address {}; `phone mcp --http` only binds to loopback",
+                    config.bind
+                ),
+            ));
+        }
+
+        let listener = TcpListener::bind(config.bind).map_err(|err| {
+            CliError::runtime(
+                "bind_error",
+                format!("failed to bind MCP HTTP server on {}: {err}", config.bind),
+            )
+        })?;
+        let local_addr = listener.local_addr().map_err(|err| {
+            CliError::runtime(
+                "bind_error",
+                format!("failed to read bound MCP HTTP address: {err}"),
+            )
+        })?;
+        listener.set_nonblocking(true).map_err(|err| {
+            CliError::runtime(
+                "bind_error",
+                format!("failed to set nonblocking mode on MCP HTTP listener: {err}"),
+            )
+        })?;
+
+        let (tool_tx, tool_rx) = mpsc::sync_channel::<ToolDispatchJob>(64);
+        let worker = thread::Builder::new()
+            .name("phone-mcp-http-worker".to_string())
+            .spawn(move || {
+                let _ios_scope = crate::ios_native::IosNativeSessionScope::enter();
+                while let Ok(job) = tool_rx.recv() {
+                    if job.cancelled.load(Ordering::SeqCst) || Instant::now() >= job.deadline {
+                        let _ = job.reply_tx.send(jsonrpc_error(
+                            &job.req_id,
+                            -32603,
+                            "queued MCP tool call expired before execution started",
+                        ));
+                        continue;
+                    }
+                    // INVARIANT: SeqCst Dekker pair with the HTTP handler's timeout cancellation
+                    // ensures an expired queued job never executes after the caller reports a queue timeout.
+                    job.started.store(true, Ordering::SeqCst);
+                    if job.cancelled.load(Ordering::SeqCst) || Instant::now() >= job.deadline {
+                        let _ = job.reply_tx.send(jsonrpc_error(
+                            &job.req_id,
+                            -32603,
+                            "queued MCP tool call expired before execution started",
+                        ));
+                        continue;
+                    }
+                    let reply = handle_tools_call_with_http_namespace(
+                        &job.req_id,
+                        &job.params,
+                        &job.defaults,
+                        Some(McpHttpCallContext {
+                            session_namespace: job.http_session_key.as_str(),
+                            authenticated: job.http_authenticated,
+                        }),
+                        &executor,
+                    );
+                    let _ = job.reply_tx.send(reply);
+                }
+            })
+            .map_err(|err| {
+                CliError::runtime(
+                    "thread_error",
+                    format!("failed to spawn MCP HTTP tool worker thread: {err}"),
+                )
+            })?;
+
+        let info = McpHttpServerInfo {
+            bind: local_addr.to_string(),
+            port: local_addr.port(),
+            url: format_mcp_http_url(local_addr),
+            auth_required: config.bearer_token.is_some(),
+            bearer_token_env: config.bearer_token_env,
+        };
+
+        let state = Arc::new(McpHttpState {
+            port: local_addr.port(),
+            defaults: config.defaults,
+            bearer_token: config.bearer_token,
+            tool_timeout,
+            sessions: Mutex::new(HashMap::new()),
+            tool_tx,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active_conns: AtomicUsize::new(0),
+        });
+
+        Ok(Self {
+            listener,
+            info,
+            state,
+            worker: Some(worker),
+        })
+    }
+
+    /// Returns startup metadata for the bound server.
+    #[must_use]
+    pub const fn info(&self) -> &McpHttpServerInfo {
+        &self.info
+    }
+
+    /// Returns the shared shutdown flag used to stop [`Self::serve`] cleanly.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.state.shutdown)
+    }
+
+    /// Runs the accept loop until [`Self::shutdown_handle`] is set to `true`.
+    pub fn serve(mut self) {
+        while !self.state.shutdown.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    let prev = self.state.active_conns.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_MCP_HTTP_CONNECTIONS {
+                        self.state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                        let mut busy_stream = stream;
+                        let _ = busy_stream.set_write_timeout(Some(Duration::from_millis(200)));
+                        write_mcp_http_response(
+                            &mut busy_stream,
+                            "503 Service Unavailable",
+                            &[],
+                            Some(&jsonrpc_error(
+                                &Value::Null,
+                                -32000,
+                                "too many concurrent HTTP MCP connections",
+                            )),
+                        );
+                        let _ = busy_stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                    let state = Arc::clone(&self.state);
+                    let spawn_res = thread::Builder::new()
+                        .name("phone-mcp-http-conn".to_string())
+                        .spawn(move || {
+                            handle_http_connection(stream, &state);
+                            state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                        });
+                    if spawn_res.is_err() {
+                        self.state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(MCP_HTTP_ACCEPT_POLL_SLICE);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    thread::sleep(MCP_HTTP_ACCEPT_POLL_SLICE);
+                }
+            }
+        }
+
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while self.state.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let worker = self.worker.take();
+        drop(self.listener);
+        drop(self.state);
+        if let Some(handle) = worker {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Starts the loopback Streamable HTTP MCP server (`phone mcp --http ...`).
+///
+/// # Errors
+///
+/// Returns [`CliError`] if the bind address is non-loopback, `--bearer-token-env` is unset or
+/// empty, or binding the socket fails.
+pub fn run_mcp_http(
+    global: &GlobalOptions,
+    bind: &str,
+    bearer_token_env: Option<&str>,
+) -> Result<CommandOutput, CliError> {
+    let bind_addr = parse_loopback_bind_addr(bind)?;
+    let bearer_token = match bearer_token_env {
+        Some(env_name) => {
+            validate_env_var_name(env_name)?;
+            let raw = std::env::var(env_name).map_err(|_| {
+                CliError::bad_request(
+                    "missing_bearer_token",
+                    format!(
+                        "environment variable {env_name} is not set; export {env_name} before starting `phone mcp --http`"
+                    ),
+                )
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::bad_request(
+                    "missing_bearer_token",
+                    format!(
+                        "environment variable {env_name} is empty; set a non-empty token before starting `phone mcp --http`"
+                    ),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let server = McpHttpServer::bind(McpHttpConfig {
+        bind: bind_addr,
+        defaults: global.clone(),
+        bearer_token,
+        bearer_token_env: bearer_token_env.map(ToString::to_string),
+    })?;
+
+    let info = server.info().clone();
+    let payload = info.to_json_value();
+
+    if global.output_format() == OutputFormat::Json {
+        let ready_line = serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string());
+        let _ = write_stdout_line(&ready_line);
+    } else {
+        let _ = write_stdout_line(&info.url);
+        let auth_note = match &info.bearer_token_env {
+            Some(var) => format!(" (Bearer auth via ${var})"),
+            None => String::new(),
+        };
+        emit_interactive_notice(
+            &format!(
+                "phone mcp Streamable HTTP server listening at {}{auth_note} (loopback only). Press Ctrl-C to stop.",
+                info.url
+            ),
+            false,
+            true,
+        );
+    }
+
+    server.serve();
+    Ok(CommandOutput::ok(info.url, payload).mark_emitted())
+}
+
+struct ParsedHttpHead {
+    method: String,
+    target: String,
+    headers: HashMap<String, Vec<String>>,
+    body_prefix: Vec<u8>,
+}
+
+enum HttpHeadError {
+    Closed,
+    HeaderTooLarge,
+    BadRequest(&'static str),
+}
+
+fn read_mcp_http_head(
+    stream: &mut TcpStream,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> Result<ParsedHttpHead, HttpHeadError> {
+    let mut buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_MCP_HTTP_HEADER_BYTES {
+            return Err(HttpHeadError::HeaderTooLarge);
+        }
+        if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(HttpHeadError::Closed);
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return if buf.is_empty() {
+                    Err(HttpHeadError::Closed)
+                } else {
+                    Err(HttpHeadError::BadRequest("incomplete HTTP request headers"))
+                };
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Err(HttpHeadError::Closed),
+        }
+    };
+
+    if header_end > MAX_MCP_HTTP_HEADER_BYTES {
+        return Err(HttpHeadError::HeaderTooLarge);
+    }
+
+    let head_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| HttpHeadError::BadRequest("HTTP headers must be valid UTF-8"))?;
+    let mut lines = head_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return Err(HttpHeadError::BadRequest("missing HTTP request line"));
+    };
+    let mut parts = req_line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return Err(HttpHeadError::BadRequest("missing HTTP method"));
+    };
+    let Some(target) = parts.next() else {
+        return Err(HttpHeadError::BadRequest("missing HTTP request target"));
+    };
+    let Some(version) = parts.next() else {
+        return Err(HttpHeadError::BadRequest("missing HTTP version"));
+    };
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return Err(HttpHeadError::BadRequest("unsupported HTTP request line"));
+    }
+
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut header_count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        header_count += 1;
+        if header_count > MAX_MCP_HTTP_HEADERS {
+            return Err(HttpHeadError::HeaderTooLarge);
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(HttpHeadError::BadRequest("malformed HTTP header line"));
+        };
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty()
+            || key
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(HttpHeadError::BadRequest("invalid HTTP header name"));
+        }
+        headers
+            .entry(key)
+            .or_default()
+            .push(value.trim().to_string());
+    }
+
+    let body_prefix = buf[header_end + 4..].to_vec();
+    Ok(ParsedHttpHead {
+        method: method.to_string(),
+        target: target.to_string(),
+        headers,
+        body_prefix,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn single_http_header<'a>(
+    headers: &'a HashMap<String, Vec<String>>,
+    name: &str,
+) -> Result<Option<&'a str>, &'static str> {
+    match headers.get(name) {
+        None => Ok(None),
+        Some(vals) if vals.len() == 1 => Ok(Some(vals[0].as_str())),
+        Some(_) => Err("duplicate HTTP header"),
+    }
+}
+
+fn parse_mcp_http_content_length(
+    headers: &HashMap<String, Vec<String>>,
+) -> Result<usize, (&'static str, &'static str)> {
+    if headers.contains_key("transfer-encoding") {
+        return Err((
+            "501 Not Implemented",
+            "Transfer-Encoding is not supported; send Content-Length",
+        ));
+    }
+    match single_http_header(headers, "content-length") {
+        Ok(None) => Ok(0),
+        Ok(Some(raw)) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(("400 Bad Request", "invalid Content-Length header"));
+            }
+            let len = raw
+                .parse::<usize>()
+                .map_err(|_| ("400 Bad Request", "Content-Length out of range"))?;
+            if len > MAX_MCP_HTTP_BODY_BYTES {
+                return Err((
+                    "413 Payload Too Large",
+                    "HTTP request body exceeds 4 MiB limit",
+                ));
+            }
+            Ok(len)
+        }
+        Err(_) => Err(("400 Bad Request", "duplicate Content-Length header")),
+    }
+}
+
+fn read_mcp_http_body(
+    stream: &mut TcpStream,
+    mut prefix: Vec<u8>,
+    content_length: usize,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<u8>, &'static str> {
+    if prefix.len() >= content_length {
+        prefix.truncate(content_length);
+        return Ok(prefix);
+    }
+    let remaining = content_length - prefix.len();
+    let start = prefix.len();
+    prefix.resize(content_length, 0);
+    let mut read_total = 0usize;
+    while read_total < remaining {
+        if shutdown.load(Ordering::Acquire) {
+            return Err("server shutting down while reading request body");
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out reading HTTP request body");
+        }
+        match stream.read(&mut prefix[start + read_total..]) {
+            Ok(0) => return Err("request body truncated before Content-Length"),
+            Ok(n) => read_total += n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Err("failed to read HTTP request body"),
+        }
+    }
+    Ok(prefix)
+}
+
+fn is_valid_mcp_host(host: Option<&str>, port: u16) -> bool {
+    if is_valid_loopback_host(host, port) {
+        return true;
+    }
+    if port == 80 {
+        if let Some(raw) = host.map(str::trim) {
+            return raw == "127.0.0.1" || raw.eq_ignore_ascii_case("localhost") || raw == "[::1]";
+        }
+    }
+    false
+}
+
+fn check_mcp_bearer_auth(headers: &HashMap<String, Vec<String>>, expected_token: &str) -> bool {
+    let Ok(Some(auth)) = single_http_header(headers, "authorization") else {
+        return false;
+    };
+    let trimmed = auth.trim();
+    let Some((scheme, rest)) = trimmed.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let token = rest.trim();
+    !token.is_empty() && constant_time_eq(token.as_bytes(), expected_token.as_bytes())
+}
+
+fn negotiate_http_protocol_version(requested: Option<&str>) -> String {
+    if let Some(ver) = requested.map(str::trim) {
+        if SUPPORTED_HTTP_PROTOCOL_VERSIONS.contains(&ver) {
+            return ver.to_string();
+        }
+    }
+    STREAMABLE_HTTP_PROTOCOL_VERSION.to_string()
+}
+
+fn prune_expired_sessions(sessions: &mut HashMap<String, McpHttpSession>) {
+    let now = Instant::now();
+    sessions
+        .retain(|_, s| now.saturating_duration_since(s.last_active_at) < MCP_HTTP_SESSION_IDLE_TTL);
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_http_connection(mut stream: TcpStream, state: &McpHttpState) {
+    let deadline = Instant::now() + MCP_HTTP_IO_TIMEOUT;
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(MCP_HTTP_READ_POLL_SLICE));
+    let _ = stream.set_write_timeout(Some(MCP_HTTP_IO_TIMEOUT));
+
+    let req = match read_mcp_http_head(&mut stream, &state.shutdown, deadline) {
+        Ok(r) => r,
+        Err(HttpHeadError::Closed) => return,
+        Err(HttpHeadError::HeaderTooLarge) => {
+            write_mcp_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                &[],
+                Some(&jsonrpc_error(
+                    &Value::Null,
+                    -32600,
+                    "HTTP request headers exceed safety bounds",
+                )),
+            );
+            return;
+        }
+        Err(HttpHeadError::BadRequest(msg)) => {
+            write_mcp_http_response(
+                &mut stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(&Value::Null, -32600, msg)),
+            );
+            return;
+        }
+    };
+
+    // INVARIANT: every request validates Host against loopback + bound port to block DNS rebinding.
+    let host_ok = match single_http_header(&req.headers, "host") {
+        Ok(Some(host)) => is_valid_mcp_host(Some(host), state.port),
+        _ => false,
+    };
+    if !host_ok {
+        write_mcp_http_response(
+            &mut stream,
+            "403 Forbidden",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32003,
+                "Forbidden: Host header must match loopback address and bound port",
+            )),
+        );
+        return;
+    }
+
+    // INVARIANT: every request validates Origin against loopback-only origins to block cross-site requests.
+    let origin_ok = match single_http_header(&req.headers, "origin") {
+        Ok(origin_opt) => is_allowed_ws_origin(origin_opt),
+        Err(_) => false,
+    };
+    if !origin_ok {
+        write_mcp_http_response(
+            &mut stream,
+            "403 Forbidden",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32003,
+                "Forbidden: non-loopback Origin header rejected",
+            )),
+        );
+        return;
+    }
+
+    let fetch_site_ok = match single_http_header(&req.headers, "sec-fetch-site") {
+        Ok(None) => true,
+        Ok(Some(site)) => {
+            let trimmed = site.trim();
+            trimmed.eq_ignore_ascii_case("same-origin") || trimmed.eq_ignore_ascii_case("none")
+        }
+        Err(_) => false,
+    };
+    if !fetch_site_ok {
+        write_mcp_http_response(
+            &mut stream,
+            "403 Forbidden",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32003,
+                "Forbidden: Sec-Fetch-Site must be same-origin or none",
+            )),
+        );
+        return;
+    }
+
+    let path = req
+        .target
+        .split_once('?')
+        .map_or(req.target.as_str(), |(p, _)| p);
+    if path != "/mcp" {
+        write_mcp_http_response(
+            &mut stream,
+            "404 Not Found",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32004,
+                "Not Found: Streamable HTTP MCP endpoint is /mcp",
+            )),
+        );
+        return;
+    }
+
+    // INVARIANT: when --bearer-token-env is configured, enforce constant-time Bearer auth on every /mcp method.
+    if let Some(expected) = &state.bearer_token {
+        if !check_mcp_bearer_auth(&req.headers, expected) {
+            write_mcp_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                &[("WWW-Authenticate", "Bearer realm=\"phone-cli\"")],
+                Some(&jsonrpc_error(
+                    &Value::Null,
+                    -32001,
+                    "Unauthorized: missing or invalid Authorization: Bearer token",
+                )),
+            );
+            return;
+        }
+    }
+
+    let content_length = match parse_mcp_http_content_length(&req.headers) {
+        Ok(len) => len,
+        Err((status, msg)) => {
+            write_mcp_http_response(
+                &mut stream,
+                status,
+                &[],
+                Some(&jsonrpc_error(&Value::Null, -32600, msg)),
+            );
+            return;
+        }
+    };
+
+    match req.method.as_str() {
+        "POST" => handle_mcp_http_post(&mut stream, &req, content_length, state, deadline),
+        "GET" => handle_mcp_http_get(&mut stream, &req, state),
+        "DELETE" => handle_mcp_http_delete(&mut stream, &req, state),
+        _ => {
+            write_mcp_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                &[("Allow", "POST, GET, DELETE")],
+                Some(&jsonrpc_error(
+                    &Value::Null,
+                    -32600,
+                    "Method Not Allowed: /mcp supports POST, GET, and DELETE",
+                )),
+            );
+        }
+    }
+}
+
+fn handle_mcp_http_get(stream: &mut TcpStream, req: &ParsedHttpHead, state: &McpHttpState) {
+    let sid = match single_http_header(&req.headers, "mcp-session-id") {
+        Ok(Some(s)) if !s.trim().is_empty() => s.trim(),
+        Ok(_) => {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(
+                    &Value::Null,
+                    -32000,
+                    "missing Mcp-Session-Id header",
+                )),
+            );
+            return;
+        }
+        Err(msg) => {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(&Value::Null, -32600, msg)),
+            );
+            return;
+        }
+    };
+
+    let exists = {
+        let Ok(mut sessions) = state.sessions.lock() else {
+            write_mcp_http_response(
+                stream,
+                "500 Internal Server Error",
+                &[],
+                Some(&jsonrpc_error(&Value::Null, -32603, "session store error")),
+            );
+            return;
+        };
+        prune_expired_sessions(&mut sessions);
+        if let Some(sess) = sessions.get_mut(sid) {
+            sess.last_active_at = Instant::now();
+            true
+        } else {
+            false
+        }
+    };
+
+    if !exists {
+        write_mcp_http_response(
+            stream,
+            "404 Not Found",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32001,
+                "Unknown or closed Mcp-Session-Id",
+            )),
+        );
+        return;
+    }
+
+    write_mcp_http_response(
+        stream,
+        "405 Method Not Allowed",
+        &[("Allow", "POST, DELETE"), ("Mcp-Session-Id", sid)],
+        Some(&jsonrpc_error(
+            &Value::Null,
+            -32000,
+            "server does not offer an unsolicited SSE stream on GET /mcp; use POST /mcp",
+        )),
+    );
+}
+
+fn handle_mcp_http_delete(stream: &mut TcpStream, req: &ParsedHttpHead, state: &McpHttpState) {
+    let sid = match single_http_header(&req.headers, "mcp-session-id") {
+        Ok(Some(s)) if !s.trim().is_empty() => s.trim(),
+        Ok(_) => {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(
+                    &Value::Null,
+                    -32000,
+                    "missing Mcp-Session-Id header",
+                )),
+            );
+            return;
+        }
+        Err(msg) => {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(&Value::Null, -32600, msg)),
+            );
+            return;
+        }
+    };
+
+    let removed = {
+        let Ok(mut sessions) = state.sessions.lock() else {
+            write_mcp_http_response(
+                stream,
+                "500 Internal Server Error",
+                &[],
+                Some(&jsonrpc_error(&Value::Null, -32603, "session store error")),
+            );
+            return;
+        };
+        prune_expired_sessions(&mut sessions);
+        sessions.remove(sid).is_some()
+    };
+
+    if !removed {
+        write_mcp_http_response(
+            stream,
+            "404 Not Found",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32001,
+                "Unknown or closed Mcp-Session-Id",
+            )),
+        );
+        return;
+    }
+
+    write_mcp_http_response(
+        stream,
+        "200 OK",
+        &[],
+        Some(&json!({ "ok": true, "closed": true, "sessionId": sid })),
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_mcp_http_post(
+    stream: &mut TcpStream,
+    req: &ParsedHttpHead,
+    content_length: usize,
+    state: &McpHttpState,
+    deadline: Instant,
+) {
+    let content_type_ok = match single_http_header(&req.headers, "content-type") {
+        Ok(Some(ct)) => {
+            let media = ct.split(';').next().map_or("", str::trim);
+            media.eq_ignore_ascii_case("application/json")
+        }
+        _ => false,
+    };
+    if !content_type_ok {
+        write_mcp_http_response(
+            stream,
+            "415 Unsupported Media Type",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32600,
+                "Content-Type must be application/json",
+            )),
+        );
+        return;
+    }
+
+    let body = match read_mcp_http_body(
+        stream,
+        req.body_prefix.clone(),
+        content_length,
+        &state.shutdown,
+        deadline,
+    ) {
+        Ok(b) => b,
+        Err(msg) => {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(&Value::Null, -32700, msg)),
+            );
+            return;
+        }
+    };
+
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(
+                    &Value::Null,
+                    -32700,
+                    &format!("Parse error: {err}"),
+                )),
+            );
+            return;
+        }
+    };
+
+    let Some(obj) = parsed.as_object() else {
+        write_mcp_http_response(
+            stream,
+            "400 Bad Request",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32600,
+                "Invalid Request: expected JSON object",
+            )),
+        );
+        return;
+    };
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        write_mcp_http_response(
+            stream,
+            "400 Bad Request",
+            &[],
+            Some(&jsonrpc_error(
+                &Value::Null,
+                -32600,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+            )),
+        );
+        return;
+    }
+
+    if let Some(raw_id) = obj.get("id") {
+        if !(raw_id.is_string() || raw_id.is_number() || raw_id.is_null()) {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(
+                    &Value::Null,
+                    -32600,
+                    "Invalid Request: id must be a string, number, or null",
+                )),
+            );
+            return;
+        }
+    }
+
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+    else {
+        write_mcp_http_response(
+            stream,
+            "400 Bad Request",
+            &[],
+            Some(&jsonrpc_error(
+                obj.get("id").unwrap_or(&Value::Null),
+                -32600,
+                "Invalid Request: method must be a non-empty string",
+            )),
+        );
+        return;
+    };
+
+    if let Some(raw_params) = obj.get("params") {
+        if !(raw_params.is_object() || raw_params.is_array()) {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(
+                    obj.get("id").unwrap_or(&Value::Null),
+                    -32600,
+                    "Invalid Request: params must be an object or array",
+                )),
+            );
+            return;
+        }
+    }
+
+    let id = obj.get("id").cloned();
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let incoming_session_id = match single_http_header(&req.headers, "mcp-session-id") {
+        Ok(opt) => opt.map(str::trim).filter(|s| !s.is_empty()),
+        Err(msg) => {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(&Value::Null, -32600, msg)),
+            );
+            return;
+        }
+    };
+
+    let incoming_protocol_version = match single_http_header(&req.headers, "mcp-protocol-version") {
+        Ok(opt) => opt.map(str::trim),
+        Err(msg) => {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(
+                    id.as_ref().unwrap_or(&Value::Null),
+                    -32600,
+                    msg,
+                )),
+            );
+            return;
+        }
+    };
+
+    if method == "initialize" && id.is_some() {
+        if incoming_session_id.is_some() {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(
+                    id.as_ref().unwrap_or(&Value::Null),
+                    -32600,
+                    "initialize must not send an existing Mcp-Session-Id",
+                )),
+            );
+            return;
+        }
+        let req_id = id.unwrap_or(Value::Null);
+        let protocol_version =
+            negotiate_http_protocol_version(params.get("protocolVersion").and_then(Value::as_str));
+        let Ok(session_id) = generate_csrf_token() else {
+            write_mcp_http_response(
+                stream,
+                "500 Internal Server Error",
+                &[],
+                Some(&jsonrpc_error(
+                    &req_id,
+                    -32603,
+                    "failed to mint Mcp-Session-Id",
+                )),
+            );
+            return;
+        };
+        let session_key = format!("mcp-{}", &session_id[..16.min(session_id.len())]);
+        {
+            let Ok(mut sessions) = state.sessions.lock() else {
+                write_mcp_http_response(
+                    stream,
+                    "500 Internal Server Error",
+                    &[],
+                    Some(&jsonrpc_error(&req_id, -32603, "session store error")),
+                );
+                return;
+            };
+            prune_expired_sessions(&mut sessions);
+            if sessions.len() >= MAX_MCP_HTTP_SESSIONS {
+                write_mcp_http_response(
+                    stream,
+                    "503 Service Unavailable",
+                    &[],
+                    Some(&jsonrpc_error(
+                        &req_id,
+                        -32000,
+                        "maximum concurrent MCP HTTP sessions reached; close unused sessions via DELETE /mcp",
+                    )),
+                );
+                return;
+            }
+            sessions.insert(
+                session_id.clone(),
+                McpHttpSession {
+                    protocol_version: protocol_version.clone(),
+                    session_key,
+                    initialized: false,
+                    last_active_at: Instant::now(),
+                },
+            );
+        }
+
+        let reply = jsonrpc_ok(
+            &req_id,
+            &json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "phone-cli",
+                    "version": VERSION
+                }
+            }),
+        );
+        write_mcp_http_response(
+            stream,
+            "200 OK",
+            &[
+                ("Mcp-Session-Id", &session_id),
+                ("MCP-Protocol-Version", &protocol_version),
+            ],
+            Some(&reply),
+        );
+        return;
+    }
+
+    let Some(sid) = incoming_session_id else {
+        write_mcp_http_response(
+            stream,
+            "400 Bad Request",
+            &[],
+            Some(&jsonrpc_error(
+                id.as_ref().unwrap_or(&Value::Null),
+                -32000,
+                "missing Mcp-Session-Id header; call initialize first",
+            )),
+        );
+        return;
+    };
+
+    if let Some(proto_hdr) = incoming_protocol_version {
+        if !SUPPORTED_HTTP_PROTOCOL_VERSIONS.contains(&proto_hdr) {
+            write_mcp_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                Some(&jsonrpc_error(
+                    id.as_ref().unwrap_or(&Value::Null),
+                    -32600,
+                    &format!("unsupported MCP-Protocol-Version \"{proto_hdr}\""),
+                )),
+            );
+            return;
+        }
+    }
+
+    let is_notification = method.starts_with("notifications/") || id.is_none();
+
+    let session_snapshot = {
+        let Ok(mut sessions) = state.sessions.lock() else {
+            write_mcp_http_response(
+                stream,
+                "500 Internal Server Error",
+                &[],
+                Some(&jsonrpc_error(
+                    id.as_ref().unwrap_or(&Value::Null),
+                    -32603,
+                    "session store error",
+                )),
+            );
+            return;
+        };
+        prune_expired_sessions(&mut sessions);
+        let Some(sess) = sessions.get_mut(sid) else {
+            write_mcp_http_response(
+                stream,
+                "404 Not Found",
+                &[],
+                Some(&jsonrpc_error(
+                    id.as_ref().unwrap_or(&Value::Null),
+                    -32001,
+                    "Unknown or closed Mcp-Session-Id",
+                )),
+            );
+            return;
+        };
+        sess.last_active_at = Instant::now();
+        if method == "notifications/initialized" {
+            sess.initialized = true;
+        }
+        sess.clone()
+    };
+
+    if is_notification {
+        write_mcp_http_response(
+            stream,
+            "202 Accepted",
+            &[
+                ("Mcp-Session-Id", sid),
+                ("MCP-Protocol-Version", &session_snapshot.protocol_version),
+            ],
+            None,
+        );
+        return;
+    }
+
+    let req_id = id.unwrap_or(Value::Null);
+
+    let reply = match method {
+        "ping" => jsonrpc_ok(&req_id, &json!({})),
+        "tools/list" => jsonrpc_ok(&req_id, &json!({ "tools": mcp_tool_definitions() })),
+        "tools/call" => {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let started = Arc::new(AtomicBool::new(false));
+            let job_deadline = Instant::now() + state.tool_timeout;
+            let job = ToolDispatchJob {
+                req_id: req_id.clone(),
+                params,
+                defaults: state.defaults.clone(),
+                http_session_key: session_snapshot.session_key,
+                http_authenticated: state.bearer_token.is_some(),
+                deadline: job_deadline,
+                cancelled: Arc::clone(&cancelled),
+                started: Arc::clone(&started),
+                reply_tx,
+            };
+            if state.tool_tx.send(job).is_err() {
+                jsonrpc_error(&req_id, -32603, "MCP HTTP worker is shutting down")
+            } else if let Ok(val) = reply_rx.recv_timeout(state.tool_timeout) {
+                val
+            } else {
+                cancelled.store(true, Ordering::SeqCst);
+                let msg = if started.load(Ordering::SeqCst) {
+                    "timed out waiting for in-flight MCP tool execution"
+                } else {
+                    "timed out waiting in MCP tool queue before execution started"
+                };
+                jsonrpc_error(&req_id, -32603, msg)
+            }
+        }
+        other => jsonrpc_error(&req_id, -32601, &format!("Method not found: {other}")),
+    };
+
+    write_mcp_http_response(
+        stream,
+        "200 OK",
+        &[
+            ("Mcp-Session-Id", sid),
+            ("MCP-Protocol-Version", &session_snapshot.protocol_version),
+        ],
+        Some(&reply),
+    );
+}
+
+fn write_mcp_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+) {
+    let encoded = body.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    if encoded.is_some() {
+        head.push_str("Content-Type: application/json; charset=utf-8\r\n");
+    }
+    let content_len = encoded.as_ref().map_or(0, String::len);
+    let _ = write!(head, "Content-Length: {content_len}\r\n");
+    head.push_str("Cache-Control: no-store\r\n");
+    head.push_str("X-Content-Type-Options: nosniff\r\n");
+    for (k, v) in extra_headers {
+        let _ = write!(head, "{k}: {v}\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if let Some(payload) = encoded {
+        let _ = stream.write_all(payload.as_bytes());
+    }
+    let _ = stream.flush();
+}
+
+/// Prints zero-network MCP client configuration snippets (`phone mcp add` / `phone add-mcp` /
+/// `phone mcp --print-config`) for Claude Code, Cursor, Codex, and Pi.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if `http_url` or `bearer_token_env` is invalid.
+#[allow(clippy::too_many_lines)]
+pub fn run_mcp_add(
+    global: &GlobalOptions,
+    client: McpClient,
+    http_url: Option<&str>,
+    bearer_token_env: Option<&str>,
+) -> Result<CommandOutput, CliError> {
+    if let Some(env_name) = bearer_token_env {
+        validate_env_var_name(env_name)?;
+    }
+    let normalized_url = match http_url {
+        Some(raw) => Some(normalize_mcp_http_url(raw)?),
+        None => None,
+    };
+
+    let transport = if normalized_url.is_some() {
+        "http"
+    } else {
+        "stdio"
+    };
+
+    let claude_cmd = match (&normalized_url, bearer_token_env) {
+        (Some(url), Some(env_var)) => {
+            format!("claude mcp add --transport http phone {url} --header \"Authorization: Bearer ${{{env_var}}}\"")
+        }
+        (Some(url), None) => format!("claude mcp add --transport http phone {url}"),
+        (None, _) => "claude mcp add phone -- phone mcp".to_string(),
+    };
+
+    let cursor_json = match (&normalized_url, bearer_token_env) {
+        (Some(url), Some(env_var)) => json!({
+            "mcpServers": {
+                "phone": {
+                    "url": url,
+                    "headers": {
+                        "Authorization": format!("Bearer ${{env:{env_var}}}")
+                    }
+                }
+            }
+        }),
+        (Some(url), None) => json!({
+            "mcpServers": {
+                "phone": {
+                    "url": url
+                }
+            }
+        }),
+        (None, _) => json!({
+            "mcpServers": {
+                "phone": {
+                    "command": "phone",
+                    "args": ["mcp"]
+                }
+            }
+        }),
+    };
+
+    let codex_snippet = match (&normalized_url, bearer_token_env) {
+        (Some(url), Some(env_var)) => {
+            format!("[mcp_servers.phone]\nurl = \"{url}\"\nbearer_token_env_var = \"{env_var}\"")
+        }
+        (Some(url), None) => format!("[mcp_servers.phone]\nurl = \"{url}\""),
+        (None, _) => {
+            "codex mcp add phone -- phone mcp\n\n# or in ~/.codex/config.toml:\n[mcp_servers.phone]\ncommand = \"phone\"\nargs = [\"mcp\"]"
+                .to_string()
+        }
+    };
+
+    let pi_snippet = match (&normalized_url, bearer_token_env) {
+        (Some(url), Some(env_var)) => format!(
+            "# Start server:\nphone mcp --http --bearer-token-env {env_var}\n\n# Add to ~/.pi/agent/mcp.json:\n{}",
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "phone": {
+                        "url": url,
+                        "headers": {
+                            "Authorization": format!("Bearer ${{{env_var}}}")
+                        }
+                    }
+                }
+            }))
+            .unwrap_or_default()
+        ),
+        (Some(url), None) => format!(
+            "# Start server:\nphone mcp --http\n\n# Add to ~/.pi/agent/mcp.json:\n{}",
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "phone": {
+                        "url": url
+                    }
+                }
+            }))
+            .unwrap_or_default()
+        ),
+        (None, _) => {
+            "pi install npm:pi-phone-cli\n\n# or stdio MCP in ~/.pi/agent/mcp.json:\n{\n  \"mcpServers\": {\n    \"phone\": {\n      \"command\": \"phone\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}"
+                .to_string()
+        }
+    };
+
+    let include = |target: McpClient| client == McpClient::All || client == target;
+    let mut clients_json = serde_json::Map::new();
+    let mut text = String::new();
+    let is_md = global.output_format() == OutputFormat::Markdown;
+
+    if include(McpClient::Claude) {
+        clients_json.insert("claude".to_string(), json!({ "command": claude_cmd }));
+        if is_md {
+            let _ = writeln!(text, "### Claude Code\n\n```sh\n{claude_cmd}\n```\n");
+        } else {
+            let _ = writeln!(text, "Claude Code:\n  {claude_cmd}\n");
+        }
+    }
+
+    if include(McpClient::Cursor) {
+        let pretty = serde_json::to_string_pretty(&cursor_json).unwrap_or_default();
+        clients_json.insert(
+            "cursor".to_string(),
+            json!({ "path": ".cursor/mcp.json", "config": cursor_json }),
+        );
+        if is_md {
+            let _ = writeln!(
+                text,
+                "### Cursor (`.cursor/mcp.json`)\n\n```json\n{pretty}\n```\n"
+            );
+        } else {
+            let _ = writeln!(text, "Cursor (.cursor/mcp.json):\n{pretty}\n");
+        }
+    }
+
+    if include(McpClient::Codex) {
+        clients_json.insert(
+            "codex".to_string(),
+            json!({ "path": "~/.codex/config.toml", "snippet": codex_snippet }),
+        );
+        if is_md {
+            let _ = writeln!(
+                text,
+                "### Codex (`~/.codex/config.toml`)\n\n```toml\n{codex_snippet}\n```\n"
+            );
+        } else {
+            let _ = writeln!(text, "Codex (~/.codex/config.toml):\n{codex_snippet}\n");
+        }
+    }
+
+    if include(McpClient::Pi) {
+        clients_json.insert("pi".to_string(), json!({ "snippet": pi_snippet }));
+        if is_md {
+            let _ = writeln!(text, "### Pi\n\n```sh\n{pi_snippet}\n```\n");
+        } else {
+            let _ = writeln!(text, "Pi:\n{pi_snippet}\n");
+        }
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("transport".to_string(), json!(transport));
+    payload.insert("client".to_string(), json!(client.as_str()));
+    if let Some(url) = &normalized_url {
+        payload.insert("url".to_string(), json!(url));
+    }
+    if let Some(env_var) = bearer_token_env {
+        payload.insert("bearerTokenEnv".to_string(), json!(env_var));
+    }
+    payload.insert("clients".to_string(), Value::Object(clients_json));
+
+    Ok(CommandOutput::ok(
+        text.trim_end().to_string(),
+        Value::Object(payload),
+    ))
 }

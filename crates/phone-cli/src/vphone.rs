@@ -802,6 +802,44 @@ impl VphoneBackend {
         Ok(())
     }
 
+    /// Lists installed apps (bundle IDs and display names) on the `vphone` guest via `apps.list`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on RPC failure or unrecognized `apps.list` payload shape.
+    pub fn list_installed_apps(&self) -> Result<Vec<VphoneInstalledApp>, String> {
+        let val = self.rpc("apps.list", &json!({}))?;
+        parse_vphone_apps_list(&val)
+    }
+
+    /// Checks whether `bundle_id` is installed on the `vphone` guest via `apps.list`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on empty bundle ID, RPC failure, or unrecognized response shape.
+    pub fn is_app_installed(&self, bundle_id: &str) -> Result<bool, String> {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() {
+            return Err("bundle_id must not be empty".to_string());
+        }
+        let val = self.rpc("apps.list", &json!({}))?;
+        vphone_apps_list_contains(&val, trimmed)
+    }
+
+    /// Uninstalls an app by bundle ID via `apps.uninstall`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on empty bundle ID or RPC failure.
+    pub fn uninstall_app(&mut self, bundle_id: &str) -> Result<(), String> {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() {
+            return Err("bundle_id must not be empty".to_string());
+        }
+        self.rpc("apps.uninstall", &json!({ "bundle_id": trimmed }))?;
+        Ok(())
+    }
+
     /// Captures a PNG screenshot from the `vphone` guest.
     ///
     /// Tries `rpc screen.screenshot {}` first; when running over a local Unix socket and
@@ -1883,6 +1921,107 @@ impl Drop for TempFileCleanup {
     }
 }
 
+/// Installed app metadata parsed from a `vphone` `apps.list` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VphoneInstalledApp {
+    /// Bundle identifier (for example `com.anthropic.claude`).
+    pub bundle_id: String,
+    /// Display or bundle names reported for the app, if present.
+    pub display_names: Vec<String>,
+    /// Whether the `apps.list` entry supplied non-empty display-name metadata.
+    pub display_names_known: bool,
+}
+
+/// Parses a `vphone` `apps.list` JSON payload into installed app records.
+///
+/// Fails closed when the payload is neither a JSON array nor an object containing an
+/// `apps`, `bundles`, `applications`, or `data` array, or when an entry lacks a valid
+/// bundle identifier.
+///
+/// # Errors
+///
+/// Returns an error string when the payload shape is unrecognized.
+pub fn parse_vphone_apps_list(payload: &Value) -> Result<Vec<VphoneInstalledApp>, String> {
+    let items = payload
+        .as_array()
+        .or_else(|| payload.get("apps").and_then(Value::as_array))
+        .or_else(|| payload.get("bundles").and_then(Value::as_array))
+        .or_else(|| payload.get("applications").and_then(Value::as_array))
+        .or_else(|| payload.get("data").and_then(Value::as_array))
+        .ok_or_else(|| {
+            "unrecognized vphone apps.list response shape: expected array or object with apps/bundles array".to_string()
+        })?;
+
+    let mut apps = Vec::with_capacity(items.len());
+    for entry in items {
+        if let Some(s) = entry.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("vphone apps.list entry has an empty bundle identifier".to_string());
+            }
+            apps.push(VphoneInstalledApp {
+                bundle_id: trimmed.to_string(),
+                display_names: Vec::new(),
+                display_names_known: false,
+            });
+            continue;
+        }
+        let Some(obj) = entry.as_object() else {
+            return Err("unrecognized vphone apps.list entry shape".to_string());
+        };
+        let bundle_id = obj
+            .get("bundle_id")
+            .or_else(|| obj.get("bundleId"))
+            .or_else(|| obj.get("bundleIdentifier"))
+            .or_else(|| obj.get("identifier"))
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "vphone apps.list entry is missing a valid bundle identifier".to_string()
+            })?;
+        let mut display_names = Vec::new();
+        for key in [
+            "name",
+            "display_name",
+            "displayName",
+            "CFBundleDisplayName",
+            "CFBundleName",
+            "label",
+            "title",
+        ] {
+            if let Some(name) = obj.get(key).and_then(Value::as_str) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !display_names.iter().any(|n| n == trimmed) {
+                    display_names.push(trimmed.to_string());
+                }
+            }
+        }
+        let display_names_known = !display_names.is_empty();
+        apps.push(VphoneInstalledApp {
+            bundle_id: bundle_id.to_string(),
+            display_names,
+            display_names_known,
+        });
+    }
+    Ok(apps)
+}
+
+/// Returns `Ok(true)` when a `vphone` `apps.list` JSON payload contains exact `bundle_id`.
+///
+/// # Errors
+///
+/// Returns an error string on empty `bundle_id` or unrecognized `apps.list` JSON shape.
+pub fn vphone_apps_list_contains(payload: &Value, bundle_id: &str) -> Result<bool, String> {
+    let target = bundle_id.trim();
+    if target.is_empty() {
+        return Err("bundle_id must not be empty".to_string());
+    }
+    let apps = parse_vphone_apps_list(payload)?;
+    Ok(apps.iter().any(|app| app.bundle_id == target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1962,5 +2101,99 @@ mod tests {
                 .contains("authorization: bearer secret-loopback-token"),
             "loopback server should receive bearer token directly: {raw_req}"
         );
+    }
+
+    #[test]
+    fn vphone_apps_list_contains_checks_exact_bundle_id() {
+        assert_eq!(
+            vphone_apps_list_contains(
+                &json!(["com.apple.Preferences", "com.anthropic.claude"]),
+                "com.anthropic.claude"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            vphone_apps_list_contains(
+                &json!({ "apps": [{ "bundle_id": "com.anthropic.claude", "name": "Claude" }] }),
+                "com.anthropic.claude"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            vphone_apps_list_contains(
+                &json!({ "bundles": [{ "bundle_id": "com.anthropic.claude", "name": "Claude" }] }),
+                "com.anthropic.claude"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            vphone_apps_list_contains(
+                &json!({ "data": [{ "bundleIdentifier": "com.anthropic.claude" }] }),
+                "com.anthropic.claude"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            vphone_apps_list_contains(
+                &json!({ "apps": [{ "bundle_id": "com.anthropic.claude.beta" }] }),
+                "com.anthropic.claude"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            vphone_apps_list_contains(&json!([]), "com.anthropic.claude"),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn parse_vphone_apps_list_tracks_display_name_metadata() {
+        let id_only =
+            parse_vphone_apps_list(&json!(["com.apple.Preferences", "com.anthropic.claude"]))
+                .expect("parse string array");
+        assert_eq!(id_only.len(), 2);
+        assert!(id_only.iter().all(|app| !app.display_names_known));
+        assert!(id_only.iter().all(|app| app.display_names.is_empty()));
+
+        let mixed = parse_vphone_apps_list(&json!({
+            "apps": [
+                { "bundle_id": "com.anthropic.claude", "name": "Claude" },
+                { "bundle_id": "com.apple.mobilesafari", "CFBundleDisplayName": "Safari" },
+                { "bundle_id": "com.example.nameless" },
+                { "bundle_id": "com.example.blank", "name": "   " }
+            ]
+        }))
+        .expect("parse mixed objects");
+        assert_eq!(mixed.len(), 4);
+        assert!(mixed[0].display_names_known);
+        assert_eq!(mixed[0].display_names, vec!["Claude"]);
+        assert!(mixed[1].display_names_known);
+        assert_eq!(mixed[1].display_names, vec!["Safari"]);
+        assert!(!mixed[2].display_names_known);
+        assert!(mixed[2].display_names.is_empty());
+        assert!(!mixed[3].display_names_known);
+        assert!(mixed[3].display_names.is_empty());
+    }
+
+    #[test]
+    fn vphone_apps_list_unrecognized_shape_fails_closed() {
+        for bad in [
+            json!({}),
+            json!({ "ok": true }),
+            json!({ "apps": "not-an-array" }),
+            json!({ "bundles": 123 }),
+            json!("com.anthropic.claude"),
+            json!(null),
+            json!(42),
+            json!([{ "name": "Claude" }]),
+            json!([123]),
+        ] {
+            let err = vphone_apps_list_contains(&bad, "com.anthropic.claude")
+                .expect_err("unrecognized shape must return Err, not Ok(false)");
+            assert!(
+                !err.is_empty(),
+                "error message must explain unrecognized apps.list shape for {bad}"
+            );
+        }
     }
 }

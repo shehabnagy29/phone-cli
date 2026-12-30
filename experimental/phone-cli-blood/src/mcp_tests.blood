@@ -1,0 +1,716 @@
+namespace phone_cli_blood
+
+priv struct FakeMcpState {
+    next_result: Option<CommandResult>,
+    next_error: Option<CliError>,
+    last_device: Option<str>,
+    last_session: Option<str>,
+    call_count: u64,
+}
+
+priv fn fake_mcp_state_default() -> FakeMcpState {
+    FakeMcpState {
+        next_result: .Some(CommandResult {
+            text: "ok",
+            json: "{\"ok\":true}",
+            exit_code: EXIT_OK,
+        }),
+        next_error: .None,
+        last_device: .None,
+        last_session: .None,
+        call_count: 0,
+    }
+}
+
+priv service FakeMcpControl {
+    fn set_result(move res: CommandResult)
+    fn set_error(move err: CliError)
+    fn call_count() -> u64
+    fn last_device() -> Option<str>
+    fn last_session() -> Option<str>
+}
+
+priv layer FakeMcpLayer: McpExecutor, FakeMcpControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeMcpState>> =
+        std.sync.Shared.new_mutex<FakeMcpState>(fake_mcp_state_default())
+
+    fn execute(global: GlobalOptions, _cmd: CliCommand) -> CommandResult fails { CliError } {
+        let outcome: Result<CommandResult, CliError> = state.with_mutex { mut s =>
+            s.call_count += 1
+            s.last_device = global.device.clone()
+            s.last_session = global.session.clone()
+            if s.next_error is .Some(err) {
+                .Err(err.clone())
+            } else if s.next_result is .Some(res) {
+                .Ok(res.clone())
+            } else {
+                .Ok(CommandResult { text: "ok", json: "{\"ok\":true}", exit_code: EXIT_OK })
+            }
+        }
+        match outcome {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn set_result(move res: CommandResult) {
+        state.with_mutex { mut s =>
+            s.next_result = .Some(move res)
+            s.next_error = .None
+        }
+    }
+
+    fn set_error(move err: CliError) {
+        state.with_mutex { mut s =>
+            s.next_error = .Some(move err)
+            s.next_result = .None
+        }
+    }
+
+    fn call_count() -> u64 {
+        state.with_mutex { mut s => s.call_count }
+    }
+
+    fn last_device() -> Option<str> {
+        state.with_mutex { mut s => s.last_device.clone() }
+    }
+
+    fn last_session() -> Option<str> {
+        state.with_mutex { mut s => s.last_session.clone() }
+    }
+}
+
+priv fn get_obj(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+}
+
+priv fn get_at(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+}
+
+test "mcp initialize ping notification skip and tools list" {
+    provide { FakeMcpLayer } {
+        let defaults = GlobalOptions {}
+
+        let init_opt = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
+            defaults,
+        )
+        let .Some(init_raw) = init_opt else { assert false }
+        let init_val = std.json.Value.parse(init_raw)?
+        assert get_obj(init_val, "jsonrpc").as_str() == .Some("2.0")
+        assert get_obj(init_val, "id").as_u64() == .Some(1)
+        let res = get_obj(init_val, "result")
+        assert get_obj(res, "protocolVersion").as_str() == .Some("2025-03-26")
+        let info = get_obj(res, "serverInfo")
+        assert get_obj(info, "name").as_str() == .Some("blood-phone")
+        assert get_obj(info, "version").as_str() == .Some(VERSION)
+        let caps = get_obj(res, "capabilities")
+        assert get_obj(caps, "tools").is_object()
+
+        let notif = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", defaults)
+        assert notif.is_none()
+
+        let no_id = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}", defaults)
+        assert no_id.is_none()
+
+        let ping_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"method\":\"ping\"}", defaults)
+        let .Some(ping_raw) = ping_opt else { assert false }
+        let ping_val = std.json.Value.parse(ping_raw)?
+        assert get_obj(ping_val, "id").as_str() == .Some("p-1")
+        assert get_obj(ping_val, "result").is_object()
+
+        let list_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", defaults)
+        let .Some(list_raw) = list_opt else { assert false }
+        let list_val = std.json.Value.parse(list_raw)?
+        let tools = get_obj(get_obj(list_val, "result"), "tools")
+        assert tools.len() == 12
+
+        let expected_names: Vec<str> = [
+            "phone_devices",
+            "phone_doctor",
+            "phone_snapshot",
+            "phone_read",
+            "phone_tap",
+            "phone_type",
+            "phone_swipe",
+            "phone_scroll",
+            "phone_press",
+            "phone_open",
+            "phone_screenshot",
+            "phone_long_tap",
+        ]
+        let i: u64 = 0
+        while i < expected_names.len() {
+            let item = get_at(tools, i)
+            assert get_obj(item, "name").as_str() == .Some(expected_names[i].clone())
+            assert get_obj(item, "inputSchema").is_object()
+            i += 1
+        }
+    }
+}
+
+test "mcp returns standard json-rpc error codes for parse invalid request unknown method and invalid params" {
+    provide { FakeMcpLayer } {
+        let defaults = GlobalOptions {}
+
+        let bad_json = handle_mcp_line("{not valid json", defaults)
+        let .Some(bj_raw) = bad_json else { assert false }
+        let bj = std.json.Value.parse(bj_raw)?
+        assert get_obj(bj, "id").is_null()
+        assert get_obj(get_obj(bj, "error"), "code").as_i64() == .Some(-32700)
+
+        let non_obj = handle_mcp_line("[1, 2, 3]", defaults)
+        let .Some(no_raw) = non_obj else { assert false }
+        let no = std.json.Value.parse(no_raw)?
+        assert get_obj(get_obj(no, "error"), "code").as_i64() == .Some(-32600)
+
+        let missing_method = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":7}", defaults)
+        let .Some(mm_raw) = missing_method else { assert false }
+        let mm = std.json.Value.parse(mm_raw)?
+        assert get_obj(mm, "id").as_u64() == .Some(7)
+        assert get_obj(get_obj(mm, "error"), "code").as_i64() == .Some(-32600)
+
+        let unknown_method = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/list\"}", defaults)
+        let .Some(um_raw) = unknown_method else { assert false }
+        let um = std.json.Value.parse(um_raw)?
+        assert get_obj(um, "id").as_u64() == .Some(8)
+        assert get_obj(get_obj(um, "error"), "code").as_i64() == .Some(-32601)
+
+        let unknown_tool = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_nonexistent\",\"arguments\":{}}}",
+            defaults,
+        )
+        let .Some(ut_raw) = unknown_tool else { assert false }
+        let ut = std.json.Value.parse(ut_raw)?
+        assert get_obj(ut, "id").as_u64() == .Some(9)
+        assert get_obj(get_obj(ut, "error"), "code").as_i64() == .Some(-32602)
+
+        let bad_tap = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_tap\",\"arguments\":{}}}",
+            defaults,
+        )
+        let .Some(bt_raw) = bad_tap else { assert false }
+        let bt = std.json.Value.parse(bt_raw)?
+        assert get_obj(get_obj(bt, "error"), "code").as_i64() == .Some(-32602)
+
+        let bad_args_type = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_devices\",\"arguments\":\"oops\"}}",
+            defaults,
+        )
+        let .Some(ba_raw) = bad_args_type else { assert false }
+        let ba = std.json.Value.parse(ba_raw)?
+        assert get_obj(get_obj(ba, "error"), "code").as_i64() == .Some(-32602)
+
+        assert FakeMcpControl.call_count() == 0
+    }
+}
+
+test "mcp parses tool arguments across all phone verbs and rejects conflicting parameters" {
+    let defaults = GlobalOptions { device: .Some("emulator-5554"), session: .Some("s0") }
+
+    let (g_snap, c_snap) = parse_mcp_tool_call(
+        "phone_snapshot",
+        std.json.Value.parse("{\"interactive\":true,\"format\":\"markdown\",\"session\":\"s2\"}")?,
+        defaults,
+    )?
+    assert g_snap.device == .Some("emulator-5554")
+    assert g_snap.session == .Some("s2")
+    assert g_snap.format == .Some(OutputFormat.Markdown)
+    assert !g_snap.json
+    assert c_snap is CliCommand.Snapshot { interactive: true }
+
+    let (g_read, c_read) = parse_mcp_tool_call(
+        "phone_read",
+        std.json.Value.parse("{\"interactive\":true}")?,
+        defaults,
+    )?
+    assert g_read.format == .Some(OutputFormat.Markdown)
+    assert c_read is CliCommand.Read { interactive: true }
+
+    let (_, c_tap_ref) = parse_mcp_tool_call(
+        "phone_tap",
+        std.json.Value.parse("{\"ref\":\"e3\",\"seq\":2}")?,
+        defaults,
+    )?
+    assert c_tap_ref is CliCommand.Tap {
+        spec: TapSpec { target: Target.Ref { ref_id: "e3", seq: .Some(2) } }
+    }
+
+    let (_, c_tap_xy) = parse_mcp_tool_call(
+        "phone_tap",
+        std.json.Value.parse("{\"x\":120,\"y\":340}")?,
+        defaults,
+    )?
+    assert c_tap_xy is CliCommand.Tap {
+        spec: TapSpec { target: Target.Coords { point: Point { x: 120, y: 340 } } }
+    }
+
+    let (_, c_tap_sel) = parse_mcp_tool_call(
+        "phone_tap",
+        std.json.Value.parse("{\"desc\":\"Search\",\"index\":1}")?,
+        defaults,
+    )?
+    if c_tap_sel is CliCommand.Tap { spec } {
+        if spec.target is Target.Selector { selector } {
+            assert selector.kind == SelectorKind.Desc
+            assert selector.value == "Search"
+            assert selector.index == .Some(1)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let (_, c_type) = parse_mcp_tool_call(
+        "phone_type",
+        std.json.Value.parse("{\"text\":\"wifi\",\"ref\":\"e2\",\"seq\":4,\"clear\":true,\"submit\":true}")?,
+        defaults,
+    )?
+    if c_type is CliCommand.Type { spec } {
+        assert spec.text == "wifi"
+        assert spec.clear
+        assert spec.submit
+        assert spec.target == .Some(Target.Ref { ref_id: "e2", seq: .Some(4) })
+    } else {
+        assert false
+    }
+
+    let (_, c_swipe) = parse_mcp_tool_call(
+        "phone_swipe",
+        std.json.Value.parse("{\"x1\":500,\"y1\":1600,\"x2\":500,\"y2\":400,\"ms\":250}")?,
+        defaults,
+    )?
+    assert c_swipe is CliCommand.Swipe {
+        spec: SwipeSpec.Coords {
+            start: Point { x: 500, y: 1600 },
+            end: Point { x: 500, y: 400 },
+            duration_ms: 250,
+        }
+    }
+
+    let (_, c_scroll) = parse_mcp_tool_call(
+        "phone_scroll",
+        std.json.Value.parse("{\"direction\":\"down\",\"amount\":0.5}")?,
+        defaults,
+    )?
+    if c_scroll is CliCommand.Scroll { direction, amount } {
+        assert direction == Direction.Down
+        assert amount == 0.5
+    } else {
+        assert false
+    }
+
+    let (_, c_press) = parse_mcp_tool_call(
+        "phone_press",
+        std.json.Value.parse("{\"key\":\"back\"}")?,
+        defaults,
+    )?
+    assert c_press is CliCommand.Press { key: "back" }
+
+    let (_, c_open) = parse_mcp_tool_call(
+        "phone_open",
+        std.json.Value.parse("{\"target\":\"https://example.com\"}")?,
+        defaults,
+    )?
+    assert c_open is CliCommand.Open { target: "https://example.com" }
+
+    let (_, c_ss) = parse_mcp_tool_call(
+        "phone_screenshot",
+        std.json.Value.parse("{}")?,
+        defaults,
+    )?
+    assert c_ss is CliCommand.Screenshot { path: .None, base64: true }
+
+    let mixed_args = std.json.Value.parse("{\"ref\":\"e0\",\"x\":10,\"y\":20}")?
+    let mixed_err = false
+    try {
+        let _ = parse_mcp_tool_call("phone_tap", mixed_args, defaults)?
+    } catch {
+        McpParamError { .. } => { mixed_err = true }
+    }
+    assert mixed_err
+}
+
+test "mcp tools call returns content structuredContent image block and stale_ref isError context" {
+    provide { FakeMcpLayer } {
+        let defaults = GlobalOptions { device: .Some("emulator-5554") }
+
+        FakeMcpControl.set_result(CommandResult {
+            text: "ok: captured screenshot (4 bytes)",
+            json: "{\"ok\":true,\"bytes\":4,\"mimeType\":\"image/png\",\"base64\":\"iVBORw==\"}",
+            exit_code: EXIT_OK,
+            image_base64: .Some("iVBORw=="),
+            image_mime: .Some("image/png"),
+        })
+        let ss_opt = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_screenshot\",\"arguments\":{}}}",
+            defaults,
+        )
+        let .Some(ss_raw) = ss_opt else { assert false }
+        let ss = std.json.Value.parse(ss_raw)?
+        let ss_res = get_obj(ss, "result")
+        let ss_content = get_obj(ss_res, "content")
+        assert ss_content.len() == 2
+        assert get_obj(get_at(ss_content, 0), "type").as_str() == .Some("text")
+        assert get_obj(get_at(ss_content, 1), "type").as_str() == .Some("image")
+        assert get_obj(get_at(ss_content, 1), "data").as_str() == .Some("iVBORw==")
+        assert get_obj(get_at(ss_content, 1), "mimeType").as_str() == .Some("image/png")
+
+        let fresh_snap = SnapshotScreen {
+            seq: 5,
+            size: .Some(ScreenSize { width: 1080, height: 2400 }),
+            app: .Some("com.android.settings"),
+            elements: [
+                InteractElement {
+                    ref_id: .Some("e0"),
+                    frame: Frame { x: 20, y: 120, width: 1040, height: 140 },
+                    text: .Some("Network & internet"),
+                    class_name: "android.widget.Button",
+                    interactive: true,
+                },
+            ],
+        }
+        FakeMcpControl.set_error(CliError {
+            code: "stale_ref",
+            detail: "snapshot ref \"e0\" belongs to snapshot seq 4, but current snapshot seq is 5",
+            exit_code: EXIT_RUNTIME_ERROR,
+            expected_seq: .Some(4),
+            current_seq: .Some(5),
+            screen: .Some(move fresh_snap),
+            hint: .Some("reselect a ref from the fresh snapshot and retry"),
+        })
+
+        let reply_opt = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_tap\",\"arguments\":{\"ref\":\"e0\",\"seq\":4,\"session\":\"agent-a\"}}}",
+            defaults,
+        )
+        let .Some(reply_raw) = reply_opt else { assert false }
+        let reply = std.json.Value.parse(reply_raw)?
+        assert get_obj(reply, "id").as_u64() == .Some(42)
+        assert FakeMcpControl.call_count() == 2
+        assert FakeMcpControl.last_device() == .Some("emulator-5554")
+        assert FakeMcpControl.last_session() == .Some("agent-a")
+
+        let res = get_obj(reply, "result")
+        assert get_obj(res, "isError").as_bool() == .Some(true)
+        let text = get_obj(get_at(get_obj(res, "content"), 0), "text").as_str() ?? ""
+        assert text.contains("stale_ref")
+        assert text.contains("seq=5")
+        assert text.contains("[e0] button \"Network & internet\"")
+
+        let sc = get_obj(res, "structuredContent")
+        assert get_obj(sc, "code").as_str() == .Some("stale_ref")
+        assert get_obj(sc, "expectedSeq").as_u64() == .Some(4)
+        assert get_obj(sc, "currentSeq").as_u64() == .Some(5)
+        assert get_obj(get_obj(sc, "screen"), "seq").as_u64() == .Some(5)
+    }
+}
+
+test "mcp phone_screenshot is image-only and refuses host path writes" {
+    provide { FakeMcpLayer } {
+        let defaults = GlobalOptions {}
+
+        let list_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", defaults)
+        let .Some(list_raw) = list_opt else { assert false }
+        let list_val = std.json.Value.parse(list_raw)?
+        let tools = get_obj(get_obj(list_val, "result"), "tools")
+        let ss_tool = get_at(tools, 10)
+        assert get_obj(ss_tool, "name").as_str() == .Some("phone_screenshot")
+        let props = get_obj(get_obj(ss_tool, "inputSchema"), "properties")
+        assert props.get_view("path").is_none()
+        assert props.get_view("base64").is_none()
+        assert props.get_view("device").is_some()
+        assert props.get_view("wdaUrl").is_some()
+        assert props.get_view("session").is_some()
+
+        let bad_path = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_screenshot\",\"arguments\":{\"path\":\"/tmp/overwrite.png\"}}}",
+            defaults,
+        )
+        let .Some(bp_raw) = bad_path else { assert false }
+        let bp = std.json.Value.parse(bp_raw)?
+        assert get_obj(bp, "id").as_u64() == .Some(2)
+        assert get_obj(get_obj(bp, "error"), "code").as_i64() == .Some(-32602)
+        let bp_msg = get_obj(get_obj(bp, "error"), "message").as_str() ?? ""
+        assert bp_msg.contains("phone_screenshot over MCP returns an inline PNG image and does not write host files")
+
+        let empty_path = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_screenshot\",\"arguments\":{\"path\":\"\"}}}",
+            defaults,
+        )
+        let .Some(ep_raw) = empty_path else { assert false }
+        let ep = std.json.Value.parse(ep_raw)?
+        assert get_obj(get_obj(ep, "error"), "code").as_i64() == .Some(-32602)
+
+        let base64_false = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_screenshot\",\"arguments\":{\"base64\":false}}}",
+            defaults,
+        )
+        let .Some(bf_raw) = base64_false else { assert false }
+        let bf = std.json.Value.parse(bf_raw)?
+        assert get_obj(get_obj(bf, "error"), "code").as_i64() == .Some(-32602)
+
+        assert FakeMcpControl.call_count() == 0
+
+        FakeMcpControl.set_result(CommandResult {
+            text: "ok: captured screenshot (4 bytes)",
+            json: "{\"ok\":true,\"bytes\":4,\"mimeType\":\"image/png\",\"base64\":\"iVBORw==\"}",
+            exit_code: EXIT_OK,
+            image_base64: .Some("iVBORw=="),
+            image_mime: .Some("image/png"),
+        })
+        let ok_opt = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"phone_screenshot\",\"arguments\":{\"base64\":true}}}",
+            defaults,
+        )
+        let .Some(ok_raw) = ok_opt else { assert false }
+        let ok_val = std.json.Value.parse(ok_raw)?
+        let content = get_obj(get_obj(ok_val, "result"), "content")
+        assert content.len() == 2
+        assert get_obj(get_at(content, 1), "type").as_str() == .Some("image")
+        assert get_obj(get_at(content, 1), "data").as_str() == .Some("iVBORw==")
+        assert get_obj(get_at(content, 1), "mimeType").as_str() == .Some("image/png")
+        assert FakeMcpControl.call_count() == 1
+    }
+}
+
+test "mcp requires jsonrpc 2.0 and rejects notification methods sent with an id" {
+    provide { FakeMcpLayer } {
+        let defaults = GlobalOptions {}
+
+        let missing_ver = handle_mcp_line("{\"id\":15,\"method\":\"ping\"}", defaults)
+        let .Some(mv_raw) = missing_ver else { assert false }
+        let mv = std.json.Value.parse(mv_raw)?
+        assert get_obj(mv, "id").as_u64() == .Some(15)
+        assert get_obj(get_obj(mv, "error"), "code").as_i64() == .Some(-32600)
+
+        let missing_ver_no_id = handle_mcp_line("{\"method\":\"ping\"}", defaults)
+        let .Some(mn_raw) = missing_ver_no_id else { assert false }
+        let mn = std.json.Value.parse(mn_raw)?
+        assert get_obj(mn, "id").is_null()
+        assert get_obj(get_obj(mn, "error"), "code").as_i64() == .Some(-32600)
+
+        let wrong_ver = handle_mcp_line("{\"jsonrpc\":\"1.0\",\"id\":16,\"method\":\"ping\"}", defaults)
+        let .Some(wv_raw) = wrong_ver else { assert false }
+        let wv = std.json.Value.parse(wv_raw)?
+        assert get_obj(wv, "id").as_u64() == .Some(16)
+        assert get_obj(get_obj(wv, "error"), "code").as_i64() == .Some(-32600)
+
+        let num_ver = handle_mcp_line("{\"jsonrpc\":2,\"id\":17,\"method\":\"ping\"}", defaults)
+        let .Some(nv_raw) = num_ver else { assert false }
+        let nv = std.json.Value.parse(nv_raw)?
+        assert get_obj(nv, "id").as_u64() == .Some(17)
+        assert get_obj(get_obj(nv, "error"), "code").as_i64() == .Some(-32600)
+
+        let notif_without_id = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", defaults)
+        assert notif_without_id.is_none()
+
+        let notif_with_id = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"notifications/initialized\"}", defaults)
+        let .Some(ni_raw) = notif_with_id else { assert false }
+        let ni = std.json.Value.parse(ni_raw)?
+        assert get_obj(ni, "id").as_u64() == .Some(21)
+        assert get_obj(get_obj(ni, "error"), "code").as_i64() == .Some(-32601)
+
+        let notif_with_null_id = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"notifications/initialized\"}", defaults)
+        let .Some(nn_raw) = notif_with_null_id else { assert false }
+        let nn = std.json.Value.parse(nn_raw)?
+        assert get_obj(nn, "id").is_null()
+        assert get_obj(get_obj(nn, "error"), "code").as_i64() == .Some(-32601)
+
+        assert FakeMcpControl.call_count() == 0
+    }
+}
+
+test "mcp preserves edge spaces in exact selectors while rejecting whitespace-only selectors" {
+    let defaults = GlobalOptions {}
+
+    let (_, c_tap_text) = parse_mcp_tool_call(
+        "phone_tap",
+        std.json.Value.parse("{\"text\":\"  Save  \"}")?,
+        defaults,
+    )?
+    if c_tap_text is CliCommand.Tap { spec } {
+        if spec.target is Target.Selector { selector } {
+            assert selector.kind == SelectorKind.Text
+            assert selector.value == "  Save  "
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let (_, c_tap_desc) = parse_mcp_tool_call(
+        "phone_tap",
+        std.json.Value.parse("{\"desc\":\"  Close  \"}")?,
+        defaults,
+    )?
+    if c_tap_desc is CliCommand.Tap { spec } {
+        if spec.target is Target.Selector { selector } {
+            assert selector.kind == SelectorKind.Desc
+            assert selector.value == "  Close  "
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let (_, c_tap_res) = parse_mcp_tool_call(
+        "phone_tap",
+        std.json.Value.parse("{\"res\":\" com.app:id/btn \"}")?,
+        defaults,
+    )?
+    if c_tap_res is CliCommand.Tap { spec } {
+        if spec.target is Target.Selector { selector } {
+            assert selector.kind == SelectorKind.Res
+            assert selector.value == " com.app:id/btn "
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let (_, c_type_target) = parse_mcp_tool_call(
+        "phone_type",
+        std.json.Value.parse("{\"text\":\"hello\",\"targetText\":\"  Email  \"}")?,
+        defaults,
+    )?
+    if c_type_target is CliCommand.Type { spec } {
+        if spec.target is .Some(Target.Selector { selector }) {
+            assert selector.kind == SelectorKind.Text
+            assert selector.value == "  Email  "
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let (_, c_type_desc) = parse_mcp_tool_call(
+        "phone_type",
+        std.json.Value.parse("{\"text\":\"hello\",\"desc\":\"  Search box  \"}")?,
+        defaults,
+    )?
+    if c_type_desc is CliCommand.Type { spec } {
+        if spec.target is .Some(Target.Selector { selector }) {
+            assert selector.kind == SelectorKind.Desc
+            assert selector.value == "  Search box  "
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let (_, c_type_res) = parse_mcp_tool_call(
+        "phone_type",
+        std.json.Value.parse("{\"text\":\"hello\",\"res\":\" com.app:id/input \"}")?,
+        defaults,
+    )?
+    if c_type_res is CliCommand.Type { spec } {
+        if spec.target is .Some(Target.Selector { selector }) {
+            assert selector.kind == SelectorKind.Res
+            assert selector.value == " com.app:id/input "
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let blank_tap_text_args = std.json.Value.parse("{\"text\":\"   \"}")?
+    let blank_tap_text = false
+    try {
+        let _ = parse_mcp_tool_call("phone_tap", blank_tap_text_args, defaults)?
+    } catch {
+        McpParamError { .. } => { blank_tap_text = true }
+    }
+    assert blank_tap_text
+
+    let blank_tap_desc_args = std.json.Value.parse("{\"desc\":\"\\t\\n\"}")?
+    let blank_tap_desc = false
+    try {
+        let _ = parse_mcp_tool_call("phone_tap", blank_tap_desc_args, defaults)?
+    } catch {
+        McpParamError { .. } => { blank_tap_desc = true }
+    }
+    assert blank_tap_desc
+
+    let blank_type_target_args = std.json.Value.parse("{\"text\":\"hello\",\"targetText\":\"   \"}")?
+    let blank_type_target = false
+    try {
+        let _ = parse_mcp_tool_call("phone_type", blank_type_target_args, defaults)?
+    } catch {
+        McpParamError { .. } => { blank_type_target = true }
+    }
+    assert blank_type_target
+
+    let blank_type_res_args = std.json.Value.parse("{\"text\":\"hello\",\"res\":\"  \"}")?
+    let blank_type_res = false
+    try {
+        let _ = parse_mcp_tool_call("phone_type", blank_type_res_args, defaults)?
+    } catch {
+        McpParamError { .. } => { blank_type_res = true }
+    }
+    assert blank_type_res
+}
+
+test "mcp supports phone_long_tap phone_tap long flag vphoneSock and TV/Watch remote keys" {
+    let defaults = GlobalOptions {}
+
+    let (g_lt, c_lt) = parse_mcp_tool_call(
+        "phone_long_tap",
+        std.json.Value.parse("{\"ref\":\"e1\",\"seq\":2,\"ms\":850,\"vphoneSock\":\"/tmp/m/vphone.sock\"}")?,
+        defaults,
+    )?
+    assert g_lt.vphone_sock == .Some("/tmp/m/vphone.sock")
+    assert g_lt.device == .None
+    assert c_lt is CliCommand.LongTap {
+        spec: LongTapSpec { target: Target.Ref { ref_id: "e1", seq: .Some(2) }, duration_ms: 850 }
+    }
+
+    let (_, c_tap_long) = parse_mcp_tool_call(
+        "phone_tap",
+        std.json.Value.parse("{\"x\":50,\"y\":60,\"long\":true,\"durationMs\":1200}")?,
+        defaults,
+    )?
+    assert c_tap_long is CliCommand.LongTap {
+        spec: LongTapSpec { target: Target.Coords { point: Point { x: 50, y: 60 } }, duration_ms: 1200 }
+    }
+
+    let (_, c_press_tv) = parse_mcp_tool_call(
+        "phone_press",
+        std.json.Value.parse("{\"key\":\"play-pause\"}")?,
+        defaults,
+    )?
+    assert c_press_tv is CliCommand.Press { key: "play-pause" }
+
+    let (_, c_press_watch) = parse_mcp_tool_call(
+        "phone_press",
+        std.json.Value.parse("{\"key\":\"crown\"}")?,
+        defaults,
+    )?
+    assert c_press_watch is CliCommand.Press { key: "stem-primary" }
+
+    let conflict_args = std.json.Value.parse("{\"device\":\"emu\",\"vphoneSock\":\"/tmp/vphone.sock\"}")?
+    let conflict_err = false
+    try {
+        let _ = parse_mcp_tool_call("phone_devices", conflict_args, defaults)?
+    } catch {
+        McpParamError { .. } => { conflict_err = true }
+    }
+    assert conflict_err
+
+    let bad_ms_args = std.json.Value.parse("{\"ref\":\"e0\",\"ms\":10}")?
+    let bad_ms_err = false
+    try {
+        let _ = parse_mcp_tool_call("phone_long_tap", bad_ms_args, defaults)?
+    } catch {
+        McpParamError { .. } => { bad_ms_err = true }
+    }
+    assert bad_ms_err
+}

@@ -1,0 +1,305 @@
+namespace phone_cli_blood
+
+test "android foreground parser and permission prompt classifier match shared rules" {
+    let perm_line = "  topResumedActivity=ActivityRecord{abc u0 com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity t42}\n"
+    assert parse_foreground_package(perm_line) == .Some("com.google.android.permissioncontroller")
+    assert parse_foreground_activity(perm_line) == .Some("com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity")
+
+    let termux_line = "  mResumedActivity: ActivityRecord{def u0 com.termux/.app.TermuxActivity t12}\n"
+    assert parse_foreground_package(termux_line) == .Some("com.termux")
+    assert parse_foreground_activity(termux_line) == .Some("com.termux/.app.TermuxActivity")
+
+    let inner_line = "  mResumedActivity: ActivityRecord{777 u0 com.example.app/.Main$$Inner t1}\n"
+    assert parse_foreground_package(inner_line) == .Some("com.example.app")
+    assert parse_foreground_activity(inner_line) == .Some("com.example.app/.Main$$Inner")
+
+    assert parse_foreground_package(" u0 settings/.Main t1") == .None
+    assert parse_foreground_package(" u0 .leading.pkg/.Main t1") == .None
+    assert parse_foreground_package(" u0 com.trailing./.Main t1") == .None
+    assert parse_foreground_package("") == .None
+    assert parse_foreground_package(" u0 com.example.app/ t1") == .Some("com.example.app")
+    assert parse_foreground_activity(" u0 com.example.app/ t1") == .None
+
+    assert is_android_permission_prompt("com.google.android.permissioncontroller", .None)
+    assert is_android_permission_prompt("COM.GOOGLE.ANDROID.PERMISSIONCONTROLLER", .None)
+    assert is_android_permission_prompt("com.android.permissioncontroller", .None)
+    assert is_android_permission_prompt("com.google.android.packageinstaller", .None)
+    assert is_android_permission_prompt("com.android.packageinstaller", .None)
+    assert is_android_permission_prompt(
+        "com.vendor.security",
+        .Some("com.vendor.security/com.vendor.security.GrantPermissionsActivity"),
+    )
+    assert is_android_permission_prompt("com.vendor.security", .Some(".grantpermissionsdialog"))
+    assert !is_android_permission_prompt("com.termux", .Some("com.termux/.app.TermuxActivity"))
+    assert !is_android_permission_prompt("com.android.settings", .Some("com.android.settings/.Settings"))
+    assert !is_android_permission_prompt("com.google.android.permissioncontroller.extra", .None)
+    assert !is_android_permission_prompt("", .None)
+
+    let err_msg = android_permission_prompt_type_error("com.google.android.permissioncontroller")
+    assert err_msg.contains("com.google.android.permissioncontroller")
+    assert err_msg.contains("blood-phone snapshot")
+    assert err_msg.contains("--ref")
+}
+
+test "interact engine bare type checks guard and preserves snapshot while targeted fill skips guard" {
+    provide { FakeDevice } {
+        let els: Vec<InteractElement> = []
+        els.push(mk_el(
+            "Search",
+            .Some("Search box"),
+            .Some("com.termux:id/input"),
+            "android.widget.EditText",
+            Frame { x: 40, y: 120, width: 640, height: 100 },
+        ))
+        FakeControl.configure(Platform.Android, mk_raw(move els))
+        FakeControl.set_untargeted_type_error(
+            .Some(android_permission_prompt_type_error("com.google.android.permissioncontroller")),
+        )
+
+        let engine = InteractEngine.new()
+        let snap = engine.state()?
+        assert snap.seq == 1
+
+        let refused = false
+        let refused_msg = ""
+        try {
+            engine.type_text("echo hi", true)?
+        } catch {
+            InteractError.Driver { message } => {
+                refused = true
+                refused_msg = message
+            }
+            other => fail other
+        }
+        assert refused
+        assert refused_msg.contains("com.google.android.permissioncontroller")
+        assert refused_msg.contains("blood-phone snapshot")
+        assert refused_msg.contains("--ref")
+        assert engine.seq == 1
+        assert engine.active_snapshot.is_some()
+
+        let calls_after_refusal = FakeControl.calls()
+        let saw_check = false
+        let saw_type = false
+        for c in calls_after_refusal {
+            if c is RecordedCall.CheckUntargetedType {
+                saw_check = true
+            }
+            if c is RecordedCall.TypeText { .. } {
+                saw_type = true
+            }
+        }
+        assert saw_check
+        assert !saw_type
+
+        let targets: Vec<Target> = []
+        targets.push(Target.Ref { ref_id: "e0", seq: .Some(1) })
+        targets.push(Target.Selector { selector: Selector.text("Search") })
+        targets.push(Target.Selector { selector: Selector.desc("Search box") })
+        targets.push(Target.Selector { selector: Selector.res("com.termux:id/input") })
+
+        for target in targets {
+            let check_before: u64 = 0
+            for c in FakeControl.calls() {
+                if c is RecordedCall.CheckUntargetedType {
+                    check_before += 1
+                }
+            }
+            let _ = engine.fill(target, "hello", false)?
+            let check_after: u64 = 0
+            for c in FakeControl.calls() {
+                if c is RecordedCall.CheckUntargetedType {
+                    check_after += 1
+                }
+            }
+            assert check_after == check_before
+        }
+    }
+}
+
+priv fn serve_mock_adb_guard(
+    listener: std.os.Fd,
+    expected_cmds: u64,
+    fg_reply: str,
+) -> (bool, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fg_cmd = "shell:$ANDROID_FOREGROUND_COMMAND"
+    let cmds: Vec<str> = []
+    let ok = try {
+        let i: u64 = 0
+        while i < expected_cmds {
+            let conn = std.sys.Net.accept(listener) catch {
+                std.sys.IoError { kind, .. } => fail TransportError { message: kind.message() },
+            }
+            defer std.sys.Net.close_quiet(move conn)
+            let req = mock_adb_read_packet(conn)?
+            assert req == "host:transport:GUARDMOCK"
+            socket_send_all(conn, std.bytes.of_str("OKAY").view_of(), "mock transport ok")?
+            let cmd = mock_adb_read_packet(conn)?
+            cmds.push(cmd.clone())
+            if cmd == fg_cmd {
+                socket_send_all(
+                    conn,
+                    std.bytes.of_str("OKAY$fg_reply").view_of(),
+                    "mock shell fg",
+                )?
+            } else if cmd == "exec:uiautomator dump /dev/tty" {
+                let xml = "OKAY<hierarchy rotation=\"0\"><node index=\"0\" text=\"Search\" resource-id=\"com.termux:id/input\" class=\"android.widget.EditText\" package=\"com.termux\" content-desc=\"Search box\" checkable=\"false\" checked=\"false\" clickable=\"true\" enabled=\"true\" focusable=\"true\" focused=\"false\" scrollable=\"false\" long-clickable=\"false\" password=\"false\" selected=\"false\" bounds=\"[40,120][680,220]\" /></hierarchy>"
+                socket_send_all(conn, std.bytes.of_str(xml).view_of(), "mock xml")?
+            } else if cmd == "shell:wm size" {
+                socket_send_all(
+                    conn,
+                    std.bytes.of_str("OKAYPhysical size: 1080x2400\r\n").view_of(),
+                    "mock wm size",
+                )?
+            } else if cmd.starts_with("shell:input tap ") || cmd.starts_with("shell:input text ") {
+                socket_send_all(
+                    conn,
+                    std.bytes.of_str("OKAY\r\n__BLOOD_ADB_EXIT=0\r\n").view_of(),
+                    "mock shell input",
+                )?
+            } else {
+                mock_adb_send_fail(conn, "unexpected mock command: $cmd")?
+            }
+            i += 1
+        }
+        true
+    } catch {
+        TransportError { .. } => false,
+    }
+    (ok, move cmds)
+}
+
+test "adb transport end to end refuses permission prompts allows termux fails open and skips dumpsys on fill" {
+    let cases: Vec<(str, bool, str, bool)> = [
+        (
+            "  topResumedActivity=ActivityRecord{111 u0 com.google.android.permissioncontroller/.permission.ui.GrantPermissionsActivity t1}\r\n",
+            true,
+            "com.google.android.permissioncontroller",
+            false,
+        ),
+        (
+            "  topResumedActivity=ActivityRecord{222 u0 com.android.permissioncontroller/.permission.ui.GrantPermissionsActivity t2}\r\n",
+            true,
+            "com.android.permissioncontroller",
+            false,
+        ),
+        (
+            "  topResumedActivity=ActivityRecord{333 u0 com.google.android.packageinstaller/.permission.ui.GrantPermissionsActivity t3}\r\n",
+            true,
+            "com.google.android.packageinstaller",
+            false,
+        ),
+        (
+            "  topResumedActivity=ActivityRecord{444 u0 com.android.packageinstaller/.permission.ui.ManagePermissionsActivity t4}\r\n",
+            true,
+            "com.android.packageinstaller",
+            false,
+        ),
+        (
+            "  topResumedActivity=ActivityRecord{555 u0 com.vendor.security/com.vendor.security.GrantPermissionsActivity t5}\r\n",
+            true,
+            "com.vendor.security",
+            false,
+        ),
+        (
+            "  mResumedActivity: ActivityRecord{666 u0 com.termux/.app.TermuxActivity t6}\r\n",
+            false,
+            "",
+            false,
+        ),
+        (
+            "  topResumedActivity=ActivityRecord{777 u0 com.android.settings/.Settings t7}\r\n",
+            false,
+            "",
+            false,
+        ),
+        ("", false, "", false),
+        (
+            "  topResumedActivity=ActivityRecord{888 u0 com.google.android.permissioncontroller/.GrantPermissionsActivity t8}\r\n",
+            false,
+            "",
+            true,
+        ),
+    ]
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (fg_reply, expect_refused, expected_pkg, run_targeted_fill) in cases {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+
+            let expected_cmds: u64 = if run_targeted_fill {
+                4
+            } else if expect_refused {
+                1
+            } else {
+                2
+            }
+            let fg_for_srv = fg_reply.clone()
+
+            scope {
+                let srv = fork {
+                    serve_mock_adb_guard(listener, expected_cmds, fg_for_srv)
+                }
+
+                let client_res: Result<(), TransportError> = try {
+                    provide { std.sys.Env.Test } {
+                        std.sys.Env.Test.set("ADB_SERVER_SOCKET", "tcp:127.0.0.1:$port")
+                        provide { AdbTransport("GUARDMOCK") } {
+                            let engine = InteractEngine.new()
+                            if run_targeted_fill {
+                                let _ = engine.state() catch { e => fail TransportError { message: map_interact_error(e).detail } }
+                                let _ = engine.fill(
+                                    Target.Ref { ref_id: "e0", seq: .Some(1) },
+                                    "hello",
+                                    false,
+                                ) catch { e => fail TransportError { message: map_interact_error(e).detail } }
+                            } else if expect_refused {
+                                let got_refusal = false
+                                let msg = ""
+                                try {
+                                    engine.type_text("echo hi", true)?
+                                } catch {
+                                    InteractError.Driver { message } => {
+                                        got_refusal = true
+                                        msg = message
+                                    }
+                                    other => fail TransportError { message: map_interact_error(other).detail }
+                                }
+                                assert got_refusal
+                                assert msg.contains(expected_pkg)
+                                assert msg.contains("blood-phone snapshot")
+                                assert msg.contains("--ref")
+                            } else {
+                                engine.type_text("ls -la", false) catch { e => fail TransportError { message: map_interact_error(e).detail } }
+                            }
+                        }
+                    }
+                }
+
+                match client_res {
+                    .Ok(_) => {
+                        let (srv_ok, cmds) = std.tasks.Task.join_ok(move srv)
+                        assert srv_ok
+                        if run_targeted_fill {
+                            for c in cmds {
+                                assert !c.contains("dumpsys")
+                            }
+                        } else if expect_refused {
+                            assert cmds.len() == 1
+                            assert cmds[0].contains("dumpsys activity activities")
+                        } else {
+                            assert cmds.len() == 2
+                            assert cmds[0].contains("dumpsys activity activities")
+                            assert cmds[1].starts_with("shell:input text ")
+                        }
+                    }
+                    .Err(e) => {
+                        std.tasks.Task.cancel(move srv)
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+}

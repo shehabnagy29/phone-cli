@@ -1,0 +1,428 @@
+namespace phone_cli_blood
+
+pub const USBMUXD_UNIX_SOCKET: str = "/var/run/usbmuxd"
+pub const USBMUXD_DEFAULT_TCP_HOST: str = "127.0.0.1"
+pub const USBMUXD_DEFAULT_TCP_PORT: u16 = 27015
+pub const USBMUXD_HEADER_LEN: u64 = 16
+pub const USBMUXD_VERSION_PLIST: u32 = 1
+pub const USBMUXD_MSG_PLIST: u32 = 8
+priv const USBMUXD_MAX_PACKET_BYTES: u64 = 16_777_216
+priv const USBMUXD_DEFAULT_TIMEOUT_MS: u64 = 3_000
+priv const USBMUXD_CLIENT_VERSION: str = "blood-phone"
+
+/// Endpoint address for connecting to the local Apple usbmuxd daemon.
+@derive(Eq)
+pub enum UsbmuxdAddr {
+    Unix { path: str },
+    Tcp { host: str, port: u16, is_v6: bool },
+}
+
+/// Returns a display string for a UsbmuxdAddr.
+pub fn UsbmuxdAddr.display(addr: UsbmuxdAddr) -> str {
+    match addr {
+        UsbmuxdAddr.Unix { path } => path.clone(),
+        UsbmuxdAddr.Tcp { host, port, is_v6 } => {
+            if is_v6 { "[$host]:$port" } else { "$host:$port" }
+        }
+    }
+}
+
+/// Transport classification reported by usbmuxd for an attached Apple device.
+@derive(Eq)
+pub enum UsbmuxdConnection {
+    Usb,
+    Network { address: str },
+    Unknown { kind: str },
+}
+
+/// Returns the wire transport label for a UsbmuxdConnection.
+pub fn UsbmuxdConnection.as_str(c: UsbmuxdConnection) -> str {
+    match c {
+        UsbmuxdConnection.Usb => "usb",
+        UsbmuxdConnection.Network { .. } => "network",
+        UsbmuxdConnection.Unknown { kind } => kind.clone(),
+    }
+}
+
+/// One device entry returned by usbmuxd `ListDevices`.
+@derive(Eq)
+pub struct UsbmuxdDevice {
+    pub device_id: u32,
+    pub udid: str,
+    pub connection: UsbmuxdConnection,
+    pub product_id: Option<u32> = .None,
+    pub location_id: Option<u32> = .None,
+}
+
+/// Parsed metadata from a usbmuxd `ReadPairRecord` payload (excludes raw key material from logs).
+@derive(Eq)
+pub struct UsbmuxdPairRecord {
+    pub raw_bytes: Vec<u8>,
+    pub host_id: Option<str> = .None,
+    pub system_buid: Option<str> = .None,
+    pub wifi_mac_address: Option<str> = .None,
+    pub has_host_certificate: bool = false,
+    pub has_host_private_key: bool = false,
+    pub has_device_certificate: bool = false,
+    pub has_root_certificate: bool = false,
+    pub has_escrow_bag: bool = false,
+}
+
+/// Decoded 16-byte little-endian usbmuxd framing header.
+@derive(Copy, Eq)
+pub struct UsbmuxdHeader {
+    pub length: u32,
+    pub version: u32,
+    pub message: u32,
+    pub tag: u32,
+}
+
+/// Swaps a host TCP port into network byte order as required by usbmuxd `Connect` (`PortNumber`).
+pub fn usbmuxd_wire_port(port: u16) -> u16 {
+    ((port & 0x00FFu16) << 8) | ((port >> 8) & 0x00FFu16)
+}
+
+/// Parses a `USBMUXD_SOCKET_ADDRESS` string or returns the platform default.
+pub fn parse_usbmuxd_addr(raw_env: Option<str>, is_windows: bool) -> UsbmuxdAddr fails { TransportError } {
+    if raw_env is .Some(raw) {
+        let spec = raw.trim()
+        if !spec.is_empty() {
+            if spec.starts_with("UNIX:") || spec.starts_with("unix:") {
+                let p = spec[5..spec.len()].trim()
+                if p.is_empty() {
+                    fail TransportError { message: "USBMUXD_SOCKET_ADDRESS UNIX: path is empty" }
+                }
+                return UsbmuxdAddr.Unix { path: p.clone() }
+            }
+            let tcp_body: str = if spec.starts_with("TCP:") || spec.starts_with("tcp:") {
+                spec[4..spec.len()].trim()
+            } else if is_windows || spec.contains(":") {
+                spec.clone()
+            } else {
+                return UsbmuxdAddr.Unix { path: spec.clone() }
+            }
+            if tcp_body.starts_with("[") {
+                let close_opt: Option<u64> = try { .Some(tcp_body.find("]")?) } catch { NotFound { .. } => .None }
+                let .Some(close_idx) = close_opt else {
+                    fail TransportError { message: "malformed IPv6 USBMUXD_SOCKET_ADDRESS '$spec'" }
+                }
+                let inner = tcp_body[1..close_idx]
+                let _ = std.sys.Ipv6Addr.parse(inner) catch {
+                    std.Malformed { .. } => fail TransportError { message: "invalid IPv6 host in USBMUXD_SOCKET_ADDRESS '$spec'" },
+                }
+                let after = tcp_body[close_idx + 1..tcp_body.len()]
+                if !after.starts_with(":") {
+                    fail TransportError { message: "missing port in USBMUXD_SOCKET_ADDRESS '$spec'" }
+                }
+                let port = std.num.parse_u16(after[1..after.len()]) catch {
+                    std.Malformed { .. } => fail TransportError { message: "invalid port in USBMUXD_SOCKET_ADDRESS '$spec'" },
+                    std.Overflow { .. } => fail TransportError { message: "port out of range in USBMUXD_SOCKET_ADDRESS '$spec'" },
+                }
+                if port == 0 {
+                    fail TransportError { message: "usbmuxd TCP port must be non-zero" }
+                }
+                return UsbmuxdAddr.Tcp { host: inner.clone(), port, is_v6: true }
+            }
+            let colon_opt: Option<u64> = try { .Some(tcp_body.rfind(":")?) } catch { NotFound { .. } => .None }
+            let .Some(c) = colon_opt else {
+                fail TransportError { message: "expected host:port in USBMUXD_SOCKET_ADDRESS '$spec'" }
+            }
+            let raw_host = tcp_body[0..c].trim()
+            let p_str = tcp_body[c + 1..tcp_body.len()].trim()
+            let port = std.num.parse_u16(p_str) catch {
+                std.Malformed { .. } => fail TransportError { message: "invalid port in USBMUXD_SOCKET_ADDRESS '$spec'" },
+                std.Overflow { .. } => fail TransportError { message: "port out of range in USBMUXD_SOCKET_ADDRESS '$spec'" },
+            }
+            if port == 0 {
+                fail TransportError { message: "usbmuxd TCP port must be non-zero" }
+            }
+            let host = if raw_host.is_empty() || std.text.ascii_lower_str(raw_host) == "localhost" {
+                "127.0.0.1"
+            } else {
+                let _ = std.sys.Ipv4Addr.parse(raw_host) catch {
+                    std.Malformed { .. } => fail TransportError { message: "invalid IPv4 host in USBMUXD_SOCKET_ADDRESS '$spec'" },
+                }
+                raw_host.clone()
+            }
+            return UsbmuxdAddr.Tcp { host, port, is_v6: false }
+        }
+    }
+    if is_windows {
+        UsbmuxdAddr.Tcp { host: USBMUXD_DEFAULT_TCP_HOST, port: USBMUXD_DEFAULT_TCP_PORT, is_v6: false }
+    } else {
+        UsbmuxdAddr.Unix { path: USBMUXD_UNIX_SOCKET }
+    }
+}
+
+/// Resolves the usbmuxd endpoint from `USBMUXD_SOCKET_ADDRESS` or host platform default.
+pub fn resolve_usbmuxd_addr() -> UsbmuxdAddr needs { std.sys.Env } fails { TransportError } {
+    parse_usbmuxd_addr(std.sys.Env.var("USBMUXD_SOCKET_ADDRESS"), std.os.windows())?
+}
+
+/// Encodes a 16-byte LE usbmuxd header followed by XML plist payload bytes.
+pub fn encode_usbmuxd_packet(payload: PlistValue, tag: u32) -> Vec<u8> fails { TransportError } {
+    let xml = encode_xml_plist(payload)?
+    let total = USBMUXD_HEADER_LEN + xml.len()
+    if total > USBMUXD_MAX_PACKET_BYTES {
+        fail TransportError { message: "usbmuxd packet exceeds maximum size ($total bytes)" }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(USBMUXD_VERSION_PLIST)
+    out.push_u32_le(USBMUXD_MSG_PLIST)
+    out.push_u32_le(tag)
+    out.push_bytes(xml.view_of())
+    out.into_vec()
+}
+
+/// Decodes a 16-byte LE usbmuxd packet header and validates packet length bounds.
+pub fn decode_usbmuxd_header(raw: [u8]) -> UsbmuxdHeader fails { TransportError } {
+    if raw.len() != USBMUXD_HEADER_LEN {
+        fail TransportError { message: "usbmuxd header must be 16 bytes (got ${raw.len()})" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let length = r.u32_le() ?? 0u32
+    let version = r.u32_le() ?? 0u32
+    let message = r.u32_le() ?? 0u32
+    let tag = r.u32_le() ?? 0u32
+    if length.to_u64() <= USBMUXD_HEADER_LEN || length.to_u64() > USBMUXD_MAX_PACKET_BYTES {
+        fail TransportError { message: "invalid usbmuxd packet length ($length)" }
+    }
+    UsbmuxdHeader { length, version, message, tag }
+}
+
+priv fn usbmuxd_dial(addr: UsbmuxdAddr, timeout_ms: u64) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { TransportError } {
+    match addr {
+        UsbmuxdAddr.Unix { path } => {
+            std.sys.Unix.connect(path) catch {
+                std.sys.IoError { kind, .. } => {
+                    fail TransportError { message: "usbmuxd Unix socket unreachable at $path: ${kind.message()}" }
+                }
+            }
+        }
+        UsbmuxdAddr.Tcp { host, port, is_v6 } => {
+            let sock_addr = adb_target_to_socket_addr(host, port, is_v6)?
+            let secs = (timeout_ms / 1000).to_i64()
+            let nsecs = ((timeout_ms % 1000) * 1_000_000).to_i64()
+            let ts = std.os.Timespec { sec: secs, nsec: nsecs }
+            std.sys.Net.connect(sock_addr, .Some(ts)) catch {
+                std.sys.IoError { kind, .. } => {
+                    fail TransportError { message: "usbmuxd TCP endpoint unreachable at ${sock_addr.text()}: ${kind.message()}" }
+                }
+            }
+        }
+    }
+}
+
+priv fn usbmuxd_exchange(
+    fd: std.os.Fd,
+    req: PlistValue,
+    tag: u32,
+    timeout_ms: u64,
+    label: str,
+) -> PlistValue needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let packet = encode_usbmuxd_packet(req, tag)?
+    socket_send_all(fd, packet.view_of(), label)?
+    let hdr_bytes = socket_read_exact_timeout(fd, USBMUXD_HEADER_LEN, timeout_ms, "$label header")?
+    let hdr = decode_usbmuxd_header(hdr_bytes.view_of())?
+    let body_len = hdr.length.to_u64() - USBMUXD_HEADER_LEN
+    let body = socket_read_exact_timeout(fd, body_len, timeout_ms, "$label body")?
+    decode_plist(body.view_of())?
+}
+
+priv fn parse_usbmuxd_network_addr(addr: [u8]) -> UsbmuxdConnection {
+    if addr.len() < 8 {
+        return UsbmuxdConnection.Unknown { kind: "network" }
+    }
+    // macOS sockaddr stores [sa_len, sa_family, ...]; Linux/Windows stores [sa_family_lo, sa_family_hi, ...].
+    let is_ipv4 = (addr[0] == 2u8) || (addr[0] == 0x10u8 && addr[1] == 2u8)
+    if is_ipv4 && addr.len() >= 16 {
+        let ip = std.sys.format_ipv4([addr[4], addr[5], addr[6], addr[7]])
+        return UsbmuxdConnection.Network { address: ip }
+    }
+    let is_ipv6_family = addr[0] == 10u8 || addr[0] == 23u8 || addr[0] == 30u8
+        || (addr[0] == 0x1Cu8 && (addr[1] == 10u8 || addr[1] == 23u8 || addr[1] == 30u8))
+    if is_ipv6_family && addr.len() >= 28 {
+        let octs: [u8; 16] = [
+            addr[8], addr[9], addr[10], addr[11],
+            addr[12], addr[13], addr[14], addr[15],
+            addr[16], addr[17], addr[18], addr[19],
+            addr[20], addr[21], addr[22], addr[23],
+        ]
+        let ip6 = std.sys.format_ipv6(octs)
+        return UsbmuxdConnection.Network { address: ip6 }
+    }
+    UsbmuxdConnection.Unknown { kind: "network" }
+}
+
+/// Parses a `ListDevices` plist dictionary response into structured UsbmuxdDevice entries.
+pub fn parse_usbmuxd_device_list(resp: PlistValue) -> Vec<UsbmuxdDevice> fails { TransportError } {
+    let .Some(list) = plist_dict_array(resp, "DeviceList") else {
+        fail TransportError { message: "usbmuxd ListDevices response missing DeviceList array" }
+    }
+    let out: Vec<UsbmuxdDevice> = Vec.with_capacity(list.len())
+    for item in list {
+        let .Some(dev_id) = plist_dict_u64(item, "DeviceID") else { continue }
+        let .Some(props) = plist_dict_dict(item, "Properties") else { continue }
+        let .Some(udid) = plist_dict_str(props, "SerialNumber") else { continue }
+        let conn_type = plist_dict_str(props, "ConnectionType") ?? ""
+        let conn = if conn_type == "USB" {
+            UsbmuxdConnection.Usb
+        } else if conn_type == "Network" {
+            if plist_dict_data(props, "NetworkAddress") is .Some(raw_addr) {
+                parse_usbmuxd_network_addr(raw_addr.view_of())
+            } else {
+                UsbmuxdConnection.Network { address: "" }
+            }
+        } else {
+            UsbmuxdConnection.Unknown { kind: conn_type }
+        }
+        let product_id: Option<u32> = if plist_dict_u64(props, "ProductID") is .Some(p) { .Some(p.to_u32()) } else { .None }
+        let location_id: Option<u32> = if plist_dict_u64(props, "LocationID") is .Some(l) { .Some(l.to_u32()) } else { .None }
+        out.push(UsbmuxdDevice {
+            device_id: dev_id.to_u32(),
+            udid,
+            connection: conn,
+            product_id,
+            location_id,
+        })
+    }
+    out
+}
+
+priv fn usbmuxd_result_error(code: u64, op: str) -> TransportError {
+    let detail = match code {
+        1u64 => "bad command",
+        2u64 => "bad device",
+        3u64 => "connection refused",
+        6u64 => "bad protocol version",
+        _ => "error code $code",
+    }
+    TransportError { message: "usbmuxd $op failed: $detail" }
+}
+
+/// Lists attached USB and network Apple devices from a specific usbmuxd endpoint.
+pub fn usbmuxd_list_devices_at(
+    addr: UsbmuxdAddr,
+    timeout_ms: u64,
+) -> Vec<UsbmuxdDevice> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let fd = usbmuxd_dial(addr, timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut req_entries, "MessageType", PlistValue.String { value: "ListDevices" })
+    plist_dict_set(mut req_entries, "ClientVersionString", PlistValue.String { value: USBMUXD_CLIENT_VERSION })
+    plist_dict_set(mut req_entries, "ProgName", PlistValue.String { value: USBMUXD_CLIENT_VERSION })
+    plist_dict_set(mut req_entries, "kLibUSBMuxVersion", PlistValue.Int { value: 3 })
+    let resp = usbmuxd_exchange(fd, PlistValue.Dict { entries: req_entries }, 1, timeout_ms, "usbmuxd ListDevices")?
+    parse_usbmuxd_device_list(resp)?
+}
+
+/// Lists attached Apple devices from the default (or `USBMUXD_SOCKET_ADDRESS`) usbmuxd daemon.
+pub fn usbmuxd_list_devices() -> Vec<UsbmuxdDevice> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { TransportError } {
+    let addr = resolve_usbmuxd_addr()?
+    usbmuxd_list_devices_at(addr, USBMUXD_DEFAULT_TIMEOUT_MS)?
+}
+
+/// Reads the host SystemBUID from usbmuxd via `ReadBUID`.
+pub fn usbmuxd_read_buid_at(
+    addr: UsbmuxdAddr,
+    timeout_ms: u64,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let fd = usbmuxd_dial(addr, timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut req_entries, "MessageType", PlistValue.String { value: "ReadBUID" })
+    plist_dict_set(mut req_entries, "ClientVersionString", PlistValue.String { value: USBMUXD_CLIENT_VERSION })
+    plist_dict_set(mut req_entries, "ProgName", PlistValue.String { value: USBMUXD_CLIENT_VERSION })
+    let resp = usbmuxd_exchange(fd, PlistValue.Dict { entries: req_entries }, 2, timeout_ms, "usbmuxd ReadBUID")?
+    let .Some(buid) = plist_dict_str(resp, "BUID") else {
+        if plist_dict_u64(resp, "Number") is .Some(code) {
+            fail usbmuxd_result_error(code, "ReadBUID")
+        }
+        fail TransportError { message: "usbmuxd ReadBUID response missing BUID" }
+    }
+    buid
+}
+
+/// Parses raw `PairRecordData` plist bytes into UsbmuxdPairRecord metadata.
+pub fn parse_pair_record_bytes(raw: [u8]) -> UsbmuxdPairRecord fails { TransportError } {
+    let doc = decode_plist(raw)?
+    UsbmuxdPairRecord {
+        raw_bytes: raw.to_vec(),
+        host_id: plist_dict_str(doc, "HostID"),
+        system_buid: plist_dict_str(doc, "SystemBUID"),
+        wifi_mac_address: plist_dict_str(doc, "WiFiMACAddress"),
+        has_host_certificate: plist_dict_data(doc, "HostCertificate").is_some(),
+        has_host_private_key: plist_dict_data(doc, "HostPrivateKey").is_some(),
+        has_device_certificate: plist_dict_data(doc, "DeviceCertificate").is_some(),
+        has_root_certificate: plist_dict_data(doc, "RootCertificate").is_some(),
+        has_escrow_bag: plist_dict_data(doc, "EscrowBag").is_some(),
+    }
+}
+
+/// Reads the stored pairing record for `udid` from usbmuxd via `ReadPairRecord`.
+pub fn usbmuxd_read_pair_record_at(
+    addr: UsbmuxdAddr,
+    udid: str,
+    timeout_ms: u64,
+) -> UsbmuxdPairRecord needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let fd = usbmuxd_dial(addr, timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut req_entries, "MessageType", PlistValue.String { value: "ReadPairRecord" })
+    plist_dict_set(mut req_entries, "PairRecordID", PlistValue.String { value: udid.clone() })
+    plist_dict_set(mut req_entries, "ClientVersionString", PlistValue.String { value: USBMUXD_CLIENT_VERSION })
+    plist_dict_set(mut req_entries, "ProgName", PlistValue.String { value: USBMUXD_CLIENT_VERSION })
+    let resp = usbmuxd_exchange(fd, PlistValue.Dict { entries: req_entries }, 3, timeout_ms, "usbmuxd ReadPairRecord")?
+    let .Some(data) = plist_dict_data(resp, "PairRecordData") else {
+        if plist_dict_u64(resp, "Number") is .Some(code) {
+            fail usbmuxd_result_error(code, "ReadPairRecord")
+        }
+        fail TransportError { message: "usbmuxd ReadPairRecord response missing PairRecordData" }
+    }
+    parse_pair_record_bytes(data.view_of())?
+}
+
+/// Opens a tunneled stream socket to `port` (host byte order) on `device_id` via usbmuxd `Connect`.
+pub fn usbmuxd_connect_at(
+    addr: UsbmuxdAddr,
+    device_id: u32,
+    port: u16,
+    timeout_ms: u64,
+) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let fd = usbmuxd_dial(addr, timeout_ms)?
+    let req_entries: Vec<PlistEntry> = []
+    plist_dict_set(mut req_entries, "MessageType", PlistValue.String { value: "Connect" })
+    plist_dict_set(mut req_entries, "DeviceID", PlistValue.UInt { value: device_id.to_u64() })
+    plist_dict_set(mut req_entries, "PortNumber", PlistValue.UInt { value: usbmuxd_wire_port(port).to_u64() })
+    plist_dict_set(mut req_entries, "ClientVersionString", PlistValue.String { value: USBMUXD_CLIENT_VERSION })
+    plist_dict_set(mut req_entries, "ProgName", PlistValue.String { value: USBMUXD_CLIENT_VERSION })
+
+    let resp_res: Result<PlistValue, TransportError> = try usbmuxd_exchange(
+        fd,
+        PlistValue.Dict { entries: req_entries },
+        4,
+        timeout_ms,
+        "usbmuxd Connect",
+    )
+    let resp = match resp_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let code_opt = plist_dict_u64(resp, "Number")
+    let .Some(code) = code_opt else {
+        std.sys.Net.close_quiet(move fd)
+        fail TransportError { message: "usbmuxd Connect response missing Number" }
+    }
+    if code != 0u64 {
+        std.sys.Net.close_quiet(move fd)
+        fail usbmuxd_result_error(code, "Connect")
+    }
+    fd
+}

@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.lusor-ai.phone-cli",
+  "name": "phone-cli",
+  "version": "0.1.1",
+  "author": "Lusor",
+  "license": "MIT",
+  "description": "Developer bar widget for phone-cli: inspect local iOS and Android devices, run phone doctor, capture snapshots and screenshots, launch phone live, and toggle optional --cloud.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "phone-cli",
+    "description": "Local-first phone-cli bar widget with phone doctor health status, phone live launcher, interactive UI snapshots, screenshots, and optional --cloud mode.",
+    "category": "Developer Tools",
+    "aliases": [
+      "phone",
+      "phone-cli",
+      "mobile-cli"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "centerEnd",
+    "defaults": {
+      "pollSeconds": 15,
+      "showCount": true,
+      "defaultMode": "local"
+    },
+    "schema": [
+      {
+        "key": "pollSeconds",
+        "type": "integer",
+        "label": "Refresh interval while open (seconds)",
+        "min": 5,
+        "max": 300,
+        "step": 5,
+        "defaultValue": 15
+      },
+      {
+        "key": "showCount",
+        "type": "boolean",
+        "label": "Show ready device count in bar",
+        "defaultValue": true
+      },
+      {
+        "key": "defaultMode",
+        "type": "enum",
+        "label": "Default discovery mode",
+        "options": [
+          "local",
+          "cloud"
+        ],
+        "defaultValue": "local",
+        "description": "Start in local mode (zero account required) or --cloud mode (requires LUSOR_API_KEY in your environment)."
+      }
+    ]
+  }
+}

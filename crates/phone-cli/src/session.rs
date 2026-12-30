@@ -12,9 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::interact::SnapshotScreen;
 use lusor_drivers::uiautomator::ScreenSize;
-use lusor_format::Platform;
 use serde::{Deserialize, Serialize};
 
+use crate::cli::TargetPlatform;
 use crate::output::CliError;
 
 const STALE_LOCK_GRACE: Duration = Duration::from_millis(200);
@@ -26,10 +26,14 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct PersistedSession {
     /// Sanitized session key.
     pub key: String,
-    /// Target mobile platform (`android` or `ios`).
-    pub platform: Platform,
+    /// Target platform (`android`, `ios`, or `macos`).
+    pub platform: TargetPlatform,
     /// Device serial, UDID, WDA URL, or cloud device ID.
     pub device: String,
+    /// Optional normalized transport endpoint identity binding snapshot ref continuity to the
+    /// exact endpoint that produced it (for example `wda=http://127.0.0.1:8100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     /// Whether this session targets Lusor Cloud.
     #[serde(default)]
     pub cloud: bool,
@@ -46,17 +50,55 @@ pub struct PersistedSession {
     pub screen_size: Option<ScreenSize>,
 }
 
+/// Builds a deterministic endpoint identity key from explicit transport overrides.
+///
+/// Returns `None` when no transport override is set.
+#[must_use]
+pub(crate) fn endpoint_identity_key(
+    ios_host: Option<&str>,
+    wda_url: Option<&str>,
+    vphone_sock: Option<&str>,
+    vphone_url: Option<&str>,
+    x86sim_url: Option<&str>,
+    x86sim_sock: Option<&str>,
+    direct_adb: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(v) = ios_host.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = lusor_ios_native::parse_remote_ios_host(v)
+            .map_or_else(|_| v.to_string(), |ep| ep.normalized());
+        parts.push(format!("ios-host={normalized}"));
+    }
+    if let Some(v) = wda_url.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("wda={v}"));
+    }
+    if let Some(v) = vphone_sock.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("vphone-sock={v}"));
+    }
+    if let Some(v) = vphone_url.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("vphone-url={v}"));
+    }
+    if let Some(v) = x86sim_url.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("x86sim-url={v}"));
+    }
+    if let Some(v) = x86sim_sock.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("x86sim-sock={v}"));
+    }
+    if direct_adb {
+        parts.push("direct-adb=true".to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("|"))
+}
+
 /// Derives a safe default session key from mode, platform, and device identifier.
 #[must_use]
-pub fn default_session_key(cloud: bool, platform: Platform, device: &str) -> String {
-    let prefix = if cloud {
-        "cloud"
-    } else {
-        match platform {
-            Platform::Ios => "ios",
-            Platform::Android => "android",
-        }
-    };
+pub fn default_session_key(
+    cloud: bool,
+    platform: impl Into<TargetPlatform>,
+    device: &str,
+) -> String {
+    let platform = platform.into();
+    let prefix = if cloud { "cloud" } else { platform.as_str() };
     let mut sanitized = String::with_capacity(device.len().min(64));
     for b in device.bytes() {
         if sanitized.len() >= 64 {
