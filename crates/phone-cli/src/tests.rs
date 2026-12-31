@@ -257,6 +257,7 @@ fn snapshot_diff_reports_added_and_removed() {
         selected: None,
         disabled: None,
         focused: None,
+        clickable: None,
     };
     let prev = SnapshotScreen { seq: 1, size: None, app: None, elements: vec![el("e0", "All"), el("e1", "Favorites")], formatted: None };
     let cur = SnapshotScreen { seq: 2, size: None, app: None, elements: vec![el("e0", "All"), el("e1", "Music")], formatted: None };
@@ -776,6 +777,7 @@ fn cold_type_res_not_found_preserves_session_and_follow_up_bare_type_omits_false
         cloud_task_id: None,
         seq: focused_snap.seq,
         snapshot: Some(focused_snap.clone()),
+        screen_size: None,
     };
 
     let mut settling_backend = MockBackend::sample_android();
@@ -17915,6 +17917,7 @@ mod daemon_and_android_dex_tests {
                 interactive: false,
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
+                diff: false,
                 som: None,
             },
         )
@@ -17931,6 +17934,7 @@ mod daemon_and_android_dex_tests {
                 interactive: false,
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
+                diff: false,
                 som: None,
             },
         )
@@ -19504,6 +19508,7 @@ mod daemon_and_android_dex_tests {
                 interactive: false,
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
+                diff: false,
                 som: None,
             },
         )
@@ -19518,6 +19523,7 @@ mod daemon_and_android_dex_tests {
                 interactive: false,
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
+                diff: false,
                 som: None,
             },
         )
@@ -19532,6 +19538,7 @@ mod daemon_and_android_dex_tests {
                 interactive: false,
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
+                diff: false,
                 som: None,
             },
         )
@@ -19582,6 +19589,7 @@ mod daemon_and_android_dex_tests {
             interactive: false,
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
+            diff: false,
             som: None,
         };
         let mut g = GlobalOptions {
@@ -19727,6 +19735,7 @@ mod daemon_and_android_dex_tests {
                 interactive: false,
                 read: crate::cli::SnapshotReadMode::Tree,
                 screenshot: None,
+                diff: false,
                 som: None,
             },
         )
@@ -19785,6 +19794,7 @@ mod daemon_and_android_dex_tests {
                     interactive: false,
                     read: crate::cli::SnapshotReadMode::Tree,
                     screenshot: None,
+                    diff: false,
                     som: None,
                 },
             )
@@ -20445,6 +20455,7 @@ mod vision_hybrid_tests {
                 interactive: false,
                 read: SnapshotReadMode::Hybrid,
                 screenshot: None,
+                diff: false,
                 som: Some(SnapshotSomSpec {
                     out_path: None,
                     base64: false,
@@ -20466,6 +20477,7 @@ mod vision_hybrid_tests {
                 interactive: false,
                 read: SnapshotReadMode::Tree,
                 screenshot: None,
+                diff: false,
                 som: Some(SnapshotSomSpec {
                     out_path: Some("a.png".to_string()),
                     base64: false,
@@ -20480,6 +20492,7 @@ mod vision_hybrid_tests {
                 interactive: false,
                 read: SnapshotReadMode::Hybrid,
                 screenshot: None,
+                diff: false,
                 som: Some(SnapshotSomSpec {
                     out_path: Some("out.png".to_string()),
                     base64: true,
@@ -20952,6 +20965,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                 interactive: false,
                 read: SnapshotReadMode::Hybrid,
                 screenshot: None,
+                diff: false,
                 som: Some(SnapshotSomSpec {
                     out_path: None,
                     base64: true,
@@ -20971,6 +20985,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                 interactive: false,
                 read: SnapshotReadMode::Tree,
                 screenshot: None,
+                diff: false,
                 som: Some(SnapshotSomSpec {
                     out_path: None,
                     base64: true,
@@ -21009,7 +21024,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             match cmd {
                 Command::Snapshot {
                     interactive,
-                    som: Some(som_spec),
+                    diff: false, som: Some(som_spec),
                     ..
                 } => {
                     let mut out =
@@ -21201,6 +21216,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                 interactive: false,
                 read: SnapshotReadMode::Hybrid,
                 screenshot: None,
+                diff: false,
                 som: Some(SnapshotSomSpec {
                     out_path: Some(som_out.to_string_lossy().into_owned()),
                     base64: false,
@@ -22249,6 +22265,7 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
             interactive: false,
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
+            diff: false,
             som: None,
         },
     )
@@ -22281,6 +22298,7 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
             interactive: false,
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
+            diff: false,
             som: None,
         },
     )
@@ -22324,6 +22342,7 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
             interactive: false,
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
+            diff: false,
             som: None,
         },
     )
@@ -22886,6 +22905,7 @@ fn daemon_discovered_wda_endpoint_change_invalidates_refs_and_reopens_actor() {
             interactive: false,
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
+            diff: false,
             som: None,
         },
     )
@@ -22919,6 +22939,7 @@ fn daemon_discovered_wda_endpoint_change_invalidates_refs_and_reopens_actor() {
             interactive: false,
             read: crate::cli::SnapshotReadMode::Tree,
             screenshot: None,
+            diff: false,
             som: None,
         },
     )
@@ -24029,6 +24050,7 @@ fn macos_target_rejects_conflicting_mobile_transports_and_cloud_cdp() {
             interactive: false,
             read: crate::cli::SnapshotReadMode::default(),
             screenshot: None,
+            diff: false,
             som: None,
         },
     )
@@ -25145,7 +25167,7 @@ fn unpaired_ios_host_fails_cleanly_without_auto_pairing() {
         &Command::Snapshot {
             interactive: false,
             read: crate::cli::SnapshotReadMode::Tree,
-            som: None,
+            diff: false, som: None,
             screenshot: None,
         },
     )
