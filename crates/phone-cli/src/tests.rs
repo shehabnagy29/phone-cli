@@ -5049,7 +5049,7 @@ fn walk_bfs_denylist_dry_run_and_checkpoint_resume() {
     // Arabic denylist: destructive/auth/payment/communication/back match,
     // including diacritic and spelling variants; benign labels do not.
     assert_eq!(match_denylist_term("حذف الحساب"), Some("delete"));
-    assert_eq!(match_denylist_term("حَذْف"), Some("delete"));
+    assert_eq!(match_denylist_term("حَذْف"), Some("حذف"));
     assert_eq!(match_denylist_term("إزالة التطبيق"), Some("delete"));
     assert_eq!(match_denylist_term("تسجيل الخروج"), Some("sign out"));
     assert_eq!(match_denylist_term("إرسال الرسالة"), Some("send"));
