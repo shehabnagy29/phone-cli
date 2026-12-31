@@ -4518,6 +4518,7 @@ where
                     cloud_task_id: None,
                     seq: existing.seq,
                     snapshot: None,
+                    screen_size: existing.screen_size,
                 }
             }
         }
@@ -6545,7 +6546,7 @@ pub fn run_local_assert(global: &GlobalOptions, spec: &WaitSpec) -> Result<Comma
 
 fn android_client(global: &GlobalOptions, verb: &str) -> Result<AdbClient, CliError> {
     match resolve_local_target(global)? {
-        ResolvedLocalTarget::Android { serial } => Ok(AdbClient::new(serial)),
+        ResolvedLocalTarget::Android { serial, .. } => Ok(AdbClient::new(serial)),
         _ => Err(CliError::bad_request(
             "unsupported",
             format!("{verb} is Android-only"),

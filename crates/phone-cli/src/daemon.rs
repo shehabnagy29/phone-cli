@@ -2930,6 +2930,7 @@ fn run_warm_session_actor(
             cloud_task_id: None,
             seq: session.engine.seq(),
             snapshot: session.engine.active_snapshot().cloned(),
+            screen_size: session.engine.active_snapshot().and_then(|s| s.size),
         };
         let final_response = match save_session(&state.sessions_dir, &persisted) {
             Ok(()) => response,
@@ -3772,8 +3773,9 @@ fn command_to_daemon_op(command: &CliCommand) -> Option<DaemonOpWire> {
             interactive,
             read,
             screenshot,
+            diff,
             som,
-        } => Some(DaemonOpWire::Snapshot {
+        } if !*diff => Some(DaemonOpWire::Snapshot {
             interactive: *interactive,
             include_screenshot: screenshot.is_some(),
             read: Some(read.as_str().to_string()),

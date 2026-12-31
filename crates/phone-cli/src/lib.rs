@@ -141,6 +141,7 @@ pub fn command_is_mutating(command: &Command) -> bool {
         | Command::Tap(_)
         | Command::Type(_)
         | Command::Swipe(_)
+        | Command::SwipeCatch(_)
         | Command::Scroll { .. }
         | Command::Press { .. }
         | Command::Open { .. }

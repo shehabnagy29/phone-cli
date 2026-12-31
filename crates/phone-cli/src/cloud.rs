@@ -1652,6 +1652,7 @@ where
             cloud_task_id: None,
             seq: 0,
             snapshot: None,
+            screen_size: None,
         },
     };
 
