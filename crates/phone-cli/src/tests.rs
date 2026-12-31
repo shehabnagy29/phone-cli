@@ -29,8 +29,7 @@ use crate::browser_bridge::{
 use crate::cdp::{cdp_ws_call, fetch_devtools_tabs, probe_devtools_ws_url};
 use crate::cli::{
     parse_args, usage_for, BrowserProtocol, CdpAction, Command, DevicesAction, Direction,
-    DoctorTarget, GlobalOptions, InstallSpec, LeaseAction, LogcatSpec, LongPressSpec,
-    LongTapSpec, McpAction, McpClient, OutputFormat, SkillAction, SkillAgent, SkillScope,
+    DoctorTarget, GlobalOptions, InstallSpec, LeaseAction, LogcatSpec,     LongTapSpec, McpAction, McpClient, OutputFormat, SkillAction, SkillAgent, SkillScope,
     SnapshotScreenshotSpec, SwipeSpec, TapSpec, TargetPlatform, TypeSpec, WaitSpec,
 };
 use crate::cloud::{
@@ -272,14 +271,14 @@ fn snapshot_diff_reports_added_and_removed() {
 }
 
 #[test]
-fn parses_long_press_and_app_management_verbs() {
+fn parses_long_press_alias_and_app_management_verbs() {
     assert_eq!(
         parse_args(&s(&["long-press", "--text", "Favorites", "--ms", "900"])).expect("lp").command,
-        Command::LongPress(LongPressSpec { target: Target::Selector(Selector::text("Favorites")), duration_ms: 900 })
+        Command::LongTap(LongTapSpec { target: Target::Selector(Selector::text("Favorites")), duration_ms: 900 })
     );
     assert_eq!(
         parse_args(&s(&["long-press", "100", "200"])).expect("lp xy").command,
-        Command::LongPress(LongPressSpec { target: Target::Coords(Point { x: 100, y: 200 }), duration_ms: 600 })
+        Command::LongTap(LongTapSpec { target: Target::Coords(Point { x: 100, y: 200 }), duration_ms: 600 })
     );
     assert!(parse_args(&s(&["long-press", "100", "200", "--ms", "0"])).is_err());
     assert_eq!(

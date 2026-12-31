@@ -1,0 +1,31 @@
+# Fork-only compile/test check for shehab/enhancements (upstream ci.yml covers main/PR only).
+name: fork-check
+on:
+  push:
+    branches: ['shehab/enhancements']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.94.1"
+      - name: Cargo check
+        working-directory: crates
+        run: cargo check -p phone-cli -p lusor-format -p lusor-drivers
+      - name: Unit tests
+        working-directory: crates
+        run: cargo test -p phone-cli -p lusor-format -p lusor-drivers
+      - name: Build phone binary
+        working-directory: crates
+        run: cargo build -p phone-cli
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: phone-linux-x86_64-fork
+          path: crates/target/debug/phone
+          retention-days: 30

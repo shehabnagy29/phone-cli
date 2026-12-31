@@ -101,7 +101,6 @@ Commands:
   wait --text|--desc|--res <val>       Wait until an element appears (or --gone) [--timeout <s>]
   assert --text|--desc|--res <val>     Exit 0 if element present (or --gone), 1 otherwise
   assert-text <text>                   Exit 0 if text present, 1 otherwise
-  long-press <ref|x y|--text|...>      Long-press by ref, coordinates, or selector [--ms <n>]
   install <apk> [--no-replace]         Install an APK (Android)
   uninstall <package> [--keep-data]    Uninstall a package (Android)
   clear-data <package>                 Clear app data (Android)
@@ -397,15 +396,6 @@ pub struct WaitSpec {
     pub gone: bool,
     /// Match substrings instead of exact normalized strings.
     pub contains: bool,
-}
-
-/// Parsed `phone long-press` specification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LongPressSpec {
-    /// Resolved target (`Ref`, `Selector`, or `Coords`).
-    pub target: Target,
-    /// Hold duration in milliseconds (`1..=10000`, default `600`).
-    pub duration_ms: u32,
 }
 
 /// Parsed `phone install` specification.
@@ -1397,8 +1387,6 @@ pub enum Command {
     Wait(WaitSpec),
     /// `phone assert --text|--desc|--res <val> [--gone] [--contains]` / `phone assert-text <text>`
     Assert(WaitSpec),
-    /// `phone long-press ... [--ms <n>]`
-    LongPress(LongPressSpec),
     /// `phone install <apk> [--no-replace]`
     Install(InstallSpec),
     /// `phone uninstall <package> [--keep-data]`
@@ -1886,7 +1874,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "snapshot" | "tree" => parse_snapshot(tail, global.cloud)?,
         "read" => parse_read(tail, global.cloud)?,
         "tap" => parse_tap_command(tail, false)?,
-        "long-tap" | "longtap" | "longTap" => parse_tap_command(tail, true)?,
+        "long-tap" | "longtap" | "longTap" | "long-press" => parse_tap_command(tail, true)?,
         "type" => Command::Type(parse_type(tail)?),
         "swipe" => Command::Swipe(parse_swipe(tail)?),
         "swipe-catch" | "swipe_catch" | "swipeCatch" => {
@@ -1898,7 +1886,6 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, CliError> {
         "wait" => Command::Wait(parse_wait(tail, "wait")?),
         "assert" => Command::Assert(parse_wait(tail, "assert")?),
         "assert-text" => Command::Assert(parse_assert_text(tail)?),
-        "long-press" => Command::LongPress(parse_long_press(tail)?),
         "install" => Command::Install(parse_install(tail)?),
         "uninstall" => parse_uninstall(tail)?,
         "clear-data" => parse_clear_data(tail)?,
@@ -1956,7 +1943,6 @@ pub fn usage_for(verb: Option<&str>) -> &'static str {
         Some("open") => "Usage: phone open <app-name|bundle-id|package-name|url>\n",
         Some("wait") => "Usage: phone wait --text|--desc|--res <val> [--timeout <1..600>] [--gone] [--contains] [--index <n>]\n",
         Some("assert" | "assert-text") => "Usage: phone assert --text|--desc|--res <val> [--gone] [--contains] [--index <n>]\n       phone assert-text <text> [--gone] [--contains]\n",
-        Some("long-press") => "Usage: phone long-press <ref> [--seq <n>] [--ms <1..10000>]\n       phone long-press <x> <y> [--ms <n>]\n       phone long-press --text|--desc|--res <val> [--index <n>] [--ms <n>]\n",
         Some("install") => "Usage: phone install <apk> [--no-replace]\n",
         Some("uninstall") => "Usage: phone uninstall <package> [--keep-data]\n",
         Some("clear-data") => "Usage: phone clear-data <package>\n",
@@ -3112,26 +3098,6 @@ fn parse_assert_text(args: &[String]) -> Result<WaitSpec, CliError> {
         gone,
         contains,
     })
-}
-
-fn parse_long_press(args: &[String]) -> Result<LongPressSpec, CliError> {
-    let mut duration_ms: u32 = 600;
-    let mut rest: Vec<String> = Vec::new();
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if arg == "--ms" || arg.starts_with("--ms=") {
-            let val = take_opt_value(args, &mut idx, "--ms")?;
-            duration_ms = val.parse::<u32>().ok().filter(|v| (1..=10_000).contains(v)).ok_or_else(|| {
-                CliError::bad_request("bad_request", "--ms must be an integer in 1..=10000")
-            })?;
-        } else {
-            rest.push(args[idx].clone());
-            idx += 1;
-        }
-    }
-    let tap = parse_tap(&rest)?;
-    Ok(LongPressSpec { target: tap.target, duration_ms })
 }
 
 fn parse_install(args: &[String]) -> Result<InstallSpec, CliError> {

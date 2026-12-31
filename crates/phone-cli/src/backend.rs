@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 
 use crate::android_dex::{AndroidDexClient, AndroidDexError, MAX_DEX_TYPE_CHARS};
 use crate::cli::{
-    Direction, GlobalOptions, InstallSpec, LogcatSpec, LongPressSpec, LongTapSpec,
+    Direction, GlobalOptions, InstallSpec, LogcatSpec, LongTapSpec,
     OutputFormat, SnapshotReadMode, SnapshotScreenshotSpec, SnapshotSomSpec, SwipeCatchSpec,
     SwipeCatchTarget, SwipeSpec, TapSpec, TargetPlatform, TypeSpec, WaitSpec,
 };
@@ -6540,27 +6540,6 @@ pub fn run_local_assert(global: &GlobalOptions, spec: &WaitSpec) -> Result<Comma
                 format!("assert failed: {label} {state} (seq {})", screen.seq),
             ))
         }
-    })
-}
-
-/// Executes local `phone long-press`.
-///
-/// # Errors
-/// Returns [`CliError`] on stale ref, missing element, or driver failure.
-pub fn run_local_long_press(
-    global: &GlobalOptions,
-    spec: &LongPressSpec,
-) -> Result<CommandOutput, CliError> {
-    with_local_engine(global, |engine, _| {
-        let resolved = engine
-            .long_press(&spec.target, spec.duration_ms)
-            .map_err(map_interact_error)?;
-        Ok(CommandOutput::ok(
-            format!("ok: long-pressed ({}, {}) for {}ms", resolved.point.x, resolved.point.y, spec.duration_ms),
-            json!({"action": "long_press", "x": resolved.point.x, "y": resolved.point.y,
-                   "durationMs": spec.duration_ms, "ref": resolved.r#ref,
-                   "label": resolved.semantic_label}),
-        ))
     })
 }
 

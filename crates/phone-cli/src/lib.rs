@@ -144,7 +144,6 @@ pub fn command_is_mutating(command: &Command) -> bool {
         | Command::Scroll { .. }
         | Command::Press { .. }
         | Command::Open { .. }
-        | Command::LongPress(_)
         | Command::Install(_)
         | Command::Uninstall { .. }
         | Command::ClearData { .. }
@@ -381,13 +380,6 @@ pub fn dispatch_command(
                 Err(CliError::bad_request("unsupported", "assert is local-only for now; --cloud is not supported"))
             } else {
                 backend::run_local_assert(global, spec)
-            }
-        }
-        Command::LongPress(spec) => {
-            if global.cloud {
-                Err(CliError::bad_request("unsupported", "long-press is local-only for now; --cloud is not supported"))
-            } else {
-                backend::run_local_long_press(global, spec)
             }
         }
         Command::Install(spec) => {
