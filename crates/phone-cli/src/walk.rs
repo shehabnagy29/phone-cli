@@ -319,7 +319,9 @@ fn fold_arabic_label(raw: &str) -> String {
 /// (including our Arabic terms, folded) or in one of the languages of `walk_terms`.
 #[must_use]
 pub fn match_denylist_term(label: &str) -> Option<&'static str> {
-    match_english_term(label).or_else(|| match_localized_term(label))
+    // Localized first so Arabic labels report the canonical English term;
+    // the folding matcher below still catches diacritic/hamza variants.
+    match_localized_term(label).or_else(|| match_english_term(label))
 }
 
 fn match_english_term(label: &str) -> Option<&'static str> {
