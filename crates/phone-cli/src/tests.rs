@@ -257,7 +257,7 @@ fn snapshot_diff_reports_added_and_removed() {
         selected: None,
         disabled: None,
         focused: None,
-        clickable: None,
+        clickable: false,
     };
     let prev = SnapshotScreen { seq: 1, size: None, app: None, elements: vec![el("e0", "All"), el("e1", "Favorites")], formatted: None };
     let cur = SnapshotScreen { seq: 2, size: None, app: None, elements: vec![el("e0", "All"), el("e1", "Music")], formatted: None };
@@ -23718,6 +23718,7 @@ fn macos_host_gating_and_phone_auto_selection_isolation() {
         cloud_task_id: None,
         seq: 2,
         snapshot: None,
+        screen_size: None,
     };
     save_session(tmp.path(), &sess).expect("save macos session");
     let loaded = load_session_optional(tmp.path(), &key)
