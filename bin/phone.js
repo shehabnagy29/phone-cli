@@ -11,7 +11,7 @@ const RAW_VERSION_OVERRIDE =
   process.env.PHONE_CLI_VERSION && process.env.PHONE_CLI_VERSION.trim();
 const RAW_BASE_URL_OVERRIDE =
   process.env.PHONE_CLI_BASE_URL && process.env.PHONE_CLI_BASE_URL.trim();
-const DEFAULT_BINARY_VERSION = "0.7.2";
+const DEFAULT_BINARY_VERSION = "0.7.5";
 const VERSION = RAW_VERSION_OVERRIDE || DEFAULT_BINARY_VERSION;
 const REPO_BASE =
   RAW_BASE_URL_OVERRIDE ||
@@ -234,7 +234,7 @@ function parseExpectedSha256(checksumsText, archiveName) {
 
 function extractArchive(archivePath, destDir, ext) {
   if (ext === "tar.gz") {
-    const res = spawnSync("tar", ["-xzf", archivePath, "-C", destDir], {
+    const res = spawnSync("tar", ["--no-same-owner", "-xzf", archivePath, "-C", destDir], {
       stdio: "pipe",
       encoding: "utf8",
     });

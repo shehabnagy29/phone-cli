@@ -17,11 +17,13 @@ npm install -g phone-cli
 
 You can also run it without a global install via `npx -y phone-cli`. The installed command is `phone` (alias `phone-cli`). Prebuilt binaries ship for macOS (`arm64`, `x64`) and Linux (`x64`); build from source with Rust on Windows and Linux (`arm64`). Platform details are in `https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/install.md`.
 
+**Fast repeat calls.** Avoid per-command `npx phone-cli` when interacting with auto-hiding overlays such as 2 to 3 s video player controls, because `npx` adds roughly 3.5 s of startup overhead per call. Use a global install (`npm install -g phone-cli`, about 12 ms binary startup) together with `phone daemon start` and `--daemon` (or `PHONE_CLI_DAEMON=1`) for warm sessions (about 500 ms snapshots).
+
 If `phone` is not installed or no phone is connected yet, read `https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/onboarding.md`. If setup or `phone doctor` fails, read `https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/install.md`. For agent-specific MCP setup snippets, read `https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/setup-prompt.md`.
 
 ## Capabilities
 
-`phone-cli` ships all 27 flat CLI commands (`devices`, `doctor`, `snapshot`/`tree`, `read`, `tap`, `type`, `swipe`, `scroll`, `press`, `open`, `no-thanks`, `screenshot`, `browser`/`cdp`, `map`, `walk`, `live`, `record`, `watch`, `wda`, `setup vision`/`vision`, `android pair`, `skill`, `claim`, `release`, `lease`, `daemon`, `mcp`), multi-device `formFactor` and `deviceOs` detection (including preserved `simctl` `deviceTypeIdentifier` for renamed Apple Simulators, Android TV, Fire TV, Wear OS, local `vphone-cli` 3.x guests, and Linux `x86sim` simulators), persistent warm local daemon (`phone daemon` + `--daemon`) with resident Android Helper DEX acceleration, serverless pure-Rust Direct ADB (`--direct-adb`, `phone android pair`) and embedded Linux `usbmuxd` (`--embedded-usbmuxd`), per-device TTL leases (`phone claim` / `phone release` and `phone lease` + `--lease`/`--wait-secs`), Streamable HTTP MCP (`phone mcp --http`) and `phone mcp add`, opt-in zero-key local hybrid vision (`phone setup vision`, `--read tree|hybrid`, `--som` Set-of-Mark overlays), real device names with `phone devices rename` and `phone devices wifi`, smart ready-device auto-selection, combined `snapshot --screenshot` / `read --screenshot`, `phone live` overlays and Stop control, `--format <compact|markdown|json>` (alias `md`), multi-agent `phone skill install` auto-detection, all 4 embedded skill files, and all 16 MCP tool names (15 in `tools/list` plus `phone_cdp` alias).
+`phone-cli` ships all 28 flat CLI commands (`devices`, `doctor`, `snapshot`/`tree`, `read`, `tap`, `type`, `swipe`, `swipe-catch`, `scroll`, `press`, `open`, `no-thanks`, `screenshot`, `browser`/`cdp`, `map`, `walk`, `live`, `record`, `watch`, `wda`, `setup vision`/`vision`, `android pair`, `skill`, `claim`, `release`, `lease`, `daemon`, `mcp`), multi-device `formFactor` and `deviceOs` detection (including preserved `simctl` `deviceTypeIdentifier` for renamed Apple Simulators, Android TV, Fire TV, Wear OS, local `vphone-cli` 3.x guests, and Linux `x86sim` simulators), persistent warm local daemon (`phone daemon` + `--daemon`) with resident Android Helper DEX acceleration, optional natural touch motion (`--humanize` / `PHONE_CLI_HUMANIZE=1`) and guarded flick-catch (`swipe-catch`), serverless pure-Rust Direct ADB (`--direct-adb`, `phone android pair`) and embedded Linux `usbmuxd` (`--embedded-usbmuxd`), per-device TTL leases (`phone claim` / `phone release` and `phone lease` + `--lease`/`--wait-secs`), Streamable HTTP MCP (`phone mcp --http`) and `phone mcp add`, opt-in zero-key local hybrid vision (`phone setup vision`, `--read tree|hybrid`, `--som` Set-of-Mark overlays), real device names with `phone devices rename` and `phone devices wifi`, smart ready-device auto-selection, combined `snapshot --screenshot` / `read --screenshot`, `phone live` overlays and Stop control, `--format <compact|markdown|json>` (alias `md`), multi-agent `phone skill install` auto-detection, all 4 embedded skill files, and all 17 MCP tool names (16 in `tools/list` plus `phone_cdp` alias).
 
 ## Connection paths
 
@@ -30,7 +32,7 @@ If `phone` is not installed or no phone is connected yet, read `https://github.c
 - **iPhone (iOS 27+, zero Xcode, zero WebDriverAgent).** Built directly into the single `phone` binary. Connects over USB, Wi-Fi, or Tailscale on macOS, Linux, and Windows using the native iOS 27 accessibility tree and HID input (with optional `PHONE_IOS_DRIVER_BIN` override). On Linux, embedded `usbmuxd` activates automatically when `/var/run/usbmuxd` is absent (or force via `--embedded-usbmuxd` / `PHONE_CLI_EMBEDDED_USBMUXD=1`), removing the external `usbmuxd` daemon requirement. Paired USB iPhones automatically enable Wi-Fi lockdown access (or run `phone devices wifi [id-or-name]`) so unplugging USB keeps the phone reachable over Wi-Fi without Finder. For direct Wi-Fi or Tailscale control without `usbmuxd` or Bonjour, pair once with `phone devices pair-remote <ip-or-host[:port]>` (or `phone devices pair-remote --usb` while plugged in) and then pass `--ios-host <ip-or-host[:port]>` (env `PHONE_CLI_IOS_HOST`, default port `49152`, or MCP `ios_host`); normal commands never auto-pair an unauthenticated host. Remove saved RemotePairing credentials with `phone devices unpair-remote <id-or-host>`.
 - **Local `vphone-cli` 3.x virtual Apple devices.** On Apple Silicon Macs with Full SIP enabled and zero Xcode, `phone devices` automatically discovers running `vphone-cli` 3.x VMs from `~/.vphone/machines/*/vphone.sock` (virtual iPhone, iPadOS, Apple TV 4K, Apple Watch, Apple Vision Pro, and foldable iPhone Duo), or connects explicitly via `--vphone-sock <path>` (`VPHONE_SOCK`) or loopback `--vphone-url http://127.0.0.1:<port>` (`VPHONE_API_URL`, optional `VPHONE_API_TOKEN`).
 - **Linux `x86sim` Apple Simulators (optional external tool).** When a user installs `x86sim` separately on Linux, `phone devices` discovers iOS, iPadOS, tvOS, watchOS, and visionOS simulators out-of-process via `X86SIM_BIN` or `x86sim` on `PATH` (or `--x86sim-bin`, loopback `--x86sim-url`, or `--x86sim-sock`), skipping cleanly when `x86sim` is not installed. Zero GPL code is linked or bundled.
-- **Pre-iOS 27 iPhone and Xcode Simulators via WebDriverAgent.** On macOS with Xcode, `phone devices` discovers and classifies booted iPhone, iPad, Apple TV, Apple Watch, and Vision Pro Simulators using `simctl` `deviceTypeIdentifier` even when renamed. For pre-iOS 27 iPhones and booted iOS/iPhone Simulators, run `phone wda setup` and `phone wda start` (or `phone wda start --simulator`) to build, launch, and forward WebDriverAgent automatically with zero `iproxy` dependency. `--wda-url <url>` also connects to any external WebDriverAgent endpoint over an isolated tunnel, `iproxy`, or Simulator.
+- **Pre-iOS 27 iPhone and Xcode Simulators via Lusor `apps/ios-wda`.** On macOS with Xcode, `phone devices` discovers and classifies booted iPhone, iPad, Apple TV, Apple Watch, and Vision Pro Simulators using `simctl` `deviceTypeIdentifier` even when renamed. For pre-iOS 27 iPhones and booted iOS/iPhone Simulators, run `phone wda setup` and `phone wda start` (or `phone wda start --simulator`) to build, launch, and forward Lusor's `apps/ios-wda` runner automatically with zero `iproxy` dependency. `--wda-url <url>` connects to Lusor's `apps/ios-wda` runner (which exposes `/state` and `/inputs/launch`, not stock Appium WebDriverAgent) over an isolated tunnel, USB `iproxy`, or Simulator.
 - **Android (phones, tablets, Android TV, Fire TV, Wear OS).** Connects over USB `adb`, Wireless Debugging (`adb pair` and `adb connect` over Wi-Fi), Android Emulators, or serverless pure-Rust Direct ADB (`--direct-adb` / `PHONE_CLI_DIRECT_ADB=1` over `nusb` USB and Wireless TLS 1.3, plus `phone android pair <host:port> <code>` with zero `adb` binary). When an MIT `android-engine` `classes.dex` is staged (`PHONE_CLI_ANDROID_DEX` or local cache), `phone` uses a resident Helper DEX over private `--stdio` pipes for faster reads and actions. `phone devices` and `phone doctor` classify `formFactor` (`phone`, `tablet`, `tv`, `watch`) and `deviceOs` (`android`, `android-tv`, `fire-tv`, `wear-os`), and snapshots mark D-pad focus with `[focused]`.
 - **Native macOS desktop (`--platform macos`, Tier 3).** On macOS, pass `--platform macos` (aliases `mac`, `desktop`) or `-d macos` to read and drive local desktop apps through Apple's `AXUIElement`, `CGEvent`, and `/usr/sbin/screencapture` APIs with the same `{ ref, seq }` refs, `--som` overlays, and modifier chords (`cmd+c`, `cmd+shift+p`). Requires macOS Accessibility permission (and Screen Recording permission for screenshots or `--som`), is strictly local-only (rejects `--cloud` and mobile transport flags), never participates in implicit phone auto-selection, and requires Bearer authentication over Streamable HTTP MCP (`phone mcp --http --bearer-token-env <VAR>`).
 - **Lusor Cloud Phone.** Add `--cloud` with `LUSOR_API_KEY` set in the environment to run device commands on hosted Lusor Cloud iPhones and Cloud Androids. In `--cloud` mode, `phone --cloud browser ws` (or `phone --cloud cdp ws`) supports only `ws` with `--device <id>` (returning the Cloud Android CDP WebSocket URL); `tabs`, `eval`, `url`, `call`, `--read`, `--som`, `map record`, `walk`, `live`, `record`, and `watch` are local-only.
@@ -44,7 +46,7 @@ Every command accepts these flags:
 - `--direct-adb`: Use built-in serverless Direct ADB over USB (`nusb`) and Wireless ADB TLS 1.3 (env `PHONE_CLI_DIRECT_ADB=1`).
 - `--embedded-usbmuxd`: Use built-in embedded `usbmuxd` USB muxer on an owner-only socket (env `PHONE_CLI_EMBEDDED_USBMUXD=1`; auto-used on Linux when `/var/run/usbmuxd` is absent).
 - `--ios-host <ip-or-host[:port]>`: Target a paired iOS 27+ device directly over authenticated RemotePairing on Wi-Fi or Tailscale without `usbmuxd` or Bonjour (env `PHONE_CLI_IOS_HOST`, default port `49152`). Pair first with `phone devices pair-remote`.
-- `--wda-url <url>`: Connect to a WebDriverAgent endpoint over an isolated tunnel, `iproxy`, or Xcode Simulator (fallback for older iOS versions or Simulators).
+- `--wda-url <url>`: Connect to Lusor's `apps/ios-wda` runner (which exposes `/state` and `/inputs/launch`, not stock Appium WebDriverAgent) over an isolated tunnel, USB `iproxy`, or Xcode Simulator for older iOS versions or Simulators.
 - `--vphone-sock <path>`: Connect directly to a local `vphone-cli` 3.x Unix socket (`vphone.sock`; env `VPHONE_SOCK`).
 - `--vphone-url <url>`: Connect to a loopback-only `vphone-cli` 3.x HTTP API endpoint (`http://127.0.0.1:<port>`; env `VPHONE_API_URL`, optional `VPHONE_API_TOKEN`). Non-loopback hosts are rejected.
 - `--x86sim-bin <path>`: Override the optional user-installed `x86sim` executable invoked strictly out-of-process (env `X86SIM_BIN`; defaults to `x86sim` on `PATH`).
@@ -53,6 +55,7 @@ Every command accepts these flags:
 - `--cloud`: Run the command against Lusor Cloud Phones instead of a local device.
 - `--daemon`: Route eligible local commands through the persistent warm local daemon (env `PHONE_CLI_DAEMON=1`).
 - `--daemon-sock <path>`: Override the daemon Unix socket path (env `PHONE_CLI_DAEMON_SOCK`).
+- `--humanize`: Enable natural touch motion on `tap`, `type`, `swipe`, `swipe-catch`, and `scroll` (curved swipes, element-clamped tap jitter and holds, and natural typing cadence; env `PHONE_CLI_HUMANIZE=1`, default off).
 - `--session <name>`, `--id <name>`: Name the session state file. Defaults to an automatic per-device session stored under `~/.phone-cli/sessions/`.
 - `--lease <token>`: Supply an active device lease token returned by `phone claim` or `phone lease acquire`.
 - `--wait-secs <0..3600>`: Wait up to `N` seconds for a leased device to become free.
@@ -122,15 +125,22 @@ phone type "alice@example.com" --text "Email" --clear
 phone type "hello" --desc "Message input"
 phone type "12345" --res "com.example:id/code"
 
-# Swipe by coordinates or direction (<up|down|left|right> [--ms <n>])
+# Swipe by coordinates or direction (<up|down|left|right> [--ms <n>] [--humanize])
 phone swipe 200 700 200 200 --ms 300
 phone swipe up --ms 300
+phone swipe up --humanize
 phone swipe down
 phone swipe left
 phone swipe right
 
+# Guarded flick-catch to brake scroll momentum cleanly inside screen bounds (local-only)
+phone swipe-catch up
+phone swipe-catch up --ms 260 --catch-after-ms 140 --catch-hold-ms 160 --catch-back-px 24
+phone swipe-catch 540 1800 540 500 --humanize
+
 # Scroll by direction with optional amount (0.05..0.95 recommended, default 0.6)
 phone scroll down --amount 0.6
+phone scroll down --humanize
 phone scroll up
 
 # Press a hardware, keyboard, TV remote, or watch key

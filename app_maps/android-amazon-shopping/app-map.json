@@ -1,0 +1,525 @@
+{
+  "schemaVersion": 1,
+  "app": "com.amazon.mShop.android.shopping",
+  "platform": "android",
+  "sanitized": true,
+  "screens": [
+    {
+      "key": "ka24adb5c96ccaa230ec439e716672ab0",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"AlertDialog\",1],[\"FrameLayout\",7],[\"ImageButton\",3],[\"ImageView\",3],[\"LinearLayout\",5],[\"RelativeLayout\",3],[\"SeekBar\",2],[\"TextView\",19],[\"View\",51],[\"ViewGroup\",3],[\"WebView\",2]],44]",
+      "controls": [
+        "Back",
+        "Search"
+      ]
+    },
+    {
+      "key": "kad3b634b6fa51e0667879012fd17310f",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"EditText\",1],[\"FrameLayout\",9],[\"GridView\",1],[\"ImageView\",3],[\"LinearLayout\",6],[\"ProgressBar\",1],[\"RelativeLayout\",1],[\"ViewGroup\",2],[\"WebView\",1]],20]",
+      "controls": []
+    },
+    {
+      "key": "ke998f3118bae0b93654c1211edd2f5e4",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"FrameLayout\",15],[\"HorizontalScrollView\",2],[\"ImageButton\",2],[\"ImageView\",7],[\"LinearLayout\",8],[\"ListView\",1],[\"ProgressBar\",1],[\"RelativeLayout\",3],[\"TextView\",9],[\"View\",7],[\"ViewGroup\",3],[\"WebView\",2]],37]",
+      "controls": [
+        "Search"
+      ]
+    },
+    {
+      "key": "k2f18ce47db67ea52e6af6d021d3956f8",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"AlertDialog\",1],[\"FrameLayout\",7],[\"Image\",2],[\"ImageButton\",3],[\"ImageView\",3],[\"LinearLayout\",5],[\"RelativeLayout\",3],[\"TextView\",20],[\"View\",44],[\"ViewGroup\",3],[\"WebView\",2]],40]",
+      "controls": [
+        "Back",
+        "Search"
+      ]
+    },
+    {
+      "key": "k3e97d785d4aeb467c0dcf28d8665eab4",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",5],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"Image\",2],[\"ImageButton\",3],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",2],[\"NavigationView\",1],[\"RadioButton\",3],[\"RadioGroup\",1],[\"RelativeLayout\",3],[\"TextView\",10],[\"View\",56],[\"ViewGroup\",3],[\"WebView\",2]],78]",
+      "controls": [
+        "Back",
+        "Search",
+        "Product summary presents key product information",
+        "Sponsored",
+        "Heart to save an item to your list",
+        "Share",
+        "Selected Color is Black swing arm Clip. Tap to expand.",
+        "Submit"
+      ]
+    },
+    {
+      "key": "k38257089bbc8a578a7f15375415099b7",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"FrameLayout\",15],[\"HorizontalScrollView\",2],[\"ImageButton\",2],[\"ImageView\",7],[\"LinearLayout\",8],[\"ProgressBar\",1],[\"RelativeLayout\",3],[\"TextView\",6],[\"View\",6],[\"ViewGroup\",3],[\"WebView\",2]],29]",
+      "controls": [
+        "Search"
+      ]
+    },
+    {
+      "key": "k506ccd40118aa89d42b5f2bacdf37d8d",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"EditText\",1],[\"FrameLayout\",9],[\"GridView\",1],[\"ImageView\",3],[\"LinearLayout\",6],[\"ProgressBar\",1],[\"RelativeLayout\",1],[\"ViewGroup\",2],[\"WebView\",1]],21]",
+      "controls": []
+    },
+    {
+      "key": "ka3f70e419df39665298e8e77f4233077",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"Button\",1],[\"FrameLayout\",2],[\"ImageButton\",1],[\"View\",7],[\"WebView\",1]],4]",
+      "controls": [
+        "Leave feedback on Sponsored ad",
+        "Search"
+      ]
+    },
+    {
+      "key": "k2b065e0bc151b06a6bfb8a67b3a548bc",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"FrameLayout\",5],[\"LinearLayout\",2],[\"ScrollView\",1],[\"ViewGroup\",2]],6]",
+      "controls": [
+        "Already a customer? Sign in",
+        "New to Amazon.com? Create an account",
+        "Skip sign in"
+      ]
+    },
+    {
+      "key": "k8567ebb666fd91978081ba1726fa20b2",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"FrameLayout\",15],[\"HorizontalScrollView\",2],[\"ImageButton\",2],[\"ImageView\",7],[\"LinearLayout\",8],[\"ListView\",1],[\"RelativeLayout\",3],[\"TextView\",11],[\"View\",15],[\"ViewGroup\",3],[\"WebView\",2]],47]",
+      "controls": [
+        "Search"
+      ]
+    },
+    {
+      "key": "k3c22e6dca2444b4044350393e7fd5112",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"AlertDialog\",1],[\"Button\",1],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"ImageButton\",3],[\"ImageView\",8],[\"LinearLayout\",11],[\"RelativeLayout\",3],[\"SeekBar\",2],[\"TextView\",20],[\"View\",50],[\"ViewGroup\",4],[\"WebView\",2]],53]",
+      "controls": [
+        "Back",
+        "Search"
+      ]
+    },
+    {
+      "key": "k4c4f0f687abb4127bd74de24b8c8c7db",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"FrameLayout\",10],[\"HorizontalScrollView\",1],[\"ImageButton\",2],[\"ImageView\",7],[\"LinearLayout\",7],[\"RelativeLayout\",3],[\"TextView\",1],[\"View\",1],[\"ViewGroup\",3],[\"WebView\",2]],22]",
+      "controls": [
+        "Search"
+      ]
+    },
+    {
+      "key": "k0ae60a427d2e1b3e664e6982f93d2d82",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"Button\",2],[\"EditText\",1],[\"FrameLayout\",9],[\"GridView\",1],[\"ImageView\",3],[\"LinearLayout\",6],[\"ProgressBar\",1],[\"RelativeLayout\",1],[\"View\",4],[\"ViewGroup\",2],[\"WebView\",2]],24]",
+      "controls": [
+        "desk lamp",
+        "delete"
+      ]
+    },
+    {
+      "key": "k898bdf63d36d1dd22463ba4db645b8e2",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",3],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"Image\",1],[\"ImageButton\",3],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",3],[\"RelativeLayout\",3],[\"TextView\",14],[\"View\",45],[\"ViewGroup\",3],[\"WebView\",2]],35]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "k41afb67e7fae373c00ac3209a8d87acb",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"AlertDialog\",1],[\"Button\",1],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"Image\",2],[\"ImageButton\",3],[\"ImageView\",8],[\"LinearLayout\",11],[\"RelativeLayout\",3],[\"TextView\",21],[\"View\",43],[\"ViewGroup\",4],[\"WebView\",2]],49]",
+      "controls": [
+        "Back",
+        "Search"
+      ]
+    },
+    {
+      "key": "k2656733cfefd933d53b09a942106bf33",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",5],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"ImageButton\",3],[\"ImageView\",8],[\"LinearLayout\",11],[\"ListView\",3],[\"RelativeLayout\",3],[\"TextView\",17],[\"View\",43],[\"ViewGroup\",3],[\"WebView\",2]],37]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected",
+        "Leave feedback on Sponsored ad",
+        "View Sponsored information or leave ad feedback"
+      ]
+    },
+    {
+      "key": "k9ca74b8352af098d812b3c6f975b5295",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"FrameLayout\",10],[\"HorizontalScrollView\",1],[\"ImageButton\",2],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",1],[\"ProgressBar\",1],[\"RelativeLayout\",3],[\"TextView\",10],[\"View\",20],[\"ViewGroup\",3],[\"WebView\",2]],44]",
+      "controls": [
+        "Search"
+      ]
+    },
+    {
+      "key": "k281e89f8a26ba1ea099916fa9526ede4",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",5],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"ImageButton\",3],[\"ImageView\",8],[\"LinearLayout\",11],[\"ListView\",3],[\"ProgressBar\",1],[\"RelativeLayout\",3],[\"TextView\",17],[\"View\",43],[\"ViewGroup\",3],[\"WebView\",2]],37]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected",
+        "Leave feedback on Sponsored ad",
+        "View Sponsored information or leave ad feedback"
+      ]
+    },
+    {
+      "key": "k7c2a4b2d6209f235a374529d40c675bc",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",4],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"ImageButton\",3],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",3],[\"ProgressBar\",1],[\"RelativeLayout\",3],[\"TextView\",16],[\"View\",43],[\"ViewGroup\",3],[\"WebView\",2]],31]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected",
+        "Leave feedback on Sponsored ad",
+        "View Sponsored information or leave ad feedback"
+      ]
+    },
+    {
+      "key": "k2d1aac718dc2560b59d06819dbff0b65",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"AlertDialog\",1],[\"FrameLayout\",7],[\"Image\",2],[\"ImageButton\",3],[\"ImageView\",3],[\"LinearLayout\",5],[\"RelativeLayout\",3],[\"TextView\",19],[\"View\",44],[\"ViewGroup\",3],[\"WebView\",2]],40]",
+      "controls": [
+        "Back",
+        "Search"
+      ]
+    },
+    {
+      "key": "k9a8f0cec0f4839202ef560d3f434d49c",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"FrameLayout\",10],[\"HorizontalScrollView\",1],[\"ImageButton\",2],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",1],[\"ProgressBar\",1],[\"RelativeLayout\",3],[\"TextView\",10],[\"View\",22],[\"ViewGroup\",3],[\"WebView\",2]],46]",
+      "controls": [
+        "Search"
+      ]
+    },
+    {
+      "key": "k759c9984044fa423ab2b9d43ac9b65cc",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",4],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"ImageButton\",3],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",3],[\"RelativeLayout\",3],[\"TextView\",16],[\"View\",42],[\"ViewGroup\",3],[\"WebView\",2]],31]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected",
+        "Leave feedback on Sponsored ad",
+        "View Sponsored information or leave ad feedback"
+      ]
+    },
+    {
+      "key": "k7e97c221ca2592befca36278e741198e",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",5],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"ImageButton\",3],[\"ImageView\",8],[\"LinearLayout\",11],[\"ListView\",3],[\"RelativeLayout\",3],[\"TextView\",17],[\"View\",42],[\"ViewGroup\",3],[\"WebView\",2]],37]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected",
+        "Leave feedback on Sponsored ad",
+        "View Sponsored information or leave ad feedback"
+      ]
+    },
+    {
+      "key": "kdb58110a74c780fc7ef5b32877e07823",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"AlertDialog\",1],[\"FrameLayout\",7],[\"ImageButton\",3],[\"ImageView\",3],[\"LinearLayout\",5],[\"RelativeLayout\",3],[\"SeekBar\",2],[\"TextView\",18],[\"View\",51],[\"ViewGroup\",3],[\"WebView\",2]],44]",
+      "controls": [
+        "Back",
+        "Search"
+      ]
+    },
+    {
+      "key": "kc925bd6e7ee54c789e580395b75ed35b",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",2],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"Image\",1],[\"ImageButton\",3],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",2],[\"ProgressBar\",1],[\"RelativeLayout\",3],[\"TextView\",4],[\"View\",17],[\"ViewGroup\",3],[\"WebView\",2]],29]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected"
+      ]
+    },
+    {
+      "key": "kb2d79168395e92c896320bf4e8ea002d",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",3],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"Image\",1],[\"ImageButton\",3],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",3],[\"RelativeLayout\",3],[\"TextView\",7],[\"View\",24],[\"ViewGroup\",3],[\"WebView\",2]],29]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "kbaf22222151beda62b20f5fbc5eaa4d3",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"AlertDialog\",1],[\"FrameLayout\",7],[\"Image\",2],[\"ImageButton\",3],[\"ImageView\",3],[\"LinearLayout\",5],[\"RelativeLayout\",3],[\"TextView\",22],[\"View\",51],[\"ViewGroup\",3],[\"WebView\",2]],40]",
+      "controls": [
+        "Back",
+        "Search"
+      ]
+    },
+    {
+      "key": "kc5ddf136ac7f70de0aea8a9195f3410c",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"AlertDialog\",1],[\"FrameLayout\",7],[\"ImageButton\",3],[\"ImageView\",3],[\"LinearLayout\",5],[\"RelativeLayout\",3],[\"SeekBar\",2],[\"TextView\",18],[\"View\",50],[\"ViewGroup\",3],[\"WebView\",2]],43]",
+      "controls": [
+        "Back",
+        "Search"
+      ]
+    },
+    {
+      "key": "kf8e11811b68f13878a2b095eab7dae2b",
+      "app": "com.amazon.mShop.android.shopping",
+      "title": "",
+      "layout": "[\"com.amazon.mShop.android.shopping\",[[\"ActionBar$Tab\",4],[\"Button\",4],[\"FrameLayout\",9],[\"HorizontalScrollView\",1],[\"Image\",1],[\"ImageButton\",3],[\"ImageView\",7],[\"LinearLayout\",7],[\"ListView\",3],[\"RelativeLayout\",3],[\"TextView\",17],[\"View\",41],[\"ViewGroup\",3],[\"WebView\",2]],31]",
+      "controls": [
+        "Back",
+        "Search",
+        "All Filters Icon",
+        "Prime Filter, unselected",
+        "Leave feedback on Sponsored ad",
+        "View Sponsored information or leave ad feedback"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "k3e97d785d4aeb467c0dcf28d8665eab4",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "k506ccd40118aa89d42b5f2bacdf37d8d",
+      "count": 1
+    },
+    {
+      "from": "k2b065e0bc151b06a6bfb8a67b3a548bc",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Skip sign in"
+      },
+      "to": "k8567ebb666fd91978081ba1726fa20b2",
+      "count": 1
+    },
+    {
+      "from": "ka3f70e419df39665298e8e77f4233077",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "k506ccd40118aa89d42b5f2bacdf37d8d",
+      "count": 1
+    },
+    {
+      "from": "k41afb67e7fae373c00ac3209a8d87acb",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Price & Deals"
+      },
+      "to": "k3c22e6dca2444b4044350393e7fd5112",
+      "count": 1
+    },
+    {
+      "from": "k4c4f0f687abb4127bd74de24b8c8c7db",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "k0ae60a427d2e1b3e664e6982f93d2d82",
+      "count": 1
+    },
+    {
+      "from": "k898bdf63d36d1dd22463ba4db645b8e2",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "All Filters Icon"
+      },
+      "to": "k41afb67e7fae373c00ac3209a8d87acb",
+      "count": 1
+    },
+    {
+      "from": "k38257089bbc8a578a7f15375415099b7",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "kad3b634b6fa51e0667879012fd17310f",
+      "count": 1
+    },
+    {
+      "from": "k2f18ce47db67ea52e6af6d021d3956f8",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Price & Deals"
+      },
+      "to": "ka24adb5c96ccaa230ec439e716672ab0",
+      "count": 1
+    },
+    {
+      "from": "k9ca74b8352af098d812b3c6f975b5295",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "kad3b634b6fa51e0667879012fd17310f",
+      "count": 1
+    },
+    {
+      "from": "k7c2a4b2d6209f235a374529d40c675bc",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Under$30"
+      },
+      "to": "k281e89f8a26ba1ea099916fa9526ede4",
+      "count": 1
+    },
+    {
+      "from": "k281e89f8a26ba1ea099916fa9526ede4",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "All Filters Icon"
+      },
+      "to": "k2656733cfefd933d53b09a942106bf33",
+      "count": 1
+    },
+    {
+      "from": "k759c9984044fa423ab2b9d43ac9b65cc",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "All Filters Icon"
+      },
+      "to": "k7e97c221ca2592befca36278e741198e",
+      "count": 1
+    },
+    {
+      "from": "k9a8f0cec0f4839202ef560d3f434d49c",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "kad3b634b6fa51e0667879012fd17310f",
+      "count": 1
+    },
+    {
+      "from": "k2d1aac718dc2560b59d06819dbff0b65",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Price & Deals"
+      },
+      "to": "kdb58110a74c780fc7ef5b32877e07823",
+      "count": 1
+    },
+    {
+      "from": "kbaf22222151beda62b20f5fbc5eaa4d3",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Price & Deals"
+      },
+      "to": "kc5ddf136ac7f70de0aea8a9195f3410c",
+      "count": 1
+    },
+    {
+      "from": "ke998f3118bae0b93654c1211edd2f5e4",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "kad3b634b6fa51e0667879012fd17310f",
+      "count": 1
+    },
+    {
+      "from": "kb2d79168395e92c896320bf4e8ea002d",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "All Filters Icon"
+      },
+      "to": "kf8e11811b68f13878a2b095eab7dae2b",
+      "count": 1
+    },
+    {
+      "from": "kc925bd6e7ee54c789e580395b75ed35b",
+      "app": "com.amazon.mShop.android.shopping",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "All Filters Icon"
+      },
+      "to": "kb2d79168395e92c896320bf4e8ea002d",
+      "count": 1
+    }
+  ]
+}

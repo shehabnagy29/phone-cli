@@ -1,9 +1,10 @@
 //! Compact text and structured JSON output helpers plus base64 utilities.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Write as _};
 
-use lusor_drivers::interact::{InteractElement, SnapshotScreen, StaleRefError};
+use lusor_drivers::interact::{compute_occluders, InteractElement, SnapshotScreen, StaleRefError};
 use lusor_format::trim_js_whitespace;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -424,6 +425,51 @@ pub fn is_element_interactive(el: &InteractElement) -> bool {
         || el.range.is_some()
 }
 
+/// The XML parser puts a verified wrapper name on the control's own
+/// formatted line. Use it for display only, never for selector matching.
+pub(crate) fn display_elements(
+    screen: &SnapshotScreen,
+    interactive: bool,
+) -> impl Iterator<Item = std::borrow::Cow<'_, InteractElement>> {
+    use std::borrow::Cow;
+    let mut lines = screen
+        .formatted
+        .as_deref()
+        .filter(|_| interactive)
+        .unwrap_or_default()
+        .lines()
+        .peekable();
+    if lines
+        .peek()
+        .is_some_and(|line| line.starts_with("Text escapes: "))
+    {
+        lines.next();
+    }
+    screen.elements.iter().map(move |element| {
+        let line = lines.next().unwrap_or_default().trim_start();
+        if element.text.is_some()
+            || element.desc.is_some()
+            || !line.starts_with('[')
+            || !element.class.starts_with("android.")
+        {
+            return Cow::Borrowed(element);
+        }
+        // Default format places a JSON string after the tag, before state and bounds.
+        let Some((_, quoted)) = line.split_once(" /> ").filter(|(_, s)| s.starts_with('"')) else {
+            return Cow::Borrowed(element);
+        };
+        let Some(Ok(name)) = serde_json::Deserializer::from_str(quoted)
+            .into_iter::<String>()
+            .next()
+        else {
+            return Cow::Borrowed(element);
+        };
+        let mut display = element.clone();
+        display.text = Some(name);
+        Cow::Owned(display)
+    })
+}
+
 /// Extracts per-element native interactivity flags when `screen.formatted` carries a 1-to-1
 /// `lusor-format` default tree (where interactive Android nodes carry a `[N]<Class ...` prefix).
 pub(crate) fn parse_formatted_interactivity(screen: &SnapshotScreen) -> Option<Vec<bool>> {
@@ -516,6 +562,38 @@ pub fn short_role(class: &str) -> &'static str {
     }
 }
 
+fn is_android_snapshot(screen: &SnapshotScreen) -> bool {
+    screen.elements.iter().any(|el| {
+        el.class.starts_with("android.")
+            || el.class.starts_with("androidx.")
+            || el.class.starts_with("com.android.")
+            || el.class.starts_with("com.google.android.")
+            || el.id.as_deref().is_some_and(|id| id.contains(":id/"))
+    })
+}
+
+fn snapshot_occluders(screen: &SnapshotScreen) -> Vec<Option<usize>> {
+    if !is_android_snapshot(screen) {
+        return Vec::new();
+    }
+    let screen_size = screen
+        .size
+        .map(|s| (f64::from(s.width), f64::from(s.height)));
+    compute_occluders(&screen.elements, screen_size)
+}
+
+fn resolve_occluder_ref(screen: &SnapshotScreen, occ_idx: usize) -> Cow<'_, str> {
+    match screen
+        .elements
+        .get(occ_idx)
+        .and_then(|el| el.r#ref.as_deref())
+        .filter(|r| !r.is_empty())
+    {
+        Some(r) => Cow::Borrowed(r),
+        None => Cow::Owned(format!("e{occ_idx}")),
+    }
+}
+
 /// Formats a [`SnapshotScreen`] into compact, token-efficient lines (`[e0] button "Settings"`).
 #[must_use]
 pub fn format_snapshot_compact(screen: &SnapshotScreen, interactive_only: bool) -> String {
@@ -534,9 +612,13 @@ pub fn format_snapshot_compact(screen: &SnapshotScreen, interactive_only: bool) 
     let native_flags = interactive_only
         .then(|| parse_formatted_interactivity(screen))
         .flatten();
+    let occluders = snapshot_occluders(screen);
 
     let mut shown = 0usize;
-    for (idx, el) in screen.elements.iter().enumerate() {
+    for (idx, element) in
+        display_elements(screen, interactive_only && native_flags.is_some()).enumerate()
+    {
+        let el = element.as_ref();
         if interactive_only && !is_snapshot_element_interactive(el, idx, native_flags.as_deref()) {
             continue;
         }
@@ -576,6 +658,10 @@ pub fn format_snapshot_compact(screen: &SnapshotScreen, interactive_only: bool) 
         if el.focused == Some(true) {
             out.push_str(" [focused]");
         }
+        if let Some(occ_idx) = occluders.get(idx).copied().flatten() {
+            let occ_ref = resolve_occluder_ref(screen, occ_idx);
+            let _ = write!(out, " [occluded by {occ_ref}]");
+        }
         shown += 1;
     }
 
@@ -609,14 +695,23 @@ pub fn format_snapshot_markdown(screen: &SnapshotScreen, interactive_only: bool)
     }
 
     let native_flags = parse_formatted_interactivity(screen);
+    let occluders = snapshot_occluders(screen);
     let mut shown = 0usize;
     let mut last_static_key: Option<String> = None;
 
-    for (idx, el) in screen.elements.iter().enumerate() {
+    for (idx, element) in
+        display_elements(screen, interactive_only && native_flags.is_some()).enumerate()
+    {
+        let el = element.as_ref();
         let interactive = is_snapshot_element_interactive(el, idx, native_flags.as_deref());
         if interactive_only && !interactive {
             continue;
         }
+        let occluded_by = occluders
+            .get(idx)
+            .copied()
+            .flatten()
+            .map(|occ_idx| resolve_occluder_ref(screen, occ_idx));
         if append_markdown_element(
             &mut out,
             el,
@@ -624,6 +719,7 @@ pub fn format_snapshot_markdown(screen: &SnapshotScreen, interactive_only: bool)
             interactive,
             shown == 0,
             &mut last_static_key,
+            occluded_by.as_deref(),
         ) {
             shown += 1;
         }
@@ -642,6 +738,7 @@ fn append_markdown_element(
     interactive: bool,
     first_item: bool,
     last_static_key: &mut Option<String>,
+    occluded_by: Option<&str>,
 ) -> bool {
     let text = el
         .text
@@ -743,6 +840,9 @@ fn append_markdown_element(
     if el.focused == Some(true) {
         out.push_str(" `[focused]`");
     }
+    if let Some(occ_ref) = occluded_by {
+        let _ = write!(out, " `[occluded by {occ_ref}]`");
+    }
     true
 }
 
@@ -773,14 +873,20 @@ pub fn snapshot_to_json(screen: &SnapshotScreen, interactive_only: bool) -> Valu
     let native_flags = interactive_only
         .then(|| parse_formatted_interactivity(screen))
         .flatten();
-    let elements: Vec<Value> = screen
-        .elements
-        .iter()
+    let occluders = snapshot_occluders(screen);
+    let elements: Vec<Value> = display_elements(screen, interactive_only && native_flags.is_some())
         .enumerate()
         .filter(|(idx, el)| {
             !interactive_only || is_snapshot_element_interactive(el, *idx, native_flags.as_deref())
         })
-        .map(|(idx, el)| element_to_json(el, idx))
+        .map(|(idx, el)| {
+            let occluded_by = occluders
+                .get(idx)
+                .copied()
+                .flatten()
+                .map(|occ_idx| resolve_occluder_ref(screen, occ_idx));
+            element_to_json(&el, idx, occluded_by.as_deref())
+        })
         .collect();
 
     let mut obj = serde_json::Map::new();
@@ -798,7 +904,7 @@ pub fn snapshot_to_json(screen: &SnapshotScreen, interactive_only: bool) -> Valu
     Value::Object(obj)
 }
 
-fn element_to_json(el: &InteractElement, idx: usize) -> Value {
+fn element_to_json(el: &InteractElement, idx: usize, occluded_by: Option<&str>) -> Value {
     let ref_str = el.r#ref.clone().unwrap_or_else(|| format!("e{idx}"));
     let mut obj = serde_json::Map::new();
     obj.insert("ref".to_string(), json!(ref_str));
@@ -828,6 +934,9 @@ fn element_to_json(el: &InteractElement, idx: usize) -> Value {
     }
     if let Some(f) = el.focused {
         obj.insert("focused".to_string(), json!(f));
+    }
+    if let Some(occ_ref) = occluded_by {
+        obj.insert("occluded_by".to_string(), json!(occ_ref));
     }
     Value::Object(obj)
 }
@@ -930,5 +1039,280 @@ fn decode_b64_byte(b: u8) -> Result<u8, String> {
         b'+' => Ok(62),
         b'/' => Ok(63),
         _ => Err(format!("invalid base64 character: 0x{b:02x}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lusor_drivers::uiautomator::ScreenSize;
+
+    fn make_el(
+        ref_id: &str,
+        frame: [i32; 4],
+        text: Option<&str>,
+        desc: Option<&str>,
+        id: Option<&str>,
+        class: &str,
+        clickable: bool,
+    ) -> InteractElement {
+        InteractElement {
+            r#ref: Some(ref_id.to_string()),
+            frame,
+            text: text.map(str::to_string),
+            desc: desc.map(str::to_string),
+            id: id.map(str::to_string),
+            class: class.to_string(),
+            value: None,
+            range: None,
+            checked: None,
+            selected: None,
+            disabled: None,
+            focused: None,
+            clickable,
+        }
+    }
+
+    #[test]
+    fn output_formats_android_sticky_overlay_occluded_hints() {
+        let screen = SnapshotScreen {
+            seq: 1,
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.google.android.youtube".to_string()),
+            elements: vec![
+                make_el(
+                    "e80",
+                    [0, 2227, 1080, 125],
+                    None,
+                    Some("Chapters"),
+                    None,
+                    "android.view.View",
+                    true,
+                ),
+                make_el(
+                    "e82",
+                    [0, 2114, 1080, 238],
+                    None,
+                    None,
+                    Some("com.google.android.youtube:id/footer"),
+                    "android.view.View",
+                    false,
+                ),
+                make_el(
+                    "e86",
+                    [56, 2149, 968, 144],
+                    None,
+                    Some("Summarize the video"),
+                    None,
+                    "android.view.View",
+                    true,
+                ),
+            ],
+            formatted: Some(
+                "[1]<android.view.View /> \"Chapters\"\n<android.view.View />\n[2]<android.view.View /> \"Summarize the video\""
+                    .to_string(),
+            ),
+        };
+
+        let compact = format_snapshot_compact(&screen, false);
+        assert!(
+            compact.contains("[e80] view \"Chapters\" [occluded by e86]"),
+            "unexpected compact output: {compact}"
+        );
+        assert!(
+            !compact
+                .lines()
+                .any(|l| l.starts_with("[e82]") && l.contains("occluded by")),
+            "footer must not be flagged as occluded by its own child: {compact}"
+        );
+        assert!(
+            !compact
+                .lines()
+                .any(|l| l.starts_with("[e86]") && l.contains("occluded by")),
+            "top overlay must not be flagged as occluded: {compact}"
+        );
+
+        let compact_i = format_snapshot_compact(&screen, true);
+        assert!(
+            compact_i.contains("[e80] view \"Chapters\" [occluded by e86]"),
+            "interactive compact must retain occlusion hint: {compact_i}"
+        );
+
+        let md = format_snapshot_markdown(&screen, false);
+        assert!(
+            md.contains("- **[e80]** `view` Chapters `[occluded by e86]`"),
+            "unexpected markdown output: {md}"
+        );
+        assert!(
+            !md.lines()
+                .any(|l| l.contains("[e86]") && l.contains("occluded by")),
+            "top overlay must not be flagged in markdown: {md}"
+        );
+
+        let json_val = snapshot_to_json(&screen, false);
+        let elems = json_val["elements"].as_array().expect("elements array");
+        assert_eq!(elems[0]["ref"], "e80");
+        assert_eq!(elems[0]["occluded_by"], "e86");
+        assert_eq!(elems[1]["ref"], "e82");
+        assert!(elems[1].get("occluded_by").is_none());
+        assert_eq!(elems[2]["ref"], "e86");
+        assert!(elems[2].get("occluded_by").is_none());
+    }
+
+    #[test]
+    fn output_occluded_hints_skip_children_siblings_and_backdrops() {
+        let screen = SnapshotScreen {
+            seq: 2,
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.example.app".to_string()),
+            elements: vec![
+                make_el(
+                    "e0",
+                    [0, 200, 1080, 400],
+                    None,
+                    Some("Card"),
+                    None,
+                    "android.view.ViewGroup",
+                    true,
+                ),
+                make_el(
+                    "e1",
+                    [40, 350, 1000, 100],
+                    Some("Card title"),
+                    None,
+                    None,
+                    "android.widget.TextView",
+                    false,
+                ),
+                make_el(
+                    "e2",
+                    [340, 360, 400, 80],
+                    Some("Open"),
+                    None,
+                    None,
+                    "android.widget.Button",
+                    true,
+                ),
+                make_el(
+                    "e3",
+                    [40, 700, 300, 80],
+                    Some("Filter"),
+                    None,
+                    None,
+                    "android.widget.TextView",
+                    false,
+                ),
+                make_el(
+                    "e4",
+                    [40, 700, 300, 80],
+                    None,
+                    Some("Filter"),
+                    None,
+                    "android.widget.Button",
+                    true,
+                ),
+                make_el(
+                    "e5",
+                    [0, 0, 1080, 2300],
+                    None,
+                    None,
+                    Some("com.example.app:id/scrim"),
+                    "android.view.View",
+                    true,
+                ),
+            ],
+            formatted: None,
+        };
+
+        let compact = format_snapshot_compact(&screen, false);
+        assert!(
+            !compact.contains("occluded by"),
+            "unexpected occlusion hint in compact: {compact}"
+        );
+        let md = format_snapshot_markdown(&screen, false);
+        assert!(
+            !md.contains("occluded by"),
+            "unexpected occlusion hint in markdown: {md}"
+        );
+        let json_val = snapshot_to_json(&screen, false);
+        for el in json_val["elements"].as_array().expect("elements") {
+            assert!(
+                el.get("occluded_by").is_none(),
+                "unexpected occluded_by field on {el}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_occluded_hints_leave_non_occluded_and_ios_snapshots_unchanged() {
+        let android_clean = SnapshotScreen {
+            seq: 2,
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.android.settings".to_string()),
+            elements: vec![
+                make_el(
+                    "e0",
+                    [40, 200, 1000, 120],
+                    Some("Network & internet"),
+                    None,
+                    None,
+                    "android.widget.Button",
+                    true,
+                ),
+                make_el(
+                    "e1",
+                    [40, 400, 1000, 120],
+                    Some("Connected devices"),
+                    None,
+                    None,
+                    "android.widget.Button",
+                    true,
+                ),
+            ],
+            formatted: None,
+        };
+        assert_eq!(
+            format_snapshot_compact(&android_clean, false),
+            "seq=2 app=com.android.settings screen=1080x2400\n[e0] button \"Network & internet\"\n[e1] button \"Connected devices\""
+        );
+        assert!(!format_snapshot_markdown(&android_clean, false).contains("occluded by"));
+        let android_json = snapshot_to_json(&android_clean, false);
+        for el in android_json["elements"].as_array().expect("elements") {
+            assert!(el.get("occluded_by").is_none());
+        }
+
+        let ios_screen = SnapshotScreen {
+            seq: 3,
+            size: Some(ScreenSize::new(390, 844)),
+            app: Some("com.apple.Preferences".to_string()),
+            elements: vec![
+                make_el(
+                    "e0",
+                    [0, 700, 390, 60],
+                    Some("Chapters"),
+                    None,
+                    None,
+                    "XCUIElementTypeButton",
+                    true,
+                ),
+                make_el(
+                    "e1",
+                    [20, 680, 350, 70],
+                    Some("Summarize"),
+                    None,
+                    None,
+                    "XCUIElementTypeButton",
+                    true,
+                ),
+            ],
+            formatted: None,
+        };
+
+        assert!(!format_snapshot_compact(&ios_screen, false).contains("occluded by"));
+        assert!(!format_snapshot_markdown(&ios_screen, false).contains("occluded by"));
+        let ios_json = snapshot_to_json(&ios_screen, false);
+        for el in ios_json["elements"].as_array().expect("elements") {
+            assert!(el.get("occluded_by").is_none());
+        }
     }
 }

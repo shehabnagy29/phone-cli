@@ -1,6 +1,6 @@
 [package]
 name = "phone-cli"
-version = "0.7.2"
+version = "0.7.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -38,6 +38,9 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "io
 ureq.workspace = true
 url.workspace = true
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

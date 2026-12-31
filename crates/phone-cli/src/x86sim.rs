@@ -882,6 +882,19 @@ impl InteractBackend for X86simBackend {
         }
     }
 
+    fn tap_with_hold(&mut self, point: Point, hold_ms: u32) -> Result<bool, String> {
+        match &self.endpoint {
+            X86simEndpoint::Cli(_) => {
+                self.tap(point)?;
+                Ok(false)
+            }
+            X86simEndpoint::Http { .. } | X86simEndpoint::UnixSocket(_) => {
+                self.swipe(point, point, hold_ms.max(1))?;
+                Ok(true)
+            }
+        }
+    }
+
     fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String> {
         validate_text(text).map_err(|e| e.to_string())?;
         match &self.endpoint {
@@ -1282,6 +1295,7 @@ fn build_x86sim_element(
         selected,
         disabled,
         focused,
+        clickable,
     })
 }
 
@@ -1401,6 +1415,7 @@ fn parse_text_snapshot_line(line: &str) -> Option<(String, InteractElement)> {
             selected: None,
             disabled: None,
             focused: None,
+            clickable: false,
         },
     ))
 }

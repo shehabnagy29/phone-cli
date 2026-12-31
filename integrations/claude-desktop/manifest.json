@@ -3,7 +3,7 @@
   "manifest_version": "0.4",
   "name": "phone-cli",
   "display_name": "Phone CLI",
-  "version": "0.7.2",
+  "version": "0.7.5",
   "description": "Control local iPhones, Android phones, emulators, and simulators from Claude Desktop with phone-cli's local stdio MCP server.",
   "long_description": "Phone CLI runs the `phone mcp` stdio MCP server from a bundled binary on your own machine. It reads and drives local iPhones (iOS 27+ over USB, Wi-Fi, or Tailscale), Xcode Simulators and pre-iOS 27 devices through WebDriverAgent, Android phones and emulators through adb, local virtual phones, and macOS desktop apps. Local mode needs no Lusor account, no model API key, and no telemetry. Because Claude Desktop launches this extension as a local process on your machine, it reaches local devices and tools without network egress allowlist changes.",
   "author": {

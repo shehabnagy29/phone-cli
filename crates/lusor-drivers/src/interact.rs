@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lusor_format::{
     is_js_whitespace, js_round_midpoint, trim_js_whitespace, NodeRange, Platform, StructuredNode,
@@ -21,6 +21,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::adb::MAX_TEXT_CHARS;
+use crate::humanize::{
+    plan_host_swipe_catch, plan_humanized_swipe, plan_humanized_tap, plan_humanized_type,
+    HostSwipeCatchPlan, HumanizeRng, HumanizedSwipeOutcome, HumanizedTapOutcome, SwipeCatchOpts,
+    SwipeCatchOutcome, SwipeWaypoint,
+};
 use crate::uiautomator::ScreenSize;
 
 /// Axis-aligned bounding rectangle formatted as `[x, y, width, height]`.
@@ -72,6 +77,10 @@ pub struct InteractElement {
     /// Focused state when reported (for example Android `focused="true"` or iOS focus trait).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused: Option<bool>,
+    /// Clickable state when reported (for example Android `clickable="true"`).
+    /// Skipped during serialization so the public element JSON schema stays unchanged.
+    #[serde(skip)]
+    pub clickable: bool,
 }
 
 impl InteractElement {
@@ -93,6 +102,7 @@ impl InteractElement {
             selected: node.flags.selected,
             disabled: (!node.flags.enabled).then_some(true),
             focused: node.flags.focused.then_some(true),
+            clickable: node.flags.clickable,
         }
     }
 
@@ -154,6 +164,249 @@ impl InteractElement {
 #[must_use]
 pub fn is_picker_wheel(class_name: &str) -> bool {
     matches!(class_name, "PickerWheel" | "XCUIElementTypePickerWheel")
+}
+
+const OCCLUSION_CONTAINMENT_TOLERANCE_PX: i64 = 1;
+
+#[derive(Clone, Copy)]
+struct ElementRect {
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+    area: i64,
+}
+
+impl ElementRect {
+    fn from_frame(frame: Frame) -> Option<Self> {
+        let [x, y, w, h] = frame;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let x1 = i64::from(x);
+        let y1 = i64::from(y);
+        let lw = i64::from(w);
+        let lh = i64::from(h);
+        Some(Self {
+            x1,
+            y1,
+            x2: x1 + lw,
+            y2: y1 + lh,
+            area: lw * lh,
+        })
+    }
+
+    fn center(self) -> (i64, i64) {
+        (
+            js_round_midpoint(self.x1, self.x2),
+            js_round_midpoint(self.y1, self.y2),
+        )
+    }
+
+    const fn contains_point(self, px: i64, py: i64) -> bool {
+        px >= self.x1 && px < self.x2 && py >= self.y1 && py < self.y2
+    }
+
+    const fn is_contained_within(self, outer: Self, tolerance: i64) -> bool {
+        self.x1 >= outer.x1 - tolerance
+            && self.y1 >= outer.y1 - tolerance
+            && self.x2 <= outer.x2 + tolerance
+            && self.y2 <= outer.y2 + tolerance
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|window| window.eq_ignore_ascii_case(n))
+}
+
+fn valid_screen_dimensions(screen_size: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    screen_size.filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+}
+
+fn is_fullscreen_backdrop(frame: Frame, screen_size: Option<(f64, f64)>) -> bool {
+    let Some((sw, sh)) = screen_size else {
+        return false;
+    };
+    let later_w = f64::from(frame[2]);
+    let later_h = f64::from(frame[3]);
+    let later_area = later_w * later_h;
+    let screen_area = sw * sh;
+    later_area >= 0.85 * screen_area || (later_w >= 0.90 * sw && later_h >= 0.85 * sh)
+}
+
+fn is_interactive_occluder(el: &InteractElement) -> bool {
+    if el.clickable
+        || el.checked == Some(true)
+        || el.selected == Some(true)
+        || el.focused == Some(true)
+        || el.range.is_some()
+    {
+        return true;
+    }
+    let class = el.class.as_str();
+    contains_ascii_ignore_case(class, "button")
+        || contains_ascii_ignore_case(class, "edittext")
+        || contains_ascii_ignore_case(class, "textfield")
+        || contains_ascii_ignore_case(class, "textarea")
+        || contains_ascii_ignore_case(class, "combobox")
+        || contains_ascii_ignore_case(class, "textinput")
+        || contains_ascii_ignore_case(class, "autocompletetextview")
+        || contains_ascii_ignore_case(class, "checkedtextview")
+        || contains_ascii_ignore_case(class, "switch")
+        || contains_ascii_ignore_case(class, "checkbox")
+        || contains_ascii_ignore_case(class, "toggle")
+        || contains_ascii_ignore_case(class, "slider")
+        || contains_ascii_ignore_case(class, "seekbar")
+        || contains_ascii_ignore_case(class, "picker")
+        || contains_ascii_ignore_case(class, "link")
+        || contains_ascii_ignore_case(class, "tab")
+        || contains_ascii_ignore_case(class, "chip")
+        || contains_ascii_ignore_case(class, "menuitem")
+}
+
+fn has_non_empty_occluder_label(el: &InteractElement) -> bool {
+    [&el.text, &el.desc, &el.id, &el.value]
+        .into_iter()
+        .flatten()
+        .any(|s| !trim_js_whitespace(s).is_empty())
+}
+
+#[derive(Clone, Copy)]
+struct OccluderMeta {
+    rect: ElementRect,
+    can_occlude: bool,
+    interactive: bool,
+}
+
+fn build_occluder_meta(
+    el: &InteractElement,
+    screen_size: Option<(f64, f64)>,
+) -> Option<OccluderMeta> {
+    let rect = ElementRect::from_frame(el.frame)?;
+    let backdrop = is_fullscreen_backdrop(el.frame, screen_size);
+    let system_bar = is_transient_system_bar_chrome(Platform::Android, el, None);
+    let interactive = !backdrop && !system_bar && is_interactive_occluder(el);
+    let can_occlude = !backdrop && !system_bar && (interactive || has_non_empty_occluder_label(el));
+    Some(OccluderMeta {
+        rect,
+        can_occlude,
+        interactive,
+    })
+}
+
+fn occluder_rank(
+    interactive: bool,
+    area: i64,
+    idx: usize,
+) -> (bool, std::cmp::Reverse<i64>, usize) {
+    (interactive, std::cmp::Reverse(area), idx)
+}
+
+/// Returns the index of the best later element in preorder DFS that occludes `elements[idx]`'s
+/// tap center, or `None` when the element is unobstructed.
+///
+/// Only considers elements `j > idx` with positive-area frames that contain `elements[idx]`'s
+/// center while excluding contained descendants, co-located identical-bounds layers (1 px
+/// tolerance), full-screen backdrop scrims, transparent system bar chrome, and unlabeled
+/// non-interactive layout wrappers. When multiple overlays cover the center, prefers the
+/// smallest-area interactive match (breaking ties toward the later paint-order index).
+#[must_use]
+pub fn occluded_by_later_element(
+    elements: &[InteractElement],
+    screen_size: Option<(f64, f64)>,
+    idx: usize,
+) -> Option<usize> {
+    let el = elements.get(idx)?;
+    let el_rect = ElementRect::from_frame(el.frame)?;
+    let (cx, cy) = el_rect.center();
+    let valid_screen = valid_screen_dimensions(screen_size);
+
+    let mut best: Option<(bool, i64, usize)> = None;
+    for (offset, later) in elements.get(idx + 1..)?.iter().enumerate() {
+        let Some(later_rect) = ElementRect::from_frame(later.frame) else {
+            continue;
+        };
+        if !later_rect.contains_point(cx, cy) {
+            continue;
+        }
+        if later_rect.is_contained_within(el_rect, OCCLUSION_CONTAINMENT_TOLERANCE_PX) {
+            continue;
+        }
+        if is_fullscreen_backdrop(later.frame, valid_screen)
+            || is_transient_system_bar_chrome(Platform::Android, later, None)
+        {
+            continue;
+        }
+        let interactive = is_interactive_occluder(later);
+        if !interactive && !has_non_empty_occluder_label(later) {
+            continue;
+        }
+        let j = idx + 1 + offset;
+        let is_better = best.is_none_or(|(b_int, b_area, b_j)| {
+            occluder_rank(interactive, later_rect.area, j) > occluder_rank(b_int, b_area, b_j)
+        });
+        if is_better {
+            best = Some((interactive, later_rect.area, j));
+        }
+    }
+    best.map(|(_, _, j)| j)
+}
+
+/// Computes the occluding later-element index (if any) for every element in `elements` in a
+/// single in-memory pass with zero I/O.
+#[must_use]
+pub fn compute_occluders(
+    elements: &[InteractElement],
+    screen_size: Option<(f64, f64)>,
+) -> Vec<Option<usize>> {
+    let valid_screen = valid_screen_dimensions(screen_size);
+    let metas: Vec<Option<OccluderMeta>> = elements
+        .iter()
+        .map(|el| build_occluder_meta(el, valid_screen))
+        .collect();
+
+    let mut out = Vec::with_capacity(elements.len());
+    for (idx, meta) in metas.iter().enumerate() {
+        let Some(el_meta) = meta else {
+            out.push(None);
+            continue;
+        };
+        let (cx, cy) = el_meta.rect.center();
+        let mut best: Option<(bool, i64, usize)> = None;
+        for (offset, later_meta) in metas[idx + 1..].iter().enumerate() {
+            let Some(later) = later_meta else {
+                continue;
+            };
+            if !later.can_occlude || !later.rect.contains_point(cx, cy) {
+                continue;
+            }
+            if later
+                .rect
+                .is_contained_within(el_meta.rect, OCCLUSION_CONTAINMENT_TOLERANCE_PX)
+            {
+                continue;
+            }
+            let j = idx + 1 + offset;
+            let is_better = best.is_none_or(|(b_int, b_area, b_j)| {
+                occluder_rank(later.interactive, later.rect.area, j)
+                    > occluder_rank(b_int, b_area, b_j)
+            });
+            if is_better {
+                best = Some((later.interactive, later.rect.area, j));
+            }
+        }
+        out.push(best.map(|(_, _, j)| j));
+    }
+    out
 }
 
 /// Unstamped screen capture returned by an [`InteractBackend`].
@@ -397,6 +650,184 @@ pub enum FillDispatch {
     },
 }
 
+/// Outcome of [`InteractEngine::tap_humanized`] with resolved target metadata and hold status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HumanizedTapDispatch {
+    /// Resolved target updated to the effective jittered tap point.
+    pub resolved: ResolvedTarget,
+    /// Effective contact hold duration in milliseconds when known, or `None` when chosen on-device.
+    pub hold_ms: Option<u32>,
+    /// Whether the underlying driver applied a contact hold duration.
+    pub hold_applied: bool,
+}
+
+/// Checks whether a host-fallback catch touch at `catch_point` would land on an actionable
+/// control or keyboard overlay in `elements`, returning the guard skip reason when unsafe.
+#[must_use]
+pub fn host_swipe_catch_hazard(
+    catch_point: Point,
+    elements: &[InteractElement],
+) -> Option<&'static str> {
+    let mut saw_control = false;
+    let mut saw_overlay = false;
+    for el in elements {
+        if el.disabled == Some(true) {
+            continue;
+        }
+        let [x, y, w, h] = el.frame;
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let right = x.saturating_add(w);
+        let bottom = y.saturating_add(h);
+        if catch_point.x < x
+            || catch_point.x >= right
+            || catch_point.y < y
+            || catch_point.y >= bottom
+        {
+            continue;
+        }
+        let lower = el.class.to_ascii_lowercase();
+        let short = lower
+            .rsplit('.')
+            .next()
+            .unwrap_or(&lower)
+            .strip_prefix("xcuielementtype")
+            .unwrap_or_else(|| lower.rsplit('.').next().unwrap_or(&lower));
+        if el.checked == Some(true)
+            || matches!(
+                short,
+                "switch"
+                    | "toggle"
+                    | "checkbox"
+                    | "radiobutton"
+                    | "togglebutton"
+                    | "compoundbutton"
+            )
+        {
+            return Some("end_on_toggle");
+        }
+        if short == "key" || short.contains("keyboard") {
+            saw_overlay = true;
+            continue;
+        }
+        let is_android_static_text = lower == "android.widget.textview" && !el.clickable;
+        if el.clickable
+            || el.is_slider()
+            || el.is_picker_wheel()
+            || el.selected == Some(true)
+            || el.focused == Some(true)
+            || (!is_android_static_text
+                && (short.contains("button")
+                    || matches!(
+                        short,
+                        "edittext"
+                            | "textfield"
+                            | "securetextfield"
+                            | "searchfield"
+                            | "textinput"
+                            | "autocompletetextview"
+                            | "textview"
+                            | "link"
+                            | "stepper"
+                            | "segmentedcontrol"
+                            | "picker"
+                            | "datepicker"
+                            | "spinner"
+                            | "combobox"
+                            | "dropdown"
+                            | "menu"
+                            | "menuitem"
+                            | "tab"
+                            | "chip"
+                            | "pageindicator"
+                            | "colorwell"
+                            | "ratingbar"
+                    )))
+        {
+            saw_control = true;
+        }
+    }
+    if saw_overlay {
+        Some("end_on_overlay")
+    } else if saw_control {
+        Some("end_on_control")
+    } else {
+        None
+    }
+}
+
+/// Completes the guarded post-flick catch phase for host-fallback `swipe_catch`: evaluates the
+/// post-flick `read_result` against actionable controls, deducts read latency from
+/// `catch_after_ms` relative to `flick_done`, and holds at `plan.catch_point` only when safe.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when the catch hold dispatch fails.
+pub fn run_guarded_host_swipe_catch<H>(
+    plan: HostSwipeCatchPlan,
+    catch_back_px: u32,
+    flick_done: Instant,
+    read_result: Result<RawScreen, String>,
+    hold_catch: H,
+) -> Result<SwipeCatchOutcome, String>
+where
+    H: FnOnce(Point, u32) -> Result<(), String>,
+{
+    let skip_reason = match read_result {
+        Ok(screen_now) => {
+            let has_usable_elements = screen_now
+                .elements
+                .iter()
+                .any(|el| el.frame[2] > 0 && el.frame[3] > 0);
+            if has_usable_elements {
+                host_swipe_catch_hazard(plan.catch_point, &screen_now.elements)
+            } else {
+                Some("end_not_readable")
+            }
+        }
+        Err(_) => Some("end_not_readable"),
+    };
+    if let Some(reason) = skip_reason {
+        return Ok(SwipeCatchOutcome {
+            start: plan.start,
+            end: plan.end,
+            duration_ms: plan.duration_ms,
+            catch_after_ms: plan.catch_after_ms,
+            catch_hold_ms: plan.catch_hold_ms,
+            catch_back_px,
+            lift_ms: None,
+            catch_gap_ms: Some(-1),
+            late_ms: None,
+            catch_moved_px: Some(0.0),
+            skip_reason: Some(reason.to_string()),
+            mode: "host-fallback".to_string(),
+        });
+    }
+    let elapsed_ms = u32::try_from(flick_done.elapsed().as_millis()).unwrap_or(u32::MAX);
+    if let Some(remaining_ms) = plan.catch_after_ms.checked_sub(elapsed_ms) {
+        if remaining_ms > 0 {
+            thread::sleep(Duration::from_millis(u64::from(remaining_ms)));
+        }
+    }
+    let measured_gap_ms = i64::try_from(flick_done.elapsed().as_millis()).unwrap_or(i64::MAX);
+    hold_catch(plan.catch_point, plan.catch_hold_ms)?;
+    Ok(SwipeCatchOutcome {
+        start: plan.start,
+        end: plan.end,
+        duration_ms: plan.duration_ms,
+        catch_after_ms: plan.catch_after_ms,
+        catch_hold_ms: plan.catch_hold_ms,
+        catch_back_px,
+        lift_ms: None,
+        catch_gap_ms: Some(measured_gap_ms),
+        late_ms: None,
+        catch_moved_px: Some(0.0),
+        skip_reason: None,
+        mode: "host-fallback".to_string(),
+    })
+}
+
 /// Device transport abstraction implemented by local drivers and test mocks.
 pub trait InteractBackend {
     /// Target mobile platform (`Platform::Android` or `Platform::Ios`).
@@ -424,6 +855,64 @@ pub trait InteractBackend {
     /// Returns a descriptive error string on driver failure.
     fn tap(&mut self, point: Point) -> Result<(), String>;
 
+    /// Taps an element resolved from an active snapshot reference (`ref_id`, `seq`).
+    ///
+    /// Local drivers inherit the default coordinate [`Self::tap`] implementation. Remote
+    /// backends that enforce server-side snapshot continuity override this hook to dispatch
+    /// the snapshot ref directly and return [`InteractError::StaleRef`] without falling back
+    /// to raw coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractError::StaleRef`] when the remote snapshot is stale, or
+    /// [`InteractError::Driver`] on driver failure.
+    fn tap_snapshot_ref(
+        &mut self,
+        _ref_id: &str,
+        _seq: u64,
+        point: Point,
+    ) -> Result<(), InteractError> {
+        self.tap(point).map_err(InteractError::Driver)
+    }
+
+    /// Taps `point` and holds contact for `hold_ms` milliseconds before lifting.
+    ///
+    /// Returns `Ok(true)` when `hold_ms` was applied, or `Ok(false)` when the driver fell back
+    /// to a plain tap without applying the hold duration. Defaults to a stationary press-and-hold
+    /// via [`Self::swipe`] so planned natural holds (`45..=110 ms`) are not discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on driver failure.
+    fn tap_with_hold(&mut self, point: Point, hold_ms: u32) -> Result<bool, String> {
+        self.swipe(point, point, hold_ms.max(1))?;
+        Ok(true)
+    }
+
+    /// Taps `point` using natural touch motion (bounded jitter clamped inside `frame` and
+    /// `screen`, plus a natural contact hold duration).
+    ///
+    /// Defaults to host-side jitter and hold planning dispatched through [`Self::tap_with_hold`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on driver failure.
+    fn tap_humanized(
+        &mut self,
+        point: Point,
+        frame: Option<Frame>,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedTapOutcome, String> {
+        let mut rng = HumanizeRng::from_entropy();
+        let plan = plan_humanized_tap(point, frame, screen, &mut rng);
+        let hold_applied = self.tap_with_hold(plan.point, plan.hold_ms)?;
+        Ok(HumanizedTapOutcome {
+            point: plan.point,
+            hold_ms: Some(plan.hold_ms),
+            hold_applied,
+        })
+    }
+
     /// Checks whether bare untargeted typing is safe before sending text or invalidating
     /// the active snapshot.
     ///
@@ -444,6 +933,25 @@ pub trait InteractBackend {
     /// Returns a descriptive error string on driver failure.
     fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String>;
 
+    /// Types text into the focused field with randomized per-chunk typing cadence.
+    ///
+    /// Defaults to host-side chunked [`Self::type_text`] calls with randomized pauses.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on driver failure.
+    fn type_text_humanized(&mut self, text: &str, clear: bool) -> Result<(), String> {
+        let mut rng = HumanizeRng::from_entropy();
+        let steps = plan_humanized_type(text, &mut rng);
+        for (idx, step) in steps.iter().enumerate() {
+            if step.delay_before_ms > 0 {
+                thread::sleep(Duration::from_millis(u64::from(step.delay_before_ms)));
+            }
+            self.type_text(&step.chunk, clear && idx == 0)?;
+        }
+        Ok(())
+    }
+
     /// Sets a picker wheel value directly (used only on iOS `PickerWheel` targets).
     ///
     /// # Errors
@@ -457,6 +965,109 @@ pub trait InteractBackend {
     ///
     /// Returns a descriptive error string on driver failure.
     fn swipe(&mut self, start: Point, end: Point, duration_ms: u32) -> Result<(), String>;
+
+    /// Dispatches a continuous touch trajectory along `waypoints` (with `fallback_duration_ms`
+    /// used when the driver only supports 2-point straight swipes).
+    ///
+    /// Returns `Ok(true)` when intermediate waypoints were dispatched continuously, or
+    /// `Ok(false)` when the driver collapsed the trajectory to a 2-point straight swipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on driver failure.
+    fn swipe_waypoints(
+        &mut self,
+        waypoints: &[SwipeWaypoint],
+        fallback_duration_ms: u32,
+    ) -> Result<bool, String> {
+        let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) else {
+            return Ok(true);
+        };
+        self.swipe(first.point, last.point, fallback_duration_ms.max(1))?;
+        Ok(false)
+    }
+
+    /// Swipes from `start` to `end` over `duration_ms` with natural touch motion.
+    ///
+    /// Defaults to host-side quadratic Bezier planning dispatched through
+    /// [`Self::swipe_waypoints`], explicitly reporting a limitation when the driver collapses
+    /// intermediate waypoints to a straight 2-point swipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on driver failure.
+    fn swipe_humanized(
+        &mut self,
+        start: Point,
+        end: Point,
+        duration_ms: u32,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedSwipeOutcome, String> {
+        let mut rng = HumanizeRng::from_entropy();
+        let plan = plan_humanized_swipe(start, end, duration_ms, screen, &mut rng);
+        let curved = self.swipe_waypoints(&plan.waypoints, plan.duration_ms)?;
+        let limitation = (!curved && plan.waypoints.len() > 2).then(|| {
+            "driver supports 2-point swipes only; dispatched jittered endpoints and duration without intermediate curved waypoints"
+                .to_string()
+        });
+        Ok(HumanizedSwipeOutcome {
+            start: plan.start,
+            end: plan.end,
+            duration_ms: plan.duration_ms,
+            waypoints: plan.waypoints.len(),
+            curved,
+            limitation,
+        })
+    }
+
+    /// Performs a guarded flick-catch gesture (flick from `start` to `end`, then catch-stop
+    /// momentum inside `screen` bounds).
+    ///
+    /// Defaults to host-side flick + actionable-control screen guard + stationary catch hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on invalid bounds or driver failure.
+    fn swipe_catch(
+        &mut self,
+        start: Point,
+        end: Point,
+        opts: SwipeCatchOpts,
+        screen: Option<ScreenSize>,
+        humanize: bool,
+    ) -> Result<SwipeCatchOutcome, String> {
+        let norm = opts.clamped();
+        let (eff_start, eff_end, eff_dur, waypoints) = if humanize {
+            let mut rng = HumanizeRng::from_entropy();
+            let h = plan_humanized_swipe(start, end, norm.duration_ms, screen, &mut rng);
+            (h.start, h.end, h.duration_ms, Some(h.waypoints))
+        } else {
+            (start, end, norm.duration_ms, None)
+        };
+        let plan = plan_host_swipe_catch(
+            eff_start,
+            eff_end,
+            SwipeCatchOpts {
+                duration_ms: eff_dur,
+                ..norm
+            },
+            screen,
+        )?;
+        if let Some(wps) = waypoints.as_deref() {
+            let _ = self.swipe_waypoints(wps, plan.duration_ms)?;
+        } else {
+            self.swipe(plan.start, plan.end, plan.duration_ms)?;
+        }
+        let flick_done = Instant::now();
+        let read_res = self.read_screen();
+        run_guarded_host_swipe_catch(
+            plan,
+            norm.catch_back_px,
+            flick_done,
+            read_res,
+            |catch_pt, hold_ms| self.swipe(catch_pt, catch_pt, hold_ms),
+        )
+    }
 
     /// Presses a named key or numeric keycode.
     ///
@@ -655,18 +1266,44 @@ fn frames_intersect(a: Frame, b: Frame) -> bool {
     ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
 }
 
-fn is_transient_system_bar_chrome(
-    platform: Platform,
-    el: &InteractElement,
-    target_frame: Option<Frame>,
-) -> bool {
+fn is_android_system_bar_id(id: Option<&str>) -> bool {
+    matches!(
+        id,
+        Some(
+            "android:id/navigationBarBackground"
+                | "android:id/statusBarBackground"
+                | "android:id/captionBarBackground"
+                | "com.android.systemui:id/navigation_bar_frame"
+                | "com.android.systemui:id/status_bar_container"
+        )
+    )
+}
+
+fn is_android_ime_package(app: Option<&str>) -> bool {
+    let Some(pkg) = app.map(trim_js_whitespace).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    contains_ascii_ignore_case(pkg, "inputmethod")
+        || contains_ascii_ignore_case(pkg, "honeyboard")
+        || contains_ascii_ignore_case(pkg, "swiftkey")
+        || contains_ascii_ignore_case(pkg, "gboard")
+        || pkg
+            .rsplit_once('.')
+            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("ime"))
+}
+
+/// Returns `true` when `el` is an Android input-method (soft keyboard) window node.
+#[must_use]
+pub fn is_android_ime_element(platform: Platform, el: &InteractElement) -> bool {
     if platform != Platform::Android {
         return false;
     }
-    matches!(
-        el.id.as_deref(),
-        Some("android:id/navigationBarBackground" | "android:id/statusBarBackground")
-    ) && el.class == "android.view.View"
+    contains_ascii_ignore_case(&el.class, "softinputwindow")
+        || contains_ascii_ignore_case(&el.class, "inputmethod")
+}
+
+fn is_unlabeled_stateless_inert(el: &InteractElement, target_frame: Option<Frame>) -> bool {
+    !el.clickable
         && el
             .text
             .as_deref()
@@ -679,11 +1316,140 @@ fn is_transient_system_bar_chrome(
             .value
             .as_deref()
             .is_none_or(|v| trim_js_whitespace(v).is_empty())
-        && el.checked.is_none()
+        && el.checked != Some(true)
         && el.selected != Some(true)
         && el.focused != Some(true)
         && el.range.is_none()
         && target_frame.is_none_or(|tf| !frames_intersect(el.frame, tf))
+}
+
+fn has_meaningful_app_element(platform: Platform, el: &InteractElement) -> bool {
+    if el.focused == Some(true)
+        || el.clickable
+        || el.checked == Some(true)
+        || el.selected == Some(true)
+        || el.range.is_some()
+    {
+        return true;
+    }
+    if [&el.text, &el.desc, &el.value]
+        .into_iter()
+        .flatten()
+        .any(|s| !trim_js_whitespace(s).is_empty())
+    {
+        return true;
+    }
+    if let Some(id) = el.id.as_deref() {
+        let trimmed = trim_js_whitespace(id);
+        if !trimmed.is_empty() {
+            return platform != Platform::Android || !is_android_system_bar_id(Some(trimmed));
+        }
+    }
+    false
+}
+
+/// Returns `true` when `elements` carries no meaningful app content (empty, system-bar
+/// chrome only, unlabeled non-interactive layout/IME nodes only, or an Android IME-only window).
+#[must_use]
+pub fn is_chrome_or_ime_only_screen(
+    platform: Platform,
+    app: Option<&str>,
+    elements: &[InteractElement],
+) -> bool {
+    if elements.is_empty() {
+        return true;
+    }
+    if platform == Platform::Android && is_android_ime_package(app) {
+        return true;
+    }
+    !elements
+        .iter()
+        .any(|el| has_meaningful_app_element(platform, el))
+}
+
+/// Returns `true` when `el` is an Android status or navigation bar background that carries
+/// no state of its own, so it can appear or disappear between turns without invalidating a
+/// restored snapshot.
+///
+/// State is compared against `Some(true)` rather than tested for `None`, because Android
+/// `uiautomator` emits `checked` and `selected` on every node it dumps and
+/// [`InteractElement::from_structured_node`] keeps both verbatim. A bar background therefore
+/// arrives carrying `Some(false)`, so a `None` test would never match one on a real device.
+fn is_transient_system_bar_chrome(
+    platform: Platform,
+    el: &InteractElement,
+    target_frame: Option<Frame>,
+) -> bool {
+    if platform != Platform::Android || !is_unlabeled_stateless_inert(el, target_frame) {
+        return false;
+    }
+    match el.id.as_deref() {
+        Some(
+            "android:id/navigationBarBackground"
+            | "android:id/statusBarBackground"
+            | "android:id/captionBarBackground",
+        ) => el.class == "android.view.View",
+        Some(
+            "com.android.systemui:id/navigation_bar_frame"
+            | "com.android.systemui:id/status_bar_container",
+        ) => matches!(
+            el.class.as_str(),
+            "android.view.View" | "android.widget.FrameLayout" | "android.view.ViewGroup"
+        ),
+        _ => false,
+    }
+}
+
+fn is_transient_android_chrome_for_continuity(
+    platform: Platform,
+    el: &InteractElement,
+    target_frame: Option<Frame>,
+    screen_size: ScreenSize,
+) -> bool {
+    if is_transient_system_bar_chrome(platform, el, target_frame) {
+        return true;
+    }
+    if platform != Platform::Android || !is_unlabeled_stateless_inert(el, target_frame) {
+        return false;
+    }
+    let has_empty_id = el
+        .id
+        .as_deref()
+        .is_none_or(|id| trim_js_whitespace(id).is_empty());
+    if !has_empty_id {
+        return false;
+    }
+    let [_, y, w, h] = el.frame;
+    let sw = i64::from(screen_size.width);
+    let sh = i64::from(screen_size.height);
+    if sw <= 0 || sh <= 0 || w <= 0 || h <= 0 {
+        return false;
+    }
+    let y64 = i64::from(y);
+    let w64 = i64::from(w);
+    let h64 = i64::from(h);
+    let anchored_top = y64 <= 2;
+    let anchored_bottom = y64 + h64 >= sh - 2;
+
+    if el.class == "android.view.View"
+        && w64 * 10 >= sw * 9
+        && h64 * 8 <= sh
+        && (anchored_top || anchored_bottom)
+    {
+        return true;
+    }
+    if el.disabled == Some(true)
+        && (is_android_ime_element(platform, el)
+            || (matches!(
+                el.class.as_str(),
+                "android.widget.FrameLayout" | "android.view.View" | "unknown"
+            ) && anchored_bottom
+                && w64 * 2 >= sw
+                && h64 < sh))
+    {
+        return true;
+    }
+    false
 }
 
 fn is_snapshot_continuous(
@@ -706,17 +1472,22 @@ fn is_snapshot_continuous(
 
     let target_frame = restored.elements.get(target_idx).map(|el| el.frame);
     let filter_chrome = platform == Platform::Android
-        && !restored
-            .elements
-            .get(target_idx)
-            .is_some_and(|el| is_transient_system_bar_chrome(platform, el, None));
+        && !restored.elements.get(target_idx).is_some_and(|el| {
+            is_transient_android_chrome_for_continuity(platform, el, None, restored_size)
+        });
 
     let mut restored_iter = restored
         .elements
         .iter()
         .enumerate()
         .filter(|(_, el)| {
-            !filter_chrome || !is_transient_system_bar_chrome(platform, el, target_frame)
+            !filter_chrome
+                || !is_transient_android_chrome_for_continuity(
+                    platform,
+                    el,
+                    target_frame,
+                    restored_size,
+                )
         })
         .peekable();
 
@@ -724,10 +1495,15 @@ fn is_snapshot_continuous(
         return false;
     }
 
-    let mut live_iter = live
-        .elements
-        .iter()
-        .filter(|el| !filter_chrome || !is_transient_system_bar_chrome(platform, el, target_frame));
+    let mut live_iter = live.elements.iter().filter(|el| {
+        !filter_chrome
+            || !is_transient_android_chrome_for_continuity(
+                platform,
+                el,
+                target_frame,
+                restored_size,
+            )
+    });
 
     loop {
         match (restored_iter.next(), live_iter.next()) {
@@ -739,7 +1515,7 @@ fn is_snapshot_continuous(
                     || a.class != b.class
                     || (orig_idx == target_idx
                         && !opt_str_eq(a.value.as_deref(), b.value.as_deref()))
-                    || a.checked != b.checked
+                    || a.checked.unwrap_or(false) != b.checked.unwrap_or(false)
                     || a.selected.unwrap_or(false) != b.selected.unwrap_or(false)
                     || a.disabled.unwrap_or(false) != b.disabled.unwrap_or(false)
                     || !same_slider_range(a.range, b.range)
@@ -803,6 +1579,7 @@ pub fn match_elements<'a>(
         SelectorKind::Res => {
             let id_suffix = format!(":id/{want}");
             let slash_suffix = format!("/{want}");
+            let colon_suffix = want.starts_with("id/").then(|| format!(":{want}"));
             elements
                 .iter()
                 .filter(|el| {
@@ -811,10 +1588,33 @@ pub fn match_elements<'a>(
                     };
                     let id = normalize_words(raw_id);
                     !id.is_empty()
-                        && (id == want || id.ends_with(&id_suffix) || id.ends_with(&slash_suffix))
+                        && (id == want
+                            || id.ends_with(&id_suffix)
+                            || id.ends_with(&slash_suffix)
+                            || colon_suffix
+                                .as_deref()
+                                .is_some_and(|suffix| id.ends_with(suffix)))
                 })
                 .collect()
         }
+    }
+}
+
+fn selector_not_found_error(selector: &Selector, count: usize) -> InteractError {
+    if let Some(index) = selector.index {
+        InteractError::NotFound(format!(
+            "selector {}=\"{}\"[{}] matched {} element(s)",
+            selector.kind.as_str(),
+            selector.value,
+            index,
+            count
+        ))
+    } else {
+        InteractError::NotFound(format!(
+            "selector {}=\"{}\" was not found on the screen",
+            selector.kind.as_str(),
+            selector.value
+        ))
     }
 }
 
@@ -1082,31 +1882,39 @@ impl<B: InteractBackend> InteractEngine<B> {
     fn resolve_selector(&mut self, selector: &Selector) -> Result<ResolvedTarget, InteractError> {
         // INVARIANT: declarative selectors never resolve against a cross-turn restored snapshot.
         if self.active_snapshot.is_none() || self.restored_unverified {
-            let _ = self.state_ref()?;
+            let platform = self.backend.platform();
+            let mut live = self.backend.read_screen().map_err(InteractError::Driver)?;
+            let selector_missing = |els: &[InteractElement]| -> Option<usize> {
+                let count = match_elements(els, selector).len();
+                let missing = selector.index.map_or(count == 0, |idx| idx >= count);
+                missing.then_some(count)
+            };
+            if selector_missing(&live.elements).is_some()
+                && is_chrome_or_ime_only_screen(platform, live.app.as_deref(), &live.elements)
+            {
+                if let Ok(retried) = self.backend.read_screen() {
+                    live = retried;
+                }
+            }
+            if let Some(count) = selector_missing(&live.elements) {
+                if is_chrome_or_ime_only_screen(platform, live.app.as_deref(), &live.elements) {
+                    return Err(selector_not_found_error(selector, count));
+                }
+            }
+            let _ = self.adopt_raw_screen(live);
         }
         let screen = self.active_snapshot.as_ref().ok_or_else(|| {
             InteractError::Driver("missing live snapshot during selector resolution".to_string())
         })?;
         let matches = match_elements(&screen.elements, selector);
         let picked = if let Some(index) = selector.index {
-            matches.get(index).copied().ok_or_else(|| {
-                InteractError::NotFound(format!(
-                    "selector {}=\"{}\"[{}] matched {} element(s)",
-                    selector.kind.as_str(),
-                    selector.value,
-                    index,
-                    matches.len()
-                ))
-            })?
+            matches
+                .get(index)
+                .copied()
+                .ok_or_else(|| selector_not_found_error(selector, matches.len()))?
         } else {
             match matches.len() {
-                0 => {
-                    return Err(InteractError::NotFound(format!(
-                        "selector {}=\"{}\" was not found on the screen",
-                        selector.kind.as_str(),
-                        selector.value
-                    )));
-                }
+                0 => return Err(selector_not_found_error(selector, 0)),
                 1 => matches[0],
                 count => {
                     return Err(InteractError::AmbiguousMatch {
@@ -1148,10 +1956,15 @@ impl<B: InteractBackend> InteractEngine<B> {
     /// Returns target resolution errors (including [`InteractError::StaleRef`]) or driver errors.
     pub fn tap(&mut self, target: &Target) -> Result<ResolvedTarget, InteractError> {
         let resolved = self.resolve_target(target)?;
+        let snapshot_seq = self.active_snapshot.as_ref().map(|s| s.seq);
         self.invalidate();
-        self.backend
-            .tap(resolved.point)
-            .map_err(InteractError::Driver)?;
+        if let (Some(ref_id), Some(seq)) = (resolved.r#ref.as_deref(), snapshot_seq) {
+            self.backend.tap_snapshot_ref(ref_id, seq, resolved.point)?;
+        } else {
+            self.backend
+                .tap(resolved.point)
+                .map_err(InteractError::Driver)?;
+        }
         Ok(resolved)
     }
 
@@ -1173,6 +1986,32 @@ impl<B: InteractBackend> InteractEngine<B> {
         Ok(resolved)
     }
 
+    /// Resolves `target`, invalidates the active snapshot, and dispatches a natural jittered tap
+    /// clamped inside the resolved element frame and screen bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns target resolution errors (including [`InteractError::StaleRef`]) or driver errors.
+    pub fn tap_humanized(
+        &mut self,
+        target: &Target,
+    ) -> Result<HumanizedTapDispatch, InteractError> {
+        let mut resolved = self.resolve_target(target)?;
+        let screen = self.active_snapshot.as_ref().and_then(|s| s.size);
+        let frame = resolved.element.as_ref().map(|e| e.frame);
+        self.invalidate();
+        let outcome = self
+            .backend
+            .tap_humanized(resolved.point, frame, screen)
+            .map_err(InteractError::Driver)?;
+        resolved.point = outcome.point;
+        Ok(HumanizedTapDispatch {
+            resolved,
+            hold_ms: outcome.hold_ms,
+            hold_applied: outcome.hold_applied,
+        })
+    }
+
     /// Fills `target` with `text`.
     ///
     /// Validates `text` (non-empty, no NUL bytes, within [`MAX_TEXT_CHARS`]) before resolving
@@ -1191,6 +2030,7 @@ impl<B: InteractBackend> InteractEngine<B> {
     ) -> Result<FillDispatch, InteractError> {
         validate_engine_text(text, "fill")?;
         let resolved = self.resolve_target(target)?;
+        let snapshot_seq = self.active_snapshot.as_ref().map(|s| s.seq);
         self.invalidate();
 
         // INVARIANT: only iOS PickerWheel targets bypass tap and call set_value.
@@ -1206,11 +2046,59 @@ impl<B: InteractBackend> InteractEngine<B> {
             }
         }
 
-        self.backend
-            .tap(resolved.point)
-            .map_err(InteractError::Driver)?;
+        if let (Some(ref_id), Some(seq)) = (resolved.r#ref.as_deref(), snapshot_seq) {
+            self.backend.tap_snapshot_ref(ref_id, seq, resolved.point)?;
+        } else {
+            self.backend
+                .tap(resolved.point)
+                .map_err(InteractError::Driver)?;
+        }
         self.backend
             .type_text(text, clear)
+            .map_err(InteractError::Driver)?;
+        Ok(FillDispatch::TapAndType { resolved })
+    }
+
+    /// Fills `target` with `text` using natural tap jitter/hold and natural typing cadence.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, target resolution (including [`InteractError::StaleRef`]), or driver errors.
+    pub fn fill_humanized(
+        &mut self,
+        target: &Target,
+        text: &str,
+        clear: bool,
+    ) -> Result<FillDispatch, InteractError> {
+        validate_engine_text(text, "fill")?;
+        let mut resolved = self.resolve_target(target)?;
+        let screen = self.active_snapshot.as_ref().and_then(|s| s.size);
+        let frame = resolved.element.as_ref().map(|e| e.frame);
+        self.invalidate();
+
+        // INVARIANT: only iOS PickerWheel targets bypass tap and call set_value.
+        if self.backend.platform() == Platform::Ios {
+            if let Some(el) = &resolved.element {
+                if el.is_picker_wheel() {
+                    let el_frame = el.frame;
+                    self.backend
+                        .set_value(el_frame, text)
+                        .map_err(InteractError::Driver)?;
+                    return Ok(FillDispatch::SetValue {
+                        resolved,
+                        frame: el_frame,
+                    });
+                }
+            }
+        }
+
+        let tap_outcome = self
+            .backend
+            .tap_humanized(resolved.point, frame, screen)
+            .map_err(InteractError::Driver)?;
+        resolved.point = tap_outcome.point;
+        self.backend
+            .type_text_humanized(text, clear)
             .map_err(InteractError::Driver)?;
         Ok(FillDispatch::TapAndType { resolved })
     }
@@ -1238,6 +2126,57 @@ impl<B: InteractBackend> InteractEngine<B> {
             .map_err(InteractError::Driver)
     }
 
+    /// Dispatches a natural curved swipe and invalidates the active snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractError::InvalidTarget`] on invalid coordinates or duration,
+    /// or [`InteractError::Driver`] on driver failure.
+    pub fn swipe_humanized(
+        &mut self,
+        start: Point,
+        end: Point,
+        duration_ms: u32,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedSwipeOutcome, InteractError> {
+        if start.x < 0 || start.y < 0 || end.x < 0 || end.y < 0 || duration_ms == 0 {
+            return Err(InteractError::InvalidTarget(
+                "swipe requires non-negative coordinates and positive durationMs".to_string(),
+            ));
+        }
+        let resolved_screen = screen.or_else(|| self.active_snapshot.as_ref().and_then(|s| s.size));
+        self.invalidate();
+        self.backend
+            .swipe_humanized(start, end, duration_ms, resolved_screen)
+            .map_err(InteractError::Driver)
+    }
+
+    /// Dispatches a guarded flick-catch gesture and invalidates the active snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractError::InvalidTarget`] on invalid coordinates or duration,
+    /// or [`InteractError::Driver`] on driver failure.
+    pub fn swipe_catch(
+        &mut self,
+        start: Point,
+        end: Point,
+        opts: SwipeCatchOpts,
+        screen: Option<ScreenSize>,
+        humanize: bool,
+    ) -> Result<SwipeCatchOutcome, InteractError> {
+        if start.x < 0 || start.y < 0 || end.x < 0 || end.y < 0 || opts.duration_ms == 0 {
+            return Err(InteractError::InvalidTarget(
+                "swipe-catch requires non-negative coordinates and positive durationMs".to_string(),
+            ));
+        }
+        let resolved_screen = screen.or_else(|| self.active_snapshot.as_ref().and_then(|s| s.size));
+        self.invalidate();
+        self.backend
+            .swipe_catch(start, end, opts, resolved_screen, humanize)
+            .map_err(InteractError::Driver)
+    }
+
     /// Types into the currently focused field and invalidates the active snapshot.
     ///
     /// Invokes [`InteractBackend::check_untargeted_type`] before invalidating the active snapshot
@@ -1255,6 +2194,26 @@ impl<B: InteractBackend> InteractEngine<B> {
         self.invalidate();
         self.backend
             .type_text(text, clear)
+            .map_err(InteractError::Driver)
+    }
+
+    /// Types into the currently focused field using natural per-chunk cadence and invalidates
+    /// the active snapshot.
+    ///
+    /// Invokes [`InteractBackend::check_untargeted_type`] before invalidating or sending text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractError::InvalidTarget`] on invalid text or [`InteractError::Driver`]
+    /// if the backend refuses untargeted typing or fails to send text.
+    pub fn type_text_humanized(&mut self, text: &str, clear: bool) -> Result<(), InteractError> {
+        validate_engine_text(text, "type")?;
+        self.backend
+            .check_untargeted_type()
+            .map_err(InteractError::Driver)?;
+        self.invalidate();
+        self.backend
+            .type_text_humanized(text, clear)
             .map_err(InteractError::Driver)
     }
 
@@ -1324,6 +2283,7 @@ impl<B: InteractBackend> InteractEngine<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uiautomator::parse_uiautomator_xml;
 
     #[derive(Debug, PartialEq)]
     enum Call {
@@ -1451,6 +2411,7 @@ mod tests {
             selected: None,
             disabled: None,
             focused: None,
+            clickable: false,
         }
     }
 
@@ -2557,5 +3518,653 @@ mod tests {
         assert_eq!(match_elements(&els, &Selector::text("المفضله")).len(), 1);
         assert_eq!(match_elements(&els, &Selector::text("98.2 FM")).len(), 1);
         assert_eq!(match_elements(&els, &Selector::text("حذف")).len(), 0);
+    }
+
+    /// Android `uiautomator` reports `checked="false"` on every node, so elements built by
+    /// the real parser carry `checked: Some(false)` and never `None`. These fixtures go
+    /// through [`parse_uiautomator_xml`] rather than `sample_el` so the system bar
+    /// tolerance is exercised with the state the Android pipeline actually produces.
+    fn android_elements_from_xml(xml: &str) -> Vec<InteractElement> {
+        parse_uiautomator_xml(xml, ScreenSize::new(1080, 2400))
+            .iter()
+            .map(InteractElement::from_structured_node)
+            .collect()
+    }
+
+    const ANDROID_XML_WITH_BARS: &str = r#"<hierarchy rotation="0">
+  <node index="0" text="" resource-id="android:id/statusBarBackground" class="android.view.View" package="com.android.systemui" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,96]" />
+  <node index="1" text="Save" resource-id="com.example.app:id/save" class="android.widget.Button" package="com.example.app" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[100,500][500,620]" />
+  <node index="2" text="" resource-id="android:id/navigationBarBackground" class="android.view.View" package="com.android.systemui" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,2274][1080,2400]" />
+</hierarchy>"#;
+
+    const ANDROID_XML_WITHOUT_BARS: &str = r#"<hierarchy rotation="0">
+  <node index="0" text="Save" resource-id="com.example.app:id/save" class="android.widget.Button" package="com.example.app" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[100,500][500,620]" />
+</hierarchy>"#;
+
+    #[test]
+    fn treats_parser_reported_unchecked_system_bars_as_transient_chrome() {
+        let els = android_elements_from_xml(ANDROID_XML_WITH_BARS);
+        assert_eq!(els.len(), 3, "the parser keeps both bar backgrounds");
+
+        for el in &els {
+            assert_eq!(
+                el.checked,
+                Some(false),
+                "the Android parser reports checked on every node, including {:?}",
+                el.id
+            );
+        }
+
+        assert!(
+            is_transient_system_bar_chrome(Platform::Android, &els[0], None),
+            "statusBarBackground reported as unchecked is inert chrome"
+        );
+        assert!(
+            is_transient_system_bar_chrome(Platform::Android, &els[2], None),
+            "navigationBarBackground reported as unchecked is inert chrome"
+        );
+        assert!(
+            !is_transient_system_bar_chrome(Platform::Android, &els[1], None),
+            "a real app button is never chrome"
+        );
+    }
+
+    #[test]
+    fn ignores_system_bar_flicker_for_elements_built_by_the_android_parser() {
+        let mut turn1 = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            android_elements_from_xml(ANDROID_XML_WITH_BARS),
+        ));
+        let snap_with_bars = turn1.state().expect("turn1 state");
+
+        let mut turn2 = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            android_elements_from_xml(ANDROID_XML_WITHOUT_BARS),
+        ));
+        turn2.restore_persisted(snap_with_bars.seq, Some(snap_with_bars));
+        let tapped = turn2
+            .tap(&Target::Ref {
+                r#ref: "e1".to_string(),
+                seq: Some(1),
+            })
+            .expect("parsed system bars disappearing must not trigger stale_ref");
+
+        assert_eq!(tapped.point, Point { x: 300, y: 560 });
+        assert_eq!(
+            turn2.backend().calls,
+            vec![Call::ReadScreen, Call::Tap(Point { x: 300, y: 560 })]
+        );
+    }
+
+    #[test]
+    fn tap_routes_snapshot_refs_through_tap_snapshot_ref_hook_and_keeps_coords_on_tap() {
+        struct RefHookBackend {
+            screen: RawScreen,
+            ref_taps: Vec<(String, u64, Point)>,
+            coord_taps: Vec<Point>,
+        }
+
+        impl InteractBackend for RefHookBackend {
+            fn platform(&self) -> Platform {
+                Platform::Android
+            }
+            fn read_screen(&mut self) -> Result<RawScreen, String> {
+                Ok(self.screen.clone())
+            }
+            fn tap(&mut self, point: Point) -> Result<(), String> {
+                self.coord_taps.push(point);
+                Ok(())
+            }
+            fn tap_snapshot_ref(
+                &mut self,
+                ref_id: &str,
+                seq: u64,
+                point: Point,
+            ) -> Result<(), InteractError> {
+                self.ref_taps.push((ref_id.to_string(), seq, point));
+                Ok(())
+            }
+            fn type_text(&mut self, _text: &str, _clear: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_value(&mut self, _frame: Frame, _value: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn swipe(
+                &mut self,
+                _start: Point,
+                _end: Point,
+                _duration_ms: u32,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn key(&mut self, _key: Option<&str>, _key_code: Option<u32>) -> Result<(), String> {
+                Ok(())
+            }
+            fn back(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn home(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn recent(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn open_app(&mut self, _app: &str, _activity: Option<&str>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let backend = RefHookBackend {
+            screen: RawScreen {
+                size: Some(ScreenSize::new(1080, 2400)),
+                app: Some("com.example.app".to_string()),
+                elements: vec![InteractElement {
+                    r#ref: None,
+                    frame: [100, 200, 400, 100],
+                    text: Some("Continue".to_string()),
+                    desc: None,
+                    id: None,
+                    class: "android.widget.Button".to_string(),
+                    value: None,
+                    range: None,
+                    checked: None,
+                    selected: None,
+                    disabled: None,
+                    focused: None,
+                    clickable: true,
+                }],
+                formatted: None,
+            },
+            ref_taps: Vec::new(),
+            coord_taps: Vec::new(),
+        };
+
+        let mut engine = InteractEngine::new(backend);
+        let snap = engine.state().expect("state");
+        engine
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(snap.seq),
+            })
+            .expect("ref tap");
+        engine
+            .tap(&Target::Coords(Point { x: 12, y: 34 }))
+            .expect("coord tap");
+
+        assert_eq!(
+            engine.backend().ref_taps,
+            vec![("e0".to_string(), 1, Point { x: 300, y: 250 })]
+        );
+        assert_eq!(engine.backend().coord_taps, vec![Point { x: 12, y: 34 }]);
+    }
+
+    #[test]
+    fn occluded_by_later_element_detects_sticky_footer_button_over_lower_row() {
+        let mut chapters = sample_el(
+            "",
+            Some("Chapters"),
+            None,
+            "android.view.View",
+            [0, 2227, 1080, 125],
+        );
+        chapters.clickable = true;
+
+        let footer = sample_el(
+            "",
+            None,
+            Some("com.google.android.youtube:id/footer"),
+            "android.view.View",
+            [0, 2114, 1080, 238],
+        );
+
+        let mut summarize = sample_el(
+            "",
+            Some("Summarize the video"),
+            None,
+            "android.view.View",
+            [56, 2149, 968, 144],
+        );
+        summarize.clickable = true;
+
+        let elements = vec![chapters.clone(), footer.clone(), summarize.clone()];
+        let screen = Some((1080.0, 2400.0));
+        let occluders = compute_occluders(&elements, screen);
+        assert_eq!(occluders, vec![Some(2), None, None]);
+        for (idx, expected) in occluders.iter().enumerate() {
+            assert_eq!(occluded_by_later_element(&elements, screen, idx), *expected);
+        }
+
+        let mut summarize_plain = summarize;
+        summarize_plain.clickable = false;
+        let restored = vec![chapters, footer, summarize_plain];
+        assert_eq!(
+            compute_occluders(&restored, screen),
+            vec![Some(2), None, None]
+        );
+        assert_eq!(occluded_by_later_element(&restored, screen, 0), Some(2));
+    }
+
+    #[test]
+    fn occluded_by_later_element_skips_children_inside_parent_card() {
+        let mut card = sample_el(
+            "",
+            Some("Video card"),
+            None,
+            "android.view.ViewGroup",
+            [0, 200, 1080, 400],
+        );
+        card.clickable = true;
+
+        let title = sample_el(
+            "Episode title",
+            None,
+            None,
+            "android.widget.TextView",
+            [40, 350, 1000, 100],
+        );
+
+        let mut play_btn = sample_el(
+            "Play",
+            None,
+            None,
+            "android.widget.Button",
+            [340, 360, 400, 80],
+        );
+        play_btn.clickable = true;
+
+        let elements = vec![card, title, play_btn];
+        let screen = Some((1080.0, 2400.0));
+        assert_eq!(compute_occluders(&elements, screen), vec![None, None, None]);
+        for idx in 0..elements.len() {
+            assert_eq!(occluded_by_later_element(&elements, screen, idx), None);
+        }
+    }
+
+    #[test]
+    fn occluded_by_later_element_skips_identical_bounds_co_located_layers() {
+        let mut button = sample_el("", None, None, "android.widget.Button", [10, 10, 100, 40]);
+        button.clickable = true;
+
+        let label = sample_el(
+            "Filter",
+            None,
+            None,
+            "android.widget.TextView",
+            [10, 10, 100, 40],
+        );
+
+        let mut tol_layer = sample_el(
+            "Filter",
+            None,
+            None,
+            "android.widget.ImageView",
+            [9, 9, 102, 42],
+        );
+        tol_layer.clickable = true;
+
+        let elements = vec![button, label, tol_layer];
+        let screen = Some((1080.0, 2400.0));
+        assert_eq!(compute_occluders(&elements, screen), vec![None, None, None]);
+        for idx in 0..elements.len() {
+            assert_eq!(occluded_by_later_element(&elements, screen, idx), None);
+        }
+    }
+
+    #[test]
+    fn occluded_by_later_element_skips_fullscreen_backdrop_empty_wrappers_and_system_bars() {
+        let mut row = sample_el(
+            "Settings item",
+            None,
+            None,
+            "android.widget.Button",
+            [40, 500, 1000, 120],
+        );
+        row.clickable = true;
+
+        let empty_wrapper = sample_el(
+            "",
+            None,
+            None,
+            "android.widget.FrameLayout",
+            [0, 450, 1080, 300],
+        );
+
+        let mut scrim = sample_el(
+            "",
+            None,
+            Some("com.example.app:id/scrim"),
+            "android.view.View",
+            [0, 0, 1080, 2274],
+        );
+        scrim.clickable = true;
+
+        let mut bottom_tab = sample_el(
+            "Home",
+            None,
+            None,
+            "android.widget.Button",
+            [0, 2240, 1080, 140],
+        );
+        bottom_tab.clickable = true;
+
+        let nav_bar = sample_el(
+            "",
+            None,
+            Some("android:id/navigationBarBackground"),
+            "android.view.View",
+            [0, 2274, 1080, 126],
+        );
+
+        let elements = vec![row, empty_wrapper, scrim, bottom_tab, nav_bar];
+        let screen = Some((1080.0, 2400.0));
+        assert_eq!(
+            compute_occluders(&elements, screen),
+            vec![None, None, None, None, None]
+        );
+        for idx in 0..elements.len() {
+            assert_eq!(occluded_by_later_element(&elements, screen, idx), None);
+        }
+    }
+
+    #[test]
+    fn occluded_by_later_element_handles_invalid_indices_and_zero_area_frames() {
+        let zero_el = sample_el("Empty", None, None, "android.view.View", [0, 2227, 0, 125]);
+        let mut target = sample_el(
+            "Chapters",
+            None,
+            None,
+            "android.view.View",
+            [0, 2227, 1080, 125],
+        );
+        target.clickable = true;
+        let zero_overlay = sample_el(
+            "Collapsed overlay",
+            None,
+            None,
+            "android.widget.Button",
+            [56, 2149, 968, 0],
+        );
+
+        let elements = vec![zero_el, target, zero_overlay];
+        assert_eq!(compute_occluders(&elements, None), vec![None, None, None]);
+        assert_eq!(occluded_by_later_element(&elements, None, 99), None);
+    }
+
+    struct ScriptedReadBackend {
+        platform: Platform,
+        screens: std::collections::VecDeque<RawScreen>,
+        reads: usize,
+        taps: Vec<Point>,
+        typed: Vec<(String, bool)>,
+    }
+
+    impl ScriptedReadBackend {
+        fn new(platform: Platform, screens: Vec<RawScreen>) -> Self {
+            Self {
+                platform,
+                screens: screens.into(),
+                reads: 0,
+                taps: Vec::new(),
+                typed: Vec::new(),
+            }
+        }
+    }
+
+    impl InteractBackend for ScriptedReadBackend {
+        fn platform(&self) -> Platform {
+            self.platform
+        }
+
+        fn read_screen(&mut self) -> Result<RawScreen, String> {
+            self.reads += 1;
+            if self.screens.len() > 1 {
+                Ok(self.screens.pop_front().expect("non-empty queue"))
+            } else {
+                Ok(self.screens.front().expect("at least one screen").clone())
+            }
+        }
+
+        fn tap(&mut self, point: Point) -> Result<(), String> {
+            self.taps.push(point);
+            Ok(())
+        }
+
+        fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String> {
+            self.typed.push((text.to_string(), clear));
+            Ok(())
+        }
+
+        fn set_value(&mut self, _frame: Frame, _value: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn swipe(&mut self, _start: Point, _end: Point, _duration_ms: u32) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn key(&mut self, _key: Option<&str>, _key_code: Option<u32>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn back(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn home(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn recent(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn open_app(&mut self, _app: &str, _activity: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cold_selector_res_retries_once_on_transient_chrome_or_ime_only_screen() {
+        let chrome_only = RawScreen {
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.android.systemui".to_string()),
+            elements: vec![sample_el(
+                "",
+                None,
+                Some("android:id/navigationBarBackground"),
+                "android.view.View",
+                [0, 2274, 1080, 126],
+            )],
+            formatted: None,
+        };
+        let mut search_input = sample_el(
+            "",
+            None,
+            Some("com.google.android.youtube:id/search_edit_text"),
+            "android.widget.EditText",
+            [140, 110, 760, 120],
+        );
+        search_input.focused = Some(true);
+        let settled = RawScreen {
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.google.android.youtube".to_string()),
+            elements: vec![search_input.clone()],
+            formatted: None,
+        };
+
+        let mut engine = InteractEngine::new(ScriptedReadBackend::new(
+            Platform::Android,
+            vec![chrome_only, settled.clone()],
+        ));
+        let dispatch = engine
+            .fill(
+                &Target::Selector(Selector::res(
+                    "com.google.android.youtube:id/search_edit_text",
+                )),
+                "rust async tutorial",
+                false,
+            )
+            .expect("retry on chrome-only cold read must recover");
+        assert!(matches!(dispatch, FillDispatch::TapAndType { .. }));
+        assert_eq!(engine.backend().reads, 2);
+        assert_eq!(engine.backend().taps, vec![Point { x: 520, y: 170 }]);
+        assert_eq!(
+            engine.backend().typed,
+            vec![("rust async tutorial".to_string(), false)]
+        );
+
+        let mut happy_engine =
+            InteractEngine::new(ScriptedReadBackend::new(Platform::Android, vec![settled]));
+        happy_engine
+            .fill(
+                &Target::Selector(Selector::res("id/search_edit_text")),
+                "fast path",
+                false,
+            )
+            .expect("happy path succeeds on first read");
+        assert_eq!(
+            happy_engine.backend().reads,
+            1,
+            "happy path must do zero retries"
+        );
+    }
+
+    #[test]
+    fn cold_selector_res_not_found_on_chrome_only_preserves_restored_focused_snapshot() {
+        let mut search_input = sample_el(
+            "",
+            None,
+            Some("com.google.android.youtube:id/search_edit_text"),
+            "android.widget.EditText",
+            [140, 110, 760, 120],
+        );
+        search_input.focused = Some(true);
+        let mut turn1 =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![search_input]));
+        let saved_snap = turn1.state().expect("turn1 state");
+
+        let ime_only = RawScreen {
+            size: Some(ScreenSize::new(1080, 2400)),
+            app: Some("com.google.android.inputmethod.latin".to_string()),
+            elements: vec![sample_el(
+                "a",
+                None,
+                None,
+                "android.widget.Button",
+                [40, 1800, 90, 120],
+            )],
+            formatted: None,
+        };
+        let mut turn2 = InteractEngine::new(ScriptedReadBackend::new(
+            Platform::Android,
+            vec![ime_only.clone(), ime_only],
+        ));
+        turn2.restore_persisted(saved_snap.seq, Some(saved_snap.clone()));
+
+        let err = turn2
+            .fill(
+                &Target::Selector(Selector::res(
+                    "com.google.android.youtube:id/search_edit_text",
+                )),
+                "rust async tutorial",
+                false,
+            )
+            .expect_err("persistent IME-only screen must return NotFound");
+        assert!(matches!(err, InteractError::NotFound(_)));
+        assert_eq!(turn2.backend().reads, 2);
+        assert_eq!(turn2.seq(), saved_snap.seq);
+        assert_eq!(turn2.active_snapshot(), Some(&saved_snap));
+    }
+
+    #[test]
+    fn continuity_ignores_transient_edge_nav_view_ime_overlay_and_checked_none_vs_false() {
+        let mut search_input = sample_el(
+            "",
+            None,
+            Some("com.google.android.youtube:id/search_edit_text"),
+            "android.widget.EditText",
+            [140, 110, 760, 120],
+        );
+        search_input.focused = Some(true);
+        search_input.checked = None;
+
+        let unlabeled_nav_strip =
+            sample_el("", None, None, "android.view.View", [0, 2274, 1080, 126]);
+        let systemui_nav_frame = sample_el(
+            "",
+            None,
+            Some("com.android.systemui:id/navigation_bar_frame"),
+            "android.widget.FrameLayout",
+            [0, 2274, 1080, 126],
+        );
+
+        let mut turn1 = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![
+                search_input.clone(),
+                unlabeled_nav_strip,
+                systemui_nav_frame,
+            ],
+        ));
+        let saved_snap = turn1.state().expect("turn1 state");
+
+        let mut search_input_adb = search_input.clone();
+        search_input_adb.checked = Some(false);
+        let mut ime_window = sample_el(
+            "",
+            None,
+            None,
+            "android.widget.FrameLayout",
+            [0, 1480, 1080, 920],
+        );
+        ime_window.disabled = Some(true);
+
+        let mut turn2 = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![search_input_adb, ime_window.clone()],
+        ));
+        turn2.restore_persisted(saved_snap.seq, Some(saved_snap.clone()));
+        let tapped = turn2
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(saved_snap.seq),
+            })
+            .expect("transient nav strip, IME overlay, and checked None vs Some(false) must not stale_ref");
+        assert_eq!(tapped.point, Point { x: 520, y: 170 });
+
+        let mut overlapping_ime = ime_window;
+        overlapping_ime.frame = [0, 100, 1080, 2300];
+        let mut turn2_overlap = InteractEngine::new(MockBackend::new(
+            Platform::Android,
+            vec![search_input.clone(), overlapping_ime],
+        ));
+        turn2_overlap.restore_persisted(saved_snap.seq, Some(saved_snap.clone()));
+        assert!(
+            matches!(
+                turn2_overlap.tap(&Target::Ref {
+                    r#ref: "e0".to_string(),
+                    seq: Some(saved_snap.seq),
+                }),
+                Err(InteractError::StaleRef(_))
+            ),
+            "IME overlay intersecting target frame must still trigger StaleRef"
+        );
+
+        let mut toggled_checkbox = search_input;
+        toggled_checkbox.checked = Some(true);
+        let mut turn2_toggled =
+            InteractEngine::new(MockBackend::new(Platform::Android, vec![toggled_checkbox]));
+        turn2_toggled.restore_persisted(saved_snap.seq, Some(saved_snap));
+        assert!(
+            matches!(
+                turn2_toggled.tap(&Target::Ref {
+                    r#ref: "e0".to_string(),
+                    seq: Some(1),
+                }),
+                Err(InteractError::StaleRef(_))
+            ),
+            "real checked None -> Some(true) transition must still trigger StaleRef"
+        );
     }
 }

@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "app": "com.spotify.music",
+  "platform": "android",
+  "sanitized": true,
+  "screens": [
+    {
+      "key": "k9897d24c0b9c01e69767a281adffd471",
+      "app": "com.spotify.music",
+      "title": "",
+      "layout": "[\"com.spotify.music\",[[\"FrameLayout\",5],[\"ImageButton\",1],[\"LinearLayout\",2],[\"ScrollView\",1],[\"TextView\",1],[\"ViewAnimator\",1],[\"ViewGroup\",4]],9]",
+      "controls": [
+        "Close",
+        "Show password",
+        "Next"
+      ]
+    },
+    {
+      "key": "kcb2b3065b46bd5ae469e36bbf38b6a15",
+      "app": "com.spotify.music",
+      "title": "",
+      "layout": "[\"com.spotify.music\",[[\"ComposeView\",1],[\"FrameLayout\",5],[\"ImageView\",1],[\"LinearLayout\",2],[\"ScrollView\",1],[\"TextView\",1],[\"View\",5],[\"ViewGroup\",2]],6]",
+      "controls": []
+    },
+    {
+      "key": "k2310b5bb7fad96f00aac8ba9dc857b8a",
+      "app": "com.spotify.music",
+      "title": "",
+      "layout": "[\"com.spotify.music\",[[\"FrameLayout\",6],[\"LinearLayout\",2],[\"ScrollView\",1],[\"TextView\",1],[\"ViewGroup\",4]],8]",
+      "controls": [
+        "Sign up free",
+        "Log in"
+      ]
+    },
+    {
+      "key": "k330df38d0d1187d28d47a2a1537a5457",
+      "app": "com.spotify.music",
+      "title": "",
+      "layout": "[\"com.spotify.music\",[[\"ComposeView\",1],[\"DrawerLayout\",1],[\"EditText\",1],[\"FrameLayout\",10],[\"ImageView\",2],[\"LinearLayout\",2],[\"RecyclerView\",1],[\"RelativeLayout\",1],[\"View\",4],[\"ViewGroup\",3]],11]",
+      "controls": []
+    },
+    {
+      "key": "kcba5d57784bd03a1e1755be145903a5f",
+      "app": "com.spotify.music",
+      "title": "",
+      "layout": "[\"com.spotify.music\",[[\"Button\",4],[\"ComposeView\",5],[\"DrawerLayout\",1],[\"FrameLayout\",18],[\"ImageButton\",3],[\"ImageView\",1],[\"LinearLayout\",4],[\"ProgressBar\",1],[\"RecyclerView\",2],[\"TextView\",2],[\"View\",32],[\"ViewGroup\",9],[\"lzo1\",3]],29]",
+      "controls": [
+        "Go to profile and settings",
+        "Open camera",
+        "Search for something to listen to",
+        "Add item"
+      ]
+    },
+    {
+      "key": "kbf83fb8d71184b17aa6d2def54e05908",
+      "app": "com.spotify.music",
+      "title": "",
+      "layout": "[\"com.spotify.music\",[[\"FrameLayout\",5],[\"ImageView\",1],[\"LinearLayout\",2],[\"ViewGroup\",3]],5]",
+      "controls": []
+    },
+    {
+      "key": "k0775bdcbfe97f7ea16ac5849a669ebe8",
+      "app": "com.spotify.music",
+      "title": "",
+      "layout": "[\"com.spotify.music\",[[\"Button\",1],[\"FrameLayout\",5],[\"ImageButton\",1],[\"LinearLayout\",2],[\"ScrollView\",1],[\"TextView\",1],[\"View\",1],[\"ViewAnimator\",1],[\"ViewGroup\",5]],12]",
+      "controls": [
+        "Close",
+        "Create account"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "k2310b5bb7fad96f00aac8ba9dc857b8a",
+      "app": "com.spotify.music",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign up free"
+      },
+      "to": "kcb2b3065b46bd5ae469e36bbf38b6a15",
+      "count": 5
+    },
+    {
+      "from": "kcb2b3065b46bd5ae469e36bbf38b6a15",
+      "app": "com.spotify.music",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Back"
+      },
+      "to": "k2310b5bb7fad96f00aac8ba9dc857b8a",
+      "count": 3
+    },
+    {
+      "from": "k9897d24c0b9c01e69767a281adffd471",
+      "app": "com.spotify.music",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "kcb2b3065b46bd5ae469e36bbf38b6a15",
+      "count": 3
+    },
+    {
+      "from": "kcb2b3065b46bd5ae469e36bbf38b6a15",
+      "app": "com.spotify.music",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Continue"
+      },
+      "to": "k9897d24c0b9c01e69767a281adffd471",
+      "count": 3
+    },
+    {
+      "from": "kcba5d57784bd03a1e1755be145903a5f",
+      "app": "com.spotify.music",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "What do you want to listen to?"
+      },
+      "to": "k330df38d0d1187d28d47a2a1537a5457",
+      "count": 1
+    },
+    {
+      "from": "k9897d24c0b9c01e69767a281adffd471",
+      "app": "com.spotify.music",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Prefer not to say"
+      },
+      "to": "k0775bdcbfe97f7ea16ac5849a669ebe8",
+      "count": 1
+    },
+    {
+      "from": "k0775bdcbfe97f7ea16ac5849a669ebe8",
+      "app": "com.spotify.music",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Create account"
+      },
+      "to": "kbf83fb8d71184b17aa6d2def54e05908",
+      "count": 1
+    },
+    {
+      "from": "kcb2b3065b46bd5ae469e36bbf38b6a15",
+      "app": "com.spotify.music",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "continue_button"
+      },
+      "to": "k9897d24c0b9c01e69767a281adffd471",
+      "count": 1
+    }
+  ]
+}

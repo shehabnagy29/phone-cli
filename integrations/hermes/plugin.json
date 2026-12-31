@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "phone-cli",
-  "version": "0.1.0",
+  "version": "0.7.5",
   "description": "Control real iPhones (iOS 27+ with no Xcode) and Android phones locally over stdio MCP using phone mcp, or add --cloud for Lusor Cloud Phones.",
   "author": {
     "name": "Lusor",

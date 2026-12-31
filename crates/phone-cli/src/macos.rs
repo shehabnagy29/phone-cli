@@ -1363,6 +1363,7 @@ pub fn parse_snapshot_response(value: &Value) -> Result<RawScreen, CliError> {
             selected: selected.then_some(true),
             disabled: (!enabled).then_some(true),
             focused: focused.then_some(true),
+            clickable: false,
         });
     }
 

@@ -20,7 +20,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
@@ -28,19 +28,22 @@ use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use lusor_drivers::adb::{
-    android_permission_prompt_type_error, classify_android_form_factor,
-    is_android_permission_prompt, parse_current_display_size, parse_foreground_activity,
-    parse_foreground_package, parse_pm_path_installed, parse_pm_uninstall_succeeded,
-    validate_open_url, validate_package_name, validate_text, AdbConnection, AdbDevice,
-    AdbDeviceState, DeviceOs, FormFactor, ANDROID_DISPLAY_SIZE_COMMAND, ANDROID_FOREGROUND_COMMAND,
-    MAX_INPUT_TEXT_CHARS,
+    android_media_session_dispatch_cmd, android_permission_prompt_type_error,
+    classify_android_form_factor, clipboard_unsupported_reason, encode_adb_text_args,
+    is_android_permission_prompt, media_session_dispatch_failed, parse_current_display_size,
+    parse_foreground_activity, parse_foreground_package, parse_pm_path_installed,
+    parse_pm_uninstall_succeeded, validate_android_text, validate_open_url, validate_package_name,
+    AdbConnection, AdbDevice, AdbDeviceState, DeviceOs, FormFactor, ANDROID_DISPLAY_SIZE_COMMAND,
+    ANDROID_FOREGROUND_COMMAND, ASCII_CLIPBOARD_PASTE_MIN_CHARS,
 };
-use lusor_drivers::interact::{InteractElement, RawScreen};
-use lusor_drivers::uiautomator::{parse_uiautomator_hierarchy, ScreenSize};
-use lusor_format::{format_elements, FormatOptions};
+use lusor_drivers::interact::RawScreen;
+use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
 use nusb::descriptors::TransferType;
-use nusb::transfer::{Buffer, Bulk, Direction as UsbDirection, In, Out};
-use nusb::{Device as UsbDevice, Endpoint, Interface as UsbInterface, MaybeFuture};
+use nusb::transfer::{Buffer, Bulk, Direction as UsbDirection, In, Out, TransferError};
+use nusb::{
+    Device as UsbDevice, Endpoint, ErrorKind as UsbErrorKind, Interface as UsbInterface,
+    MaybeFuture,
+};
 use rsa::pkcs1::{DecodeRsaPrivateKey, LineEnding};
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use rsa::rand_core::{CryptoRng, Error as RandError, RngCore};
@@ -144,8 +147,18 @@ const SPAKE2_N_COMPRESSED: [u8; 32] = [
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(15);
+const USB_HANDSHAKE_RETRY_SETTLE: Duration = Duration::from_millis(75);
+const USB_DROP_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+/// Short bounded timeout for passive USB Direct ADB readiness probes during `phone devices`.
+pub const USB_READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const FORM_FACTOR_PROBE_CMD: &str = r#"echo "ch=$(getprop ro.build.characteristics)"; echo "mf=$(getprop ro.product.manufacturer)"; echo "md=$(getprop ro.product.model)"; pm list features 2>/dev/null"#;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+const KEYCODE_ENTER: u32 = 66;
+const KEYCODE_V: u32 = 50;
+const KEYCODE_CTRL_LEFT: u32 = 113;
+const KEYCODE_PASTE: u32 = 279;
+const ANDROID_KEYCOMBINATION_MIN_SDK: u32 = 33;
+const INPUT_TEXT_CHUNK_PACING: Duration = Duration::from_millis(50);
 
 /// Environment variable forcing serverless Direct ADB mode (`1`, `true`, `yes`).
 pub const DIRECT_ADB_ENV: &str = "PHONE_CLI_DIRECT_ADB";
@@ -698,6 +711,17 @@ impl AdbKeyPair {
         })
     }
 
+    /// Loads `~/.android/adbkey` if it already exists without creating or modifying files.
+    #[must_use]
+    pub fn load_existing_default() -> Option<Self> {
+        let path = Self::default_path().ok()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Self::load_from_path(&path).ok()
+    }
+
     /// Loads `~/.android/adbkey`, generating it on first use.
     ///
     /// # Errors
@@ -843,19 +867,13 @@ impl AdbKeyPair {
         Ok(der_tlv(0x30, &cert_body))
     }
 
-    /// Builds a TLS 1.3-only `rustls::ClientConfig` for Wireless Debugging SPAKE2 pairing,
-    /// where the 6-digit pairing code and TLS exporter authenticate the peer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DirectAdbError::Tls`] if TLS configuration fails.
-    pub fn tls_client_config_for_pairing(&self) -> Result<Arc<ClientConfig>, DirectAdbError> {
+    fn tls_client_config_with_verifier(
+        &self,
+        provider: Arc<CryptoProvider>,
+        verifier: Arc<dyn ServerCertVerifier>,
+    ) -> Result<Arc<ClientConfig>, DirectAdbError> {
         let cert_der = CertificateDer::from(self.self_signed_x509_der()?);
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.private_key_pkcs8_der()?));
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier = Arc::new(AcceptAnyAdbServerCert {
-            provider: Arc::clone(&provider),
-        });
         let cfg = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])
             .map_err(|err| DirectAdbError::Tls(format!("TLS 1.3 config failed: {err}")))?
@@ -866,8 +884,37 @@ impl AdbKeyPair {
         Ok(Arc::new(cfg))
     }
 
+    /// Builds a TLS 1.3-only `rustls::ClientConfig` for Wireless Debugging SPAKE2 pairing,
+    /// where the 6-digit pairing code and TLS exporter authenticate the peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectAdbError::Tls`] if TLS configuration fails.
+    pub fn tls_client_config_for_pairing(&self) -> Result<Arc<ClientConfig>, DirectAdbError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = Arc::new(AcceptAnyAdbServerCert {
+            provider: Arc::clone(&provider),
+        });
+        self.tls_client_config_with_verifier(provider, verifier)
+    }
+
+    /// Builds a TLS 1.3-only `rustls::ClientConfig` for paired Wireless Debugging (`STLS`)
+    /// connections, presenting this key's client certificate and accepting Android `adbd`'s
+    /// ephemeral per-connection self-signed server certificate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectAdbError::Tls`] if TLS configuration fails.
+    pub fn tls_client_config_for_wireless(&self) -> Result<Arc<ClientConfig>, DirectAdbError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = Arc::new(AcceptAnyAdbServerCert {
+            provider: Arc::clone(&provider),
+        });
+        self.tls_client_config_with_verifier(provider, verifier)
+    }
+
     /// Builds a TLS 1.3-only `rustls::ClientConfig` that pins the remote device certificate to
-    /// `expected_sha256` (recorded during Wireless Debugging pairing).
+    /// an explicit `expected_sha256` fingerprint.
     ///
     /// # Errors
     ///
@@ -876,81 +923,233 @@ impl AdbKeyPair {
         &self,
         expected_sha256: [u8; 32],
     ) -> Result<Arc<ClientConfig>, DirectAdbError> {
-        let cert_der = CertificateDer::from(self.self_signed_x509_der()?);
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.private_key_pkcs8_der()?));
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(PinnedAdbServerCertVerifier {
             provider: Arc::clone(&provider),
             expected_sha256,
         });
-        let cfg = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&TLS13])
-            .map_err(|err| DirectAdbError::Tls(format!("TLS 1.3 config failed: {err}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(vec![cert_der], key_der)
-            .map_err(|err| DirectAdbError::Tls(format!("client cert setup failed: {err}")))?;
-        Ok(Arc::new(cfg))
+        self.tls_client_config_with_verifier(provider, verifier)
     }
 }
 
-fn verify_private_key_path(path: &Path) -> Result<(), DirectAdbError> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
-        DirectAdbError::Key(format!(
-            "failed to inspect adbkey at {}: {err}",
-            path.display()
-        ))
-    })?;
+/// One permission or file-type issue found while probing `~/.android` and `~/.android/adbkey`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbKeyStorageIssue {
+    /// Target being inspected (`"dir"` for `~/.android` or `"key"` for `~/.android/adbkey`).
+    pub target: &'static str,
+    /// Filesystem path that failed validation.
+    pub path: PathBuf,
+    /// Observed Unix permission bits (`0o777` mask), when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_mode: Option<u32>,
+    /// Expected Unix permission bits (`0o700` for directory, `0o600` for key), when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_mode: Option<u32>,
+    /// Human-readable problem description including current and expected modes when applicable.
+    pub detail: String,
+    /// Optional shell `chmod` command that fixes the permission issue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_command: Option<String>,
+    /// Human-readable remediation instruction when no single `chmod` command suffices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<String>,
+}
+
+impl AdbKeyStorageIssue {
+    fn to_error_message(&self) -> String {
+        if let Some(cmd) = &self.fix_command {
+            format!("{}; run `{cmd}`", self.detail)
+        } else if let Some(hint) = &self.fix_hint {
+            format!("{}; {hint}", self.detail)
+        } else {
+            self.detail.clone()
+        }
+    }
+}
+
+fn format_shell_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~'))
+    {
+        raw
+    } else {
+        single_quote_sh(&raw)
+    }
+}
+
+fn inspect_adb_key_dir(parent: &Path, require_exists: bool) -> Option<AdbKeyStorageIssue> {
+    let pmeta = match fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
+        Err(err) if !require_exists && err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            return Some(AdbKeyStorageIssue {
+                target: "dir",
+                path: parent.to_path_buf(),
+                actual_mode: None,
+                expected_mode: Some(0o700),
+                detail: format!(
+                    "failed to inspect adbkey parent directory {}: {err}",
+                    parent.display()
+                ),
+                fix_command: None,
+                fix_hint: Some(format!(
+                    "ensure {} is a readable owner-only directory (0700)",
+                    format_shell_path(parent)
+                )),
+            });
+        }
+    };
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Some(AdbKeyStorageIssue {
+            target: "dir",
+            path: parent.to_path_buf(),
+            actual_mode: None,
+            expected_mode: Some(0o700),
+            detail: format!(
+                "adbkey parent directory {} must be a real directory, not a symlink (expected 0700)",
+                parent.display()
+            ),
+            fix_command: None,
+            fix_hint: Some(format!(
+                "replace {} with a real owner-only directory (`chmod 700 {}`)",
+                format_shell_path(parent),
+                format_shell_path(parent)
+            )),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pmode = pmeta.permissions().mode() & 0o777;
+        if pmode & 0o077 != 0 {
+            let cmd = format!("chmod 700 {}", format_shell_path(parent));
+            return Some(AdbKeyStorageIssue {
+                target: "dir",
+                path: parent.to_path_buf(),
+                actual_mode: Some(pmode),
+                expected_mode: Some(0o700),
+                detail: format!(
+                    "adbkey parent directory {} has overly permissive permissions {:04o} (expected 0700)",
+                    parent.display(),
+                    pmode
+                ),
+                fix_command: Some(cmd),
+                fix_hint: None,
+            });
+        }
+    }
+    None
+}
+
+fn inspect_adb_key_file(path: &Path, require_exists: bool) -> Option<AdbKeyStorageIssue> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if !require_exists && err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            return Some(AdbKeyStorageIssue {
+                target: "key",
+                path: path.to_path_buf(),
+                actual_mode: None,
+                expected_mode: Some(0o600),
+                detail: format!("failed to inspect adbkey at {}: {err}", path.display()),
+                fix_command: None,
+                fix_hint: Some(format!(
+                    "ensure {} is a readable owner-only regular file (0600)",
+                    format_shell_path(path)
+                )),
+            });
+        }
+    };
     if meta.file_type().is_symlink() {
-        return Err(DirectAdbError::Key(format!(
-            "refusing to load adbkey symlink at {}; replace with a regular owner-only file (chmod 600)",
-            path.display()
-        )));
+        return Some(AdbKeyStorageIssue {
+            target: "key",
+            path: path.to_path_buf(),
+            actual_mode: None,
+            expected_mode: Some(0o600),
+            detail: format!(
+                "refusing to load adbkey symlink at {} (expected regular 0600 file)",
+                path.display()
+            ),
+            fix_command: None,
+            fix_hint: Some(format!(
+                "replace {} with a regular owner-only file (`chmod 600 {}`)",
+                format_shell_path(path),
+                format_shell_path(path)
+            )),
+        });
     }
     if !meta.file_type().is_file() {
-        return Err(DirectAdbError::Key(format!(
-            "adbkey at {} is not a regular file",
-            path.display()
-        )));
+        return Some(AdbKeyStorageIssue {
+            target: "key",
+            path: path.to_path_buf(),
+            actual_mode: None,
+            expected_mode: Some(0o600),
+            detail: format!(
+                "adbkey at {} is not a regular file (expected 0600 file)",
+                path.display()
+            ),
+            fix_command: None,
+            fix_hint: Some(format!(
+                "replace {} with a regular owner-only file (`chmod 600 {}`)",
+                format_shell_path(path),
+                format_shell_path(path)
+            )),
+        });
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
-            return Err(DirectAdbError::Key(format!(
-                "adbkey at {} has overly permissive permissions {:04o}; run `chmod 600 {}`",
-                path.display(),
-                mode,
-                path.display()
-            )));
+            let cmd = format!("chmod 600 {}", format_shell_path(path));
+            return Some(AdbKeyStorageIssue {
+                target: "key",
+                path: path.to_path_buf(),
+                actual_mode: Some(mode),
+                expected_mode: Some(0o600),
+                detail: format!(
+                    "adbkey at {} has overly permissive permissions {:04o} (expected 0600)",
+                    path.display(),
+                    mode
+                ),
+                fix_command: Some(cmd),
+                fix_hint: None,
+            });
         }
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let pmeta = fs::symlink_metadata(parent).map_err(|err| {
-            DirectAdbError::Key(format!(
-                "failed to inspect adbkey parent directory {}: {err}",
-                parent.display()
-            ))
-        })?;
-        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-            return Err(DirectAdbError::Key(format!(
-                "adbkey parent directory {} must be a real directory, not a symlink",
-                parent.display()
-            )));
+    None
+}
+
+/// Read-only probe of Direct ADB key storage (`~/.android` expected `0700`, `~/.android/adbkey`
+/// expected `0600`, no symlinks).
+///
+/// Missing paths are treated as clean because Direct ADB creates them with owner-only permissions
+/// on first use. Never creates or modifies files or directories.
+#[must_use]
+pub fn probe_adb_key_storage(key_path: &Path) -> Vec<AdbKeyStorageIssue> {
+    let mut issues = Vec::new();
+    if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(issue) = inspect_adb_key_dir(parent, false) {
+            issues.push(issue);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let pmode = pmeta.permissions().mode() & 0o777;
-            if pmode & 0o077 != 0 {
-                return Err(DirectAdbError::Key(format!(
-                    "adbkey parent directory {} has overly permissive permissions {:04o}; run `chmod 700 {}`",
-                    parent.display(),
-                    pmode,
-                    parent.display()
-                )));
-            }
+    }
+    if let Some(issue) = inspect_adb_key_file(key_path, false) {
+        issues.push(issue);
+    }
+    issues
+}
+
+fn verify_private_key_path(path: &Path) -> Result<(), DirectAdbError> {
+    if let Some(issue) = inspect_adb_key_file(path, true) {
+        return Err(DirectAdbError::Key(issue.to_error_message()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(issue) = inspect_adb_key_dir(parent, true) {
+            return Err(DirectAdbError::Key(issue.to_error_message()));
         }
     }
     Ok(())
@@ -2088,20 +2287,37 @@ pub trait AdbPacketTransport: Send {
     /// Returns [`DirectAdbError`] on EOF, framing, checksum, USB, TCP, or TLS failure.
     fn recv_packet(&mut self, verify_checksum: bool) -> Result<AdbPacket, DirectAdbError>;
 
-    /// Returns the transport category (`Usb`, `Tcp`, `WirelessTls`, `Mock`).
-    fn transport_kind(&self) -> DirectAdbTransportKind;
-
-    /// Upgrades the underlying transport to TLS 1.3 after `STLS` negotiation, pinning the peer
-    /// certificate to `expected_cert_sha256`.
+    /// Reads one ADB packet from the underlying transport with an explicit timeout override.
+    ///
+    /// Transports that do not support per-call timeout overrides fall back to
+    /// [`Self::recv_packet`].
     ///
     /// # Errors
     ///
-    /// Returns [`DirectAdbError::Tls`] if the transport does not support TLS, no pin was provided,
-    /// or the TLS handshake / certificate pin check fails.
+    /// Returns [`DirectAdbError`] on timeout, EOF, framing, checksum, USB, TCP, or TLS failure.
+    fn recv_packet_with_timeout(
+        &mut self,
+        verify_checksum: bool,
+        _timeout: Duration,
+    ) -> Result<AdbPacket, DirectAdbError> {
+        self.recv_packet(verify_checksum)
+    }
+
+    /// Returns the transport category (`Usb`, `Tcp`, `WirelessTls`, `Mock`).
+    fn transport_kind(&self) -> DirectAdbTransportKind;
+
+    /// Upgrades the underlying transport to TLS 1.3 after `STLS` negotiation according to
+    /// `tls_cert_policy`, presenting the paired ADB client certificate when TLS is allowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectAdbError::Tls`] if the transport does not support TLS, `tls_cert_policy`
+    /// is [`TlsServerCertPolicy::Refuse`], or the TLS handshake / explicit certificate pin check
+    /// fails.
     fn upgrade_to_tls(
         &mut self,
         _key: &AdbKeyPair,
-        _expected_cert_sha256: Option<[u8; 32]>,
+        _tls_cert_policy: TlsServerCertPolicy,
     ) -> Result<(), DirectAdbError> {
         Err(DirectAdbError::Tls(
             "TLS upgrade is only supported on TCP ADB transports".to_string(),
@@ -2136,6 +2352,26 @@ pub struct DirectUsbAdbDevice {
     pub max_packet_size: usize,
 }
 
+/// Result of a non-intrusive passive USB Direct ADB readiness probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectUsbReadiness {
+    /// Verified ADB state (`Device`, `Unauthorized`, `NoPermissions`, or `Other("detected")`).
+    pub state: AdbDeviceState,
+    /// Optional `CNXN` banner metadata when the device replied with `CNXN`.
+    pub banner: Option<AdbBannerInfo>,
+}
+
+impl DirectUsbReadiness {
+    /// Fallback state when a USB ADB interface is detected but readiness could not be confirmed.
+    #[must_use]
+    pub fn detected() -> Self {
+        Self {
+            state: AdbDeviceState::Other("detected".to_string()),
+            banner: None,
+        }
+    }
+}
+
 impl DirectUsbAdbDevice {
     /// Converts this discovered USB descriptor into an [`AdbDevice`] summary.
     ///
@@ -2143,18 +2379,62 @@ impl DirectUsbAdbDevice {
     /// `detected` rather than `device` until an ADB handshake succeeds.
     #[must_use]
     pub fn to_adb_device(&self) -> AdbDevice {
+        self.to_adb_device_with_state(AdbDeviceState::Other("detected".to_string()), None)
+    }
+
+    /// Converts this discovered USB descriptor into an [`AdbDevice`] with an explicit
+    /// verified [`AdbDeviceState`] and optional `CNXN` banner metadata.
+    #[must_use]
+    pub fn to_adb_device_with_state(
+        &self,
+        state: AdbDeviceState,
+        banner: Option<&AdbBannerInfo>,
+    ) -> AdbDevice {
+        let model = banner
+            .and_then(|b| b.model.clone())
+            .or_else(|| self.product.clone());
+        let product = banner
+            .and_then(|b| b.product.clone())
+            .or_else(|| self.product.clone());
+        let device = banner.and_then(|b| b.device.clone());
         AdbDevice {
             serial: self.serial.clone(),
-            state: AdbDeviceState::Other("detected".to_string()),
+            state,
             connection: AdbConnection::Usb,
-            model: self.product.clone(),
-            product: self.product.clone(),
-            device: None,
+            model,
+            product,
+            device,
             transport_id: None,
             form_factor: Some(FormFactor::Phone),
             device_os: Some(DeviceOs::Android),
         }
     }
+}
+
+fn has_adb_usb_interface(info: &nusb::DeviceInfo) -> bool {
+    info.interfaces().any(|intf| {
+        intf.class() == ADB_USB_CLASS
+            && intf.subclass() == ADB_USB_SUBCLASS
+            && intf.protocol() == ADB_USB_PROTOCOL
+    })
+}
+
+fn usb_device_serial(info: &nusb::DeviceInfo) -> String {
+    info.serial_number()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                format!(
+                    "usb-{:04x}-{:04x}-{}-{}",
+                    info.vendor_id(),
+                    info.product_id(),
+                    info.bus_id(),
+                    info.device_address()
+                )
+            },
+            ToString::to_string,
+        )
 }
 
 /// Enumerates connected USB Android devices exposing the ADB interface (`0xFF/0x42/0x01`).
@@ -2168,26 +2448,10 @@ pub fn list_usb_devices() -> Result<Vec<DirectUsbAdbDevice>, DirectAdbError> {
         .map_err(|err| DirectAdbError::Usb(format!("USB enumeration failed: {err}")))?;
     let mut found = Vec::new();
     for info in devices {
-        let has_adb_intf = info.interfaces().any(|intf| {
-            intf.class() == ADB_USB_CLASS
-                && intf.subclass() == ADB_USB_SUBCLASS
-                && intf.protocol() == ADB_USB_PROTOCOL
-        });
-        if !has_adb_intf {
+        if !has_adb_usb_interface(&info) {
             continue;
         }
-        let fallback_serial = format!(
-            "usb-{:04x}-{:04x}-{}-{}",
-            info.vendor_id(),
-            info.product_id(),
-            info.bus_id(),
-            info.device_address()
-        );
-        let serial = info
-            .serial_number()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or(fallback_serial, ToString::to_string);
+        let serial = usb_device_serial(&info);
 
         let (interface_number, bulk_in, bulk_out, max_packet_size) =
             if let Ok(opened) = info.open().wait() {
@@ -2262,13 +2526,44 @@ fn find_adb_usb_endpoints(device: &UsbDevice) -> Option<(u8, u8, u8, usize)> {
 
 /// Pure-Rust `nusb` USB bulk transport for ADB packets.
 pub struct UsbAdbTransport {
-    _device: UsbDevice,
-    _interface: UsbInterface,
+    // INVARIANT: drop bulk endpoints before releasing the USB interface and device handle.
     ep_in: Endpoint<Bulk, In>,
     ep_out: Endpoint<Bulk, Out>,
+    _interface: UsbInterface,
+    _device: UsbDevice,
     in_buf: VecDeque<u8>,
     timeout: Duration,
     serial: String,
+}
+
+impl Drop for UsbAdbTransport {
+    fn drop(&mut self) {
+        if self.ep_in.pending() > 0 {
+            self.ep_in.cancel_all();
+            while self.ep_in.pending() > 0
+                && self
+                    .ep_in
+                    .wait_next_complete(USB_DROP_DRAIN_TIMEOUT)
+                    .is_some()
+            {}
+        }
+        if self.ep_out.pending() > 0 {
+            self.ep_out.cancel_all();
+            while self.ep_out.pending() > 0
+                && self
+                    .ep_out
+                    .wait_next_complete(USB_DROP_DRAIN_TIMEOUT)
+                    .is_some()
+            {}
+        }
+    }
+}
+
+pub(crate) enum UsbProbeOpenOutcome {
+    Opened(Box<dyn AdbPacketTransport>),
+    Busy,
+    PermissionDenied,
+    Unavailable,
 }
 
 impl fmt::Debug for UsbAdbTransport {
@@ -2294,30 +2589,10 @@ impl UsbAdbTransport {
 
         let mut matching = Vec::new();
         for info in devices {
-            let has_adb = info.interfaces().any(|i| {
-                i.class() == ADB_USB_CLASS
-                    && i.subclass() == ADB_USB_SUBCLASS
-                    && i.protocol() == ADB_USB_PROTOCOL
-            });
-            if !has_adb {
+            if !has_adb_usb_interface(&info) {
                 continue;
             }
-            let dev_serial = info
-                .serial_number()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(
-                    || {
-                        format!(
-                            "usb-{:04x}-{:04x}-{}-{}",
-                            info.vendor_id(),
-                            info.product_id(),
-                            info.bus_id(),
-                            info.device_address()
-                        )
-                    },
-                    ToString::to_string,
-                );
+            let dev_serial = usb_device_serial(&info);
             if serial.is_none() || serial == Some(dev_serial.as_str()) {
                 matching.push((dev_serial, info));
             }
@@ -2358,22 +2633,79 @@ impl UsbAdbTransport {
                 ))
             })?;
 
-        let ep_in = interface.endpoint::<Bulk, In>(bulk_in).map_err(|err| {
+        let mut ep_in = interface.endpoint::<Bulk, In>(bulk_in).map_err(|err| {
             DirectAdbError::Usb(format!("failed to open bulk IN 0x{bulk_in:02x}: {err}"))
         })?;
-        let ep_out = interface.endpoint::<Bulk, Out>(bulk_out).map_err(|err| {
+        let mut ep_out = interface.endpoint::<Bulk, Out>(bulk_out).map_err(|err| {
             DirectAdbError::Usb(format!("failed to open bulk OUT 0x{bulk_out:02x}: {err}"))
         })?;
 
+        // INVARIANT: clear endpoint halt to resynchronize host/device USB data toggles before CNXN.
+        let _ = ep_in.clear_halt().wait();
+        let _ = ep_out.clear_halt().wait();
+
         Ok(Self {
-            _device: device,
-            _interface: interface,
             ep_in,
             ep_out,
+            _interface: interface,
+            _device: device,
             in_buf: VecDeque::new(),
             timeout,
             serial: resolved_serial,
         })
+    }
+
+    fn open_for_probe(serial: &str, timeout: Duration) -> UsbProbeOpenOutcome {
+        let Ok(devices) = nusb::list_devices().wait() else {
+            return UsbProbeOpenOutcome::Unavailable;
+        };
+        let Some((resolved_serial, info)) = devices
+            .into_iter()
+            .filter(has_adb_usb_interface)
+            .map(|info| (usb_device_serial(&info), info))
+            .find(|(dev_serial, _)| dev_serial == serial)
+        else {
+            return UsbProbeOpenOutcome::Unavailable;
+        };
+
+        let device = match info.open().wait() {
+            Ok(device) => device,
+            Err(err) if err.kind() == UsbErrorKind::PermissionDenied => {
+                return UsbProbeOpenOutcome::PermissionDenied;
+            }
+            Err(err) if err.kind() == UsbErrorKind::Busy => return UsbProbeOpenOutcome::Busy,
+            Err(_) => return UsbProbeOpenOutcome::Unavailable,
+        };
+        let Some((intf_num, bulk_in, bulk_out, _mps)) = find_adb_usb_endpoints(&device) else {
+            return UsbProbeOpenOutcome::Unavailable;
+        };
+        let interface = match device.claim_interface(intf_num).wait() {
+            Ok(interface) => interface,
+            Err(err) if err.kind() == UsbErrorKind::Busy => return UsbProbeOpenOutcome::Busy,
+            Err(err) if err.kind() == UsbErrorKind::PermissionDenied => {
+                return UsbProbeOpenOutcome::PermissionDenied;
+            }
+            Err(_) => return UsbProbeOpenOutcome::Unavailable,
+        };
+        let (Ok(mut ep_in), Ok(mut ep_out)) = (
+            interface.endpoint::<Bulk, In>(bulk_in),
+            interface.endpoint::<Bulk, Out>(bulk_out),
+        ) else {
+            return UsbProbeOpenOutcome::Unavailable;
+        };
+
+        let _ = ep_in.clear_halt().wait();
+        let _ = ep_out.clear_halt().wait();
+
+        UsbProbeOpenOutcome::Opened(Box::new(Self {
+            ep_in,
+            ep_out,
+            _interface: interface,
+            _device: device,
+            in_buf: VecDeque::new(),
+            timeout,
+            serial: resolved_serial,
+        }))
     }
 
     /// Returns the resolved USB serial number.
@@ -2384,21 +2716,40 @@ impl UsbAdbTransport {
 
     fn write_bulk_with_zlp(&mut self, bytes: &[u8]) -> Result<(), DirectAdbError> {
         let mps = self.ep_out.max_packet_size().max(64);
-        self.ep_out
+        if let Err(err) = self
+            .ep_out
             .transfer_blocking(Buffer::from(bytes.to_vec()), self.timeout)
             .into_result()
-            .map_err(|err| DirectAdbError::Usb(format!("USB bulk OUT failed: {err}")))?;
+        {
+            if matches!(err, TransferError::Stall | TransferError::Fault) {
+                let _ = self.ep_out.clear_halt().wait();
+            }
+            return Err(DirectAdbError::Usb(format!("USB bulk OUT failed: {err}")));
+        }
         if !bytes.is_empty() && bytes.len().is_multiple_of(mps) {
-            self.ep_out
+            if let Err(err) = self
+                .ep_out
                 .transfer_blocking(Buffer::from(Vec::<u8>::new()), self.timeout)
                 .into_result()
-                .map_err(|err| DirectAdbError::Usb(format!("USB bulk ZLP OUT failed: {err}")))?;
+            {
+                if matches!(err, TransferError::Stall | TransferError::Fault) {
+                    let _ = self.ep_out.clear_halt().wait();
+                }
+                return Err(DirectAdbError::Usb(format!(
+                    "USB bulk ZLP OUT failed: {err}"
+                )));
+            }
         }
         Ok(())
     }
 
-    fn read_exact_usb(&mut self, dest: &mut [u8]) -> Result<(), DirectAdbError> {
+    fn read_exact_usb_with_timeout(
+        &mut self,
+        dest: &mut [u8],
+        timeout: Duration,
+    ) -> Result<(), DirectAdbError> {
         let mps = self.ep_in.max_packet_size().max(64);
+        let deadline = Instant::now() + timeout;
         let mut filled = 0usize;
         while filled < dest.len() {
             if let Some(b) = self.in_buf.pop_front() {
@@ -2406,14 +2757,31 @@ impl UsbAdbTransport {
                 filled += 1;
                 continue;
             }
-            let remaining = dest.len() - filled;
-            let chunk = round_up_to_multiple(remaining.clamp(mps, 16 * 1024), mps);
-            let completion = self
-                .ep_in
-                .transfer_blocking(Buffer::new(chunk), self.timeout);
-            let buf = completion
-                .into_result()
-                .map_err(|err| DirectAdbError::Usb(format!("USB bulk IN failed: {err}")))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DirectAdbError::Timeout(format!(
+                    "USB bulk IN timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            let remaining_bytes = dest.len() - filled;
+            let chunk = round_up_to_multiple(remaining_bytes.clamp(mps, 16 * 1024), mps);
+            let completion = self.ep_in.transfer_blocking(Buffer::new(chunk), remaining);
+            let buf = match completion.into_result() {
+                Ok(buf) => buf,
+                Err(err) => {
+                    if matches!(err, TransferError::Cancelled) && Instant::now() >= deadline {
+                        return Err(DirectAdbError::Timeout(format!(
+                            "USB bulk IN timed out after {}ms",
+                            timeout.as_millis()
+                        )));
+                    }
+                    if matches!(err, TransferError::Stall | TransferError::Fault) {
+                        let _ = self.ep_in.clear_halt().wait();
+                    }
+                    return Err(DirectAdbError::Usb(format!("USB bulk IN failed: {err}")));
+                }
+            };
             if buf.is_empty() {
                 continue;
             }
@@ -2426,6 +2794,165 @@ impl UsbAdbTransport {
         }
         Ok(())
     }
+}
+
+/// Returns `true` when `err` is a transient USB bulk transfer fault or stall.
+#[must_use]
+pub(crate) fn is_transient_usb_transfer_error(err: &DirectAdbError) -> bool {
+    let DirectAdbError::Usb(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("access denied")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("disconnected")
+        || lower.contains("no such device")
+        || lower.contains("enodev")
+        || lower.contains("invalid or unsupported argument")
+        || lower.contains("no valid adb bulk")
+    {
+        return false;
+    }
+    lower.contains("hardware fault")
+        || lower.contains("protocol violation")
+        || lower.contains("fault")
+        || lower.contains("stall")
+        || lower.contains("cancelled")
+        || lower.contains("eproto")
+        || lower.contains("epipe")
+        || lower.contains("eio")
+}
+
+/// Returns `true` when `err` is a transient USB open/handshake error that may recover after
+/// a brief settle and endpoint data-toggle reset across back-to-back non-daemon CLI calls.
+#[must_use]
+pub(crate) fn is_transient_usb_handshake_error(err: &DirectAdbError) -> bool {
+    if is_transient_usb_transfer_error(err) {
+        return true;
+    }
+    let DirectAdbError::Usb(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("busy") || lower.contains("ebusy")
+}
+
+/// Performs a passive, non-intrusive ADB readiness probe (`CNXN` + signature-only `AUTH`).
+///
+/// Never sends `AUTH(RSAPUBLICKEY)` so unauthorized phones are never prompted during
+/// `phone devices` enumeration.
+pub(crate) fn probe_readiness_over_transport(
+    transport: &mut dyn AdbPacketTransport,
+    key: Option<&AdbKeyPair>,
+) -> Result<DirectUsbReadiness, DirectAdbError> {
+    let host_banner = "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,apex,abb";
+    transport.send_packet(&AdbPacket::cnxn(
+        A_VERSION_SKIP_CHECKSUM,
+        DEFAULT_ADB_MAXDATA,
+        host_banner,
+    ))?;
+
+    let mut sent_signature = false;
+    for _ in 0..8 {
+        let pkt = transport.recv_packet(false)?;
+        match pkt.command {
+            A_CNXN => {
+                let banner = AdbBannerInfo::parse(&pkt.data);
+                return Ok(DirectUsbReadiness {
+                    state: AdbDeviceState::Device,
+                    banner: Some(banner),
+                });
+            }
+            A_AUTH => {
+                if pkt.arg0 != ADB_AUTH_TOKEN {
+                    return Ok(DirectUsbReadiness::detected());
+                }
+                if sent_signature {
+                    return Ok(DirectUsbReadiness {
+                        state: AdbDeviceState::Unauthorized,
+                        banner: None,
+                    });
+                }
+                let Some(adb_key) = key else {
+                    return Ok(DirectUsbReadiness {
+                        state: AdbDeviceState::Unauthorized,
+                        banner: None,
+                    });
+                };
+                let sig = adb_key.sign_auth_token(&pkt.data)?;
+                transport.send_packet(&AdbPacket::auth_signature(sig))?;
+                sent_signature = true;
+            }
+            A_CLSE => {}
+            _ => return Ok(DirectUsbReadiness::detected()),
+        }
+    }
+    Ok(DirectUsbReadiness::detected())
+}
+
+pub(crate) fn probe_usb_readiness_with_opener<F>(
+    key: Option<&AdbKeyPair>,
+    retry_settle: Duration,
+    mut open_probe: F,
+) -> DirectUsbReadiness
+where
+    F: FnMut() -> UsbProbeOpenOutcome,
+{
+    match open_probe() {
+        UsbProbeOpenOutcome::Opened(mut transport) => {
+            match probe_readiness_over_transport(transport.as_mut(), key) {
+                Ok(readiness) => readiness,
+                Err(err) if is_transient_usb_transfer_error(&err) => {
+                    drop(transport);
+                    if !retry_settle.is_zero() {
+                        std::thread::sleep(retry_settle);
+                    }
+                    match open_probe() {
+                        UsbProbeOpenOutcome::Opened(mut retry_transport) => {
+                            probe_readiness_over_transport(retry_transport.as_mut(), key)
+                                .unwrap_or_else(|_| DirectUsbReadiness::detected())
+                        }
+                        UsbProbeOpenOutcome::PermissionDenied => DirectUsbReadiness {
+                            state: AdbDeviceState::NoPermissions,
+                            banner: None,
+                        },
+                        UsbProbeOpenOutcome::Busy | UsbProbeOpenOutcome::Unavailable => {
+                            DirectUsbReadiness::detected()
+                        }
+                    }
+                }
+                Err(_) => DirectUsbReadiness::detected(),
+            }
+        }
+        UsbProbeOpenOutcome::PermissionDenied => DirectUsbReadiness {
+            state: AdbDeviceState::NoPermissions,
+            banner: None,
+        },
+        UsbProbeOpenOutcome::Busy | UsbProbeOpenOutcome::Unavailable => {
+            DirectUsbReadiness::detected()
+        }
+    }
+}
+
+/// Probes USB Direct ADB authorization readiness using a short bounded timeout without sending
+/// `AUTH(RSAPUBLICKEY)` or disrupting an already-claimed interface.
+#[must_use]
+pub fn probe_usb_readiness(serial: &str, key: Option<&AdbKeyPair>) -> DirectUsbReadiness {
+    probe_usb_readiness_with_timeout(serial, key, USB_READINESS_PROBE_TIMEOUT)
+}
+
+/// Probes USB Direct ADB authorization readiness with an explicit I/O timeout.
+#[must_use]
+pub fn probe_usb_readiness_with_timeout(
+    serial: &str,
+    key: Option<&AdbKeyPair>,
+    timeout: Duration,
+) -> DirectUsbReadiness {
+    probe_usb_readiness_with_opener(key, USB_HANDSHAKE_RETRY_SETTLE, || {
+        UsbAdbTransport::open_for_probe(serial, timeout)
+    })
 }
 
 const fn round_up_to_multiple(value: usize, multiple: usize) -> usize {
@@ -2451,12 +2978,35 @@ impl AdbPacketTransport for UsbAdbTransport {
     }
 
     fn recv_packet(&mut self, verify_checksum: bool) -> Result<AdbPacket, DirectAdbError> {
+        self.recv_packet_with_timeout(verify_checksum, self.timeout)
+    }
+
+    fn recv_packet_with_timeout(
+        &mut self,
+        verify_checksum: bool,
+        timeout: Duration,
+    ) -> Result<AdbPacket, DirectAdbError> {
+        let deadline = Instant::now() + timeout;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(DirectAdbError::Timeout(format!(
+                "USB ADB read timed out after {}ms",
+                timeout.as_millis()
+            )));
+        }
         let mut hdr_buf = [0u8; ADB_HEADER_LEN];
-        self.read_exact_usb(&mut hdr_buf)?;
+        self.read_exact_usb_with_timeout(&mut hdr_buf, remaining)?;
         let hdr = AdbPacketHeader::decode(&hdr_buf)?;
         let mut data = vec![0u8; hdr.data_length as usize];
         if !data.is_empty() {
-            self.read_exact_usb(&mut data)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DirectAdbError::Timeout(format!(
+                    "USB ADB read timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            self.read_exact_usb_with_timeout(&mut data, remaining)?;
         }
         if verify_checksum {
             let actual = adb_payload_checksum(&data);
@@ -2520,6 +3070,41 @@ impl TcpOrTlsStream {
             )),
         }
     }
+
+    fn read_timeout(&self) -> Option<Duration> {
+        match self {
+            Self::Plain(sock) => sock.read_timeout().ok().flatten(),
+            Self::Tls(tls) => tls.get_ref().read_timeout().ok().flatten(),
+            Self::Transitioning => None,
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) {
+        match self {
+            Self::Plain(sock) => {
+                let _ = sock.set_read_timeout(timeout);
+            }
+            Self::Tls(tls) => {
+                let _ = tls.get_ref().set_read_timeout(timeout);
+            }
+            Self::Transitioning => {}
+        }
+    }
+}
+
+fn map_tcp_read_timeout(err: DirectAdbError, timeout: Duration) -> DirectAdbError {
+    if let DirectAdbError::Io(ref io_err) = err {
+        if matches!(
+            io_err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
+            return DirectAdbError::Timeout(format!(
+                "TCP ADB read timed out after {}ms",
+                timeout.as_millis()
+            ));
+        }
+    }
+    err
 }
 
 /// TCP and Wireless ADB TLS 1.3 (`STLS`) packet transport.
@@ -2597,6 +3182,61 @@ impl AdbPacketTransport for TcpAdbTransport {
         })
     }
 
+    fn recv_packet_with_timeout(
+        &mut self,
+        verify_checksum: bool,
+        timeout: Duration,
+    ) -> Result<AdbPacket, DirectAdbError> {
+        let prev_timeout = self.stream.read_timeout();
+        let deadline = Instant::now() + timeout;
+        let res = (|| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DirectAdbError::Timeout(format!(
+                    "TCP ADB read timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            self.stream.set_read_timeout(Some(remaining));
+            let mut hdr_buf = [0u8; ADB_HEADER_LEN];
+            self.stream
+                .read_exact_bytes(&mut hdr_buf)
+                .map_err(|err| map_tcp_read_timeout(err, timeout))?;
+            let hdr = AdbPacketHeader::decode(&hdr_buf)?;
+            let mut data = vec![0u8; hdr.data_length as usize];
+            if !data.is_empty() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(DirectAdbError::Timeout(format!(
+                        "TCP ADB read timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                self.stream.set_read_timeout(Some(remaining));
+                self.stream
+                    .read_exact_bytes(&mut data)
+                    .map_err(|err| map_tcp_read_timeout(err, timeout))?;
+            }
+            if verify_checksum {
+                let actual = adb_payload_checksum(&data);
+                if actual != hdr.data_crc32 {
+                    return Err(DirectAdbError::Protocol(format!(
+                        "TCP ADB checksum mismatch: got 0x{actual:08x}, expected 0x{:08x}",
+                        hdr.data_crc32
+                    )));
+                }
+            }
+            Ok(AdbPacket {
+                command: hdr.command,
+                arg0: hdr.arg0,
+                arg1: hdr.arg1,
+                data,
+            })
+        })();
+        self.stream.set_read_timeout(prev_timeout);
+        res
+    }
+
     fn transport_kind(&self) -> DirectAdbTransportKind {
         match self.stream {
             TcpOrTlsStream::Plain(_) | TcpOrTlsStream::Transitioning => DirectAdbTransportKind::Tcp,
@@ -2607,13 +3247,14 @@ impl AdbPacketTransport for TcpAdbTransport {
     fn upgrade_to_tls(
         &mut self,
         key: &AdbKeyPair,
-        expected_cert_sha256: Option<[u8; 32]>,
+        tls_cert_policy: TlsServerCertPolicy,
     ) -> Result<(), DirectAdbError> {
-        let Some(pin) = expected_cert_sha256 else {
-            return Err(DirectAdbError::Tls(
-                "refusing unpinned Wireless Debugging TLS connection; pair with `phone android pair` first"
-                    .to_string(),
-            ));
+        let tls_cfg = match tls_cert_policy {
+            TlsServerCertPolicy::Refuse => {
+                return Err(DirectAdbError::Tls(UNCONFIGURED_STLS_REFUSAL.to_string()));
+            }
+            TlsServerCertPolicy::PairedEphemeral => key.tls_client_config_for_wireless()?,
+            TlsServerCertPolicy::Pinned(pin) => key.tls_client_config_pinned(pin)?,
         };
         let plain = match std::mem::replace(&mut self.stream, TcpOrTlsStream::Transitioning) {
             TcpOrTlsStream::Plain(sock) => sock,
@@ -2627,7 +3268,6 @@ impl AdbPacketTransport for TcpAdbTransport {
                 ));
             }
         };
-        let tls_cfg = key.tls_client_config_pinned(pin)?;
         let server_name = ServerName::try_from("adb".to_string())
             .map_err(|err| DirectAdbError::Tls(format!("invalid TLS server name: {err}")))?;
         let conn = ClientConnection::new(tls_cfg, server_name)
@@ -2694,6 +3334,12 @@ impl AdbBannerInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedSdkLevel {
+    Unprobed,
+    Probed(Option<u32>),
+}
+
 /// Authenticated serverless Direct ADB session over USB bulk, TCP, or Wireless TLS 1.3.
 pub struct DirectAdbSession {
     transport: Box<dyn AdbPacketTransport>,
@@ -2702,6 +3348,7 @@ pub struct DirectAdbSession {
     maxdata: usize,
     banner: AdbBannerInfo,
     next_local_id: u32,
+    sdk_level: CachedSdkLevel,
 }
 
 impl fmt::Debug for DirectAdbSession {
@@ -2715,42 +3362,103 @@ impl fmt::Debug for DirectAdbSession {
     }
 }
 
+const UNCONFIGURED_STLS_REFUSAL: &str =
+    "refusing unconfigured Wireless Debugging TLS upgrade; pair with `phone android pair` first";
+
+/// Policy controlling how `STLS` TLS 1.3 upgrades verify the remote `adbd` server certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsServerCertPolicy {
+    /// Refuse any `STLS` TLS upgrade (default for USB, mock, and legacy plaintext TCP sessions).
+    #[default]
+    Refuse,
+    /// Accept Android `adbd`'s ephemeral per-connection TLS 1.3 server certificate after the host
+    /// has been verified in the paired known-devices store, while authenticating the client with
+    /// its paired ADB key certificate.
+    PairedEphemeral,
+    /// Pin the peer's TLS 1.3 leaf certificate to an explicit SHA-256 fingerprint.
+    Pinned([u8; 32]),
+}
+
 /// Handshake TLS policy for [`DirectAdbSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HandshakePolicy {
     /// Require `STLS` TLS 1.3 upgrade before accepting `CNXN` or `AUTH`.
     pub require_tls: bool,
-    /// Expected SHA-256 fingerprint of the peer's TLS leaf certificate.
-    pub expected_cert_sha256: Option<[u8; 32]>,
+    /// Policy governing `STLS` TLS 1.3 server certificate handling.
+    pub tls_cert_policy: TlsServerCertPolicy,
+}
+
+fn parse_env_tls_pin(raw: Option<&std::ffi::OsStr>) -> Result<Option<[u8; 32]>, DirectAdbError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let env_pin = raw.to_str().ok_or_else(|| {
+        DirectAdbError::InvalidInput(format!(
+            "{ADB_TLS_PIN_SHA256_ENV} must be valid UTF-8 64-hex-character SHA-256 fingerprint"
+        ))
+    })?;
+    if env_pin.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_sha256_hex(env_pin).map(Some)
 }
 
 impl DirectAdbSession {
     /// Connects to a USB-attached Android device via pure-Rust `nusb` bulk transfers and runs
-    /// the ADB `CNXN`/`AUTH` handshake.
+    /// the ADB `CNXN`/`AUTH` handshake, performing one bounded retry on transient USB faults.
     ///
     /// # Errors
     ///
     /// Returns [`DirectAdbError`] on USB, auth, or protocol failure.
     pub fn connect_usb(serial: Option<&str>, key: &AdbKeyPair) -> Result<Self, DirectAdbError> {
-        let usb = UsbAdbTransport::open(serial, DEFAULT_IO_TIMEOUT)?;
-        let resolved_serial = usb.serial().to_string();
-        Self::handshake(Box::new(usb), resolved_serial, key)
+        Self::connect_usb_with_retry(serial, key, USB_HANDSHAKE_RETRY_SETTLE, |target| {
+            let usb = UsbAdbTransport::open(target, DEFAULT_IO_TIMEOUT)?;
+            let resolved_serial = usb.serial().to_string();
+            Ok((
+                Box::new(usb) as Box<dyn AdbPacketTransport>,
+                resolved_serial,
+            ))
+        })
+    }
+
+    pub(crate) fn connect_usb_with_retry<F>(
+        serial: Option<&str>,
+        key: &AdbKeyPair,
+        retry_settle: Duration,
+        mut open_transport: F,
+    ) -> Result<Self, DirectAdbError>
+    where
+        F: FnMut(Option<&str>) -> Result<(Box<dyn AdbPacketTransport>, String), DirectAdbError>,
+    {
+        let first = open_transport(serial).and_then(|(transport, resolved_serial)| {
+            Self::handshake(transport, resolved_serial, key)
+        });
+        match first {
+            Ok(session) => Ok(session),
+            Err(err) if is_transient_usb_handshake_error(&err) => {
+                if !retry_settle.is_zero() {
+                    std::thread::sleep(retry_settle);
+                }
+                let (transport, resolved_serial) = open_transport(serial)?;
+                Self::handshake(transport, resolved_serial, key)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Connects to an Android device over Wireless Debugging (`STLS` -> TLS 1.3), requiring TLS
-    /// and verifying the remote certificate against the pinned SHA-256 fingerprint from
-    /// `PHONE_CLI_ADB_TLS_PIN_SHA256` or the user-owned known-devices store.
+    /// and verifying either an explicit SHA-256 pin from `PHONE_CLI_ADB_TLS_PIN_SHA256` or that
+    /// the host is paired in the user-owned known-devices store (accepting `adbd`'s ephemeral
+    /// per-connection TLS 1.3 server certificate).
     ///
     /// # Errors
     ///
-    /// Returns [`DirectAdbError`] on missing/mismatched certificate pin, plaintext downgrade,
-    /// TCP, TLS 1.3, auth, or protocol failure.
+    /// Returns [`DirectAdbError`] on unpaired host, mismatched explicit certificate pin,
+    /// plaintext downgrade, TCP, TLS 1.3, auth, or protocol failure.
     pub fn connect_wireless(host_port: &str, key: &AdbKeyPair) -> Result<Self, DirectAdbError> {
-        if let Ok(env_pin) = std::env::var(ADB_TLS_PIN_SHA256_ENV) {
-            if !env_pin.trim().is_empty() {
-                let pin = parse_sha256_hex(&env_pin)?;
-                return Self::connect_wireless_pinned(host_port, key, pin);
-            }
+        let env_pin = std::env::var_os(ADB_TLS_PIN_SHA256_ENV);
+        if let Some(pin) = parse_env_tls_pin(env_pin.as_deref())? {
+            return Self::connect_wireless_pinned(host_port, key, pin);
         }
         let store_path = default_known_devices_path(key)?;
         Self::connect_wireless_with_known_devices(host_port, key, &store_path)
@@ -2758,22 +3466,35 @@ impl DirectAdbSession {
 
     /// Connects over Wireless Debugging (`STLS` -> TLS 1.3) using an explicit known-devices file.
     ///
+    /// Verifies the host is recorded as paired in `known_devices_path`, enforces `STLS` TLS 1.3
+    /// with the paired client certificate, and accepts Android `adbd`'s ephemeral per-connection
+    /// TLS 1.3 server certificate.
+    ///
     /// # Errors
     ///
-    /// Returns [`DirectAdbError`] if the host is not pinned, the certificate mismatches, or the
-    /// peer attempts a plaintext downgrade.
+    /// Returns [`DirectAdbError`] if the host is not paired in `known_devices_path`, the peer
+    /// attempts a plaintext downgrade, or TCP/TLS/auth fails.
     pub fn connect_wireless_with_known_devices(
         host_port: &str,
         key: &AdbKeyPair,
         known_devices_path: &Path,
     ) -> Result<Self, DirectAdbError> {
         let host = normalize_wireless_host(host_port)?;
-        let pin = lookup_known_device_pin(known_devices_path, &host)?.ok_or_else(|| {
+        let _ = lookup_known_device_pin(known_devices_path, &host)?.ok_or_else(|| {
             DirectAdbError::Tls(format!(
-                "no pinned Wireless Debugging certificate for {host}; run `phone android pair <host:port> <code>` first"
+                "host {host} is not paired for Wireless Debugging; run `phone android pair <host:port> <code>` first"
             ))
         })?;
-        Self::connect_wireless_pinned(host_port, key, pin)
+        let tcp = TcpAdbTransport::connect(host_port, DEFAULT_CONNECT_TIMEOUT)?;
+        Self::handshake_with_policy(
+            Box::new(tcp),
+            host_port.trim().to_string(),
+            key,
+            HandshakePolicy {
+                require_tls: true,
+                tls_cert_policy: TlsServerCertPolicy::PairedEphemeral,
+            },
+        )
     }
 
     /// Connects over Wireless Debugging (`STLS` -> TLS 1.3) enforcing TLS and pinning the peer's
@@ -2795,7 +3516,7 @@ impl DirectAdbSession {
             key,
             HandshakePolicy {
                 require_tls: true,
-                expected_cert_sha256: Some(expected_cert_sha256),
+                tls_cert_policy: TlsServerCertPolicy::Pinned(expected_cert_sha256),
             },
         )
     }
@@ -2817,15 +3538,16 @@ impl DirectAdbSession {
             key,
             HandshakePolicy {
                 require_tls: false,
-                expected_cert_sha256: None,
+                tls_cert_policy: TlsServerCertPolicy::Refuse,
             },
         )
     }
 
     /// Connects to either a Wireless `host:port` target or a USB serial automatically.
     ///
-    /// Wireless `host:port` targets require TLS 1.3 + certificate pinning unless legacy plaintext
-    /// TCP is explicitly opted in via `PHONE_CLI_ADB_ALLOW_PLAINTEXT_TCP=1`.
+    /// Wireless `host:port` targets require TLS 1.3 (`STLS`) and a paired host entry (or explicit
+    /// `PHONE_CLI_ADB_TLS_PIN_SHA256` pin) unless legacy plaintext TCP is explicitly opted in via
+    /// `PHONE_CLI_ADB_ALLOW_PLAINTEXT_TCP=1`.
     ///
     /// # Errors
     ///
@@ -2901,6 +3623,7 @@ impl DirectAdbSession {
                         maxdata,
                         banner,
                         next_local_id: 1,
+                        sdk_level: CachedSdkLevel::Unprobed,
                     });
                 }
                 A_STLS => {
@@ -2909,8 +3632,11 @@ impl DirectAdbSession {
                             "peer requested duplicate STLS upgrade".to_string(),
                         ));
                     }
+                    if matches!(policy.tls_cert_policy, TlsServerCertPolicy::Refuse) {
+                        return Err(DirectAdbError::Tls(UNCONFIGURED_STLS_REFUSAL.to_string()));
+                    }
                     transport.send_packet(&AdbPacket::stls())?;
-                    transport.upgrade_to_tls(key, policy.expected_cert_sha256)?;
+                    transport.upgrade_to_tls(key, policy.tls_cert_policy)?;
                     upgraded_tls = true;
                 }
                 A_AUTH => {
@@ -3075,6 +3801,52 @@ impl DirectAdbSession {
         let verify = self.verify_incoming_checksum();
         loop {
             let pkt = self.transport.recv_packet(verify)?;
+            match pkt.command {
+                A_WRTE if pkt.arg1 == local_id => {
+                    self.transport
+                        .send_packet(&AdbPacket::okay(local_id, pkt.arg0))?;
+                    return Ok(Some(pkt.data));
+                }
+                A_CLSE if pkt.arg1 == local_id => {
+                    let _ = self
+                        .transport
+                        .send_packet(&AdbPacket::clse(local_id, remote_id));
+                    return Ok(None);
+                }
+                A_OKAY | A_CLSE => {}
+                other => {
+                    return Err(DirectAdbError::Protocol(format!(
+                        "unexpected ADB command 0x{other:08x} on open stream"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Reads one `WRTE` payload chunk from an open raw stream `(local_id, remote_id)` within
+    /// `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectAdbError::Timeout`] if no chunk arrives before `timeout` elapses, or
+    /// [`DirectAdbError`] on protocol or transport failure.
+    pub fn read_raw_stream_chunk_with_timeout(
+        &mut self,
+        local_id: u32,
+        remote_id: u32,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, DirectAdbError> {
+        let verify = self.verify_incoming_checksum();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DirectAdbError::Timeout(format!(
+                    "direct-adb stream read timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            let pkt = self.transport.recv_packet_with_timeout(verify, remaining)?;
             match pkt.command {
                 A_WRTE if pkt.arg1 == local_id => {
                     self.transport
@@ -3344,28 +4116,88 @@ impl DirectAdbSession {
             width: 1080,
             height: 2400,
         });
+        // A failed dump can still exit 0, so remove the last file or `cat` would return an old screen.
         let xml = self.shell(
-            "uiautomator dump /sdcard/window_dump.xml >/dev/null && cat /sdcard/window_dump.xml",
+            "rm -f /sdcard/window_dump.xml; uiautomator dump /sdcard/window_dump.xml && cat /sdcard/window_dump.xml",
         )?;
         let Some(xml_start) = xml.find("<?xml").or_else(|| xml.find("<hierarchy")) else {
-            return Err(DirectAdbError::Protocol(
-                "uiautomator dump did not emit XML hierarchy".to_string(),
-            ));
+            return Err(DirectAdbError::Protocol(format!(
+                "uiautomator dump did not emit XML hierarchy: {}",
+                xml.trim().lines().next().unwrap_or("no output")
+            )));
         };
-        let hierarchy_xml = &xml[xml_start..];
-        let parsed = parse_uiautomator_hierarchy(hierarchy_xml, Some(size));
-        let formatted = format_elements(&parsed.nodes, &FormatOptions::default());
-        let elements = parsed
-            .nodes
-            .iter()
-            .map(InteractElement::from_structured_node)
-            .collect();
-        Ok(RawScreen {
-            size: parsed.screen,
-            app: parsed.package_name,
-            elements,
-            formatted: Some(formatted.elements),
-        })
+        Ok(parse_uiautomator_snapshot(&xml[xml_start..], Some(size)))
+    }
+
+    fn shell_checked(&mut self, command: &str, label: &str) -> Result<String, DirectAdbError> {
+        let out = self.shell(command)?;
+        if has_android_shell_error(&out) {
+            return Err(DirectAdbError::Protocol(format!(
+                "{label} failed: {}",
+                first_diagnostic_line(&out)
+            )));
+        }
+        Ok(out)
+    }
+
+    fn android_sdk_level(&mut self) -> Result<Option<u32>, DirectAdbError> {
+        if let CachedSdkLevel::Probed(cached) = self.sdk_level {
+            return Ok(cached);
+        }
+        let out = self.shell("getprop ro.build.version.sdk")?;
+        let level = parse_android_sdk_level(&out);
+        self.sdk_level = CachedSdkLevel::Probed(level);
+        Ok(level)
+    }
+
+    fn ctrl_combination(&mut self, keycode: u32) -> Result<bool, DirectAdbError> {
+        let out = self.shell(&format!(
+            "input keycombination {KEYCODE_CTRL_LEFT} {keycode}"
+        ))?;
+        let lower = out.to_ascii_lowercase();
+        Ok(!has_android_shell_error(&out)
+            && !lower.contains("unknown command")
+            && !lower.contains("usage:"))
+    }
+
+    fn paste(&mut self) -> Result<(), DirectAdbError> {
+        if let Some(sdk) = self.android_sdk_level()? {
+            if sdk < ANDROID_KEYCOMBINATION_MIN_SDK {
+                return self.keyevent(KEYCODE_PASTE);
+            }
+        }
+        if self.ctrl_combination(KEYCODE_V)? {
+            return Ok(());
+        }
+        self.keyevent(KEYCODE_PASTE)
+    }
+
+    fn type_ascii_chunks(&mut self, line: &str) -> Result<(), DirectAdbError> {
+        let chunks = encode_adb_text_args(line);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if idx > 0 {
+                std::thread::sleep(INPUT_TEXT_CHUNK_PACING);
+            }
+            self.shell_checked(&format!("input text {chunk}"), "shell input text")?;
+        }
+        Ok(())
+    }
+
+    fn set_clipboard_text(&mut self, line: &str) -> Result<(), DirectAdbError> {
+        let quoted = single_quote_sh(line);
+        let out = self.shell(&format!("cmd clipboard set-text {quoted}"))?;
+        if let Some(reason) = clipboard_unsupported_reason(&out, "") {
+            return Err(DirectAdbError::Protocol(format!(
+                "clipboard input is unsupported on this device ({reason}); refusing to paste stale clipboard"
+            )));
+        }
+        if has_android_shell_error(&out) {
+            return Err(DirectAdbError::Protocol(format!(
+                "shell cmd clipboard set-text failed: {}",
+                first_diagnostic_line(&out)
+            )));
+        }
+        Ok(())
     }
 
     /// Taps screen pixel coordinates `(x, y)` via `input tap`.
@@ -3379,7 +4211,7 @@ impl DirectAdbSession {
                 "tap coordinates must be non-negative (got {x}, {y})"
             )));
         }
-        let _ = self.shell(&format!("input tap {x} {y}"))?;
+        self.shell_checked(&format!("input tap {x} {y}"), "shell input tap")?;
         Ok(())
     }
 
@@ -3401,17 +4233,88 @@ impl DirectAdbSession {
                 "swipe coordinates must be non-negative".to_string(),
             ));
         }
-        let _ = self.shell(&format!("input swipe {x1} {y1} {x2} {y2} {duration_ms}"))?;
+        self.shell_checked(
+            &format!("input swipe {x1} {y1} {x2} {y2} {duration_ms}"),
+            "shell input swipe",
+        )?;
         Ok(())
     }
 
-    /// Sends an Android keycode via `input keyevent`.
+    /// Dispatches a continuous curved touch path via `input motionevent DOWN / MOVE* / UP`,
+    /// falling back cleanly to `input swipe` on older Android devices without `motionevent`.
+    ///
+    /// Returns `Ok(true)` when `motionevent` executed, or `Ok(false)` when the device fell
+    /// back to straight 2-point `input swipe`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectAdbError`] on invalid coordinates or shell failure.
+    pub fn swipe_waypoints(
+        &mut self,
+        waypoints: &[lusor_drivers::humanize::SwipeWaypoint],
+        fallback_duration_ms: u32,
+    ) -> Result<bool, DirectAdbError> {
+        let Some(first) = waypoints.first() else {
+            return Ok(true);
+        };
+        let Some(last) = waypoints.last() else {
+            return Ok(true);
+        };
+        let Some(script) = lusor_drivers::humanize::build_android_motionevent_script(waypoints)
+        else {
+            self.swipe(
+                first.point.x,
+                first.point.y,
+                last.point.x,
+                last.point.y,
+                fallback_duration_ms,
+            )?;
+            return Ok(false);
+        };
+        let cmd = wrap_android_motionevent_status_command(&script);
+        let out = self.shell(&cmd)?;
+        match classify_motionevent_shell_output(&out) {
+            MotioneventShellStatus::Succeeded => Ok(true),
+            MotioneventShellStatus::Unsupported => {
+                self.swipe(
+                    first.point.x,
+                    first.point.y,
+                    last.point.x,
+                    last.point.y,
+                    fallback_duration_ms,
+                )?;
+                Ok(false)
+            }
+            MotioneventShellStatus::Failed => Err(DirectAdbError::Protocol(format!(
+                "direct-adb motionevent failed: {}",
+                out.lines().next().unwrap_or("unknown error")
+            ))),
+        }
+    }
+
+    fn try_media_session_dispatch(&mut self, cmd: &str) -> Result<bool, DirectAdbError> {
+        let out = self.shell(&format!("cmd media_session dispatch {cmd}; echo __RC=$?"))?;
+        let rc_ok = out
+            .lines()
+            .rev()
+            .find_map(|line| line.trim().strip_prefix("__RC="))
+            == Some("0");
+        Ok(rc_ok && !media_session_dispatch_failed(&out, ""))
+    }
+
+    /// Sends an Android keycode, preferring `cmd media_session dispatch` for media
+    /// transport keys with automatic fallback to `input keyevent`.
     ///
     /// # Errors
     ///
     /// Returns [`DirectAdbError`] on shell failure.
     pub fn keyevent(&mut self, keycode: u32) -> Result<(), DirectAdbError> {
-        let _ = self.shell(&format!("input keyevent {keycode}"))?;
+        if let Some(cmd) = android_media_session_dispatch_cmd(keycode) {
+            if self.try_media_session_dispatch(cmd)? {
+                return Ok(());
+            }
+        }
+        self.shell_checked(&format!("input keyevent {keycode}"), "shell input keyevent")?;
         Ok(())
     }
 
@@ -3425,17 +4328,48 @@ impl DirectAdbSession {
         Ok(())
     }
 
-    /// Types text into the currently focused Android field via `input text`.
+    /// Types text into the currently focused Android field.
+    ///
+    /// Short ASCII lines use paced `input text` chunks of at most
+    /// [`lusor_drivers::adb::MAX_INPUT_TEXT_CHARS`] characters encoded via [`encode_adb_text_args`]. ASCII lines of at least
+    /// [`ASCII_CLIPBOARD_PASTE_MIN_CHARS`] characters prefer `cmd clipboard set-text` plus paste,
+    /// falling back to paced `input text` chunks when clipboard paste is unsupported or fails
+    /// (except on transport or timeout errors). Non-ASCII lines require `cmd clipboard set-text`
+    /// plus paste and return an error without pasting stale clipboard contents when unsupported.
     ///
     /// # Errors
     ///
-    /// Returns [`DirectAdbError`] if text validation or shell fails.
+    /// Returns [`DirectAdbError`] if text validation or shell execution fails.
     pub fn text(&mut self, text: &str) -> Result<(), DirectAdbError> {
-        validate_text(text).map_err(|err| DirectAdbError::InvalidInput(err.to_string()))?;
-        let chars: Vec<char> = text.chars().collect();
-        for piece in chars.chunks(MAX_INPUT_TEXT_CHARS) {
-            let escaped = escape_android_input_text(&piece.iter().collect::<String>());
-            let _ = self.shell(&format!("input text {}", single_quote_sh(&escaped)))?;
+        validate_android_text(text).map_err(|err| DirectAdbError::InvalidInput(err.to_string()))?;
+
+        for (idx, line) in text.split('\n').enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if idx > 0 {
+                self.keyevent(KEYCODE_ENTER)?;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            if line.is_ascii() {
+                if line.len() >= ASCII_CLIPBOARD_PASTE_MIN_CHARS {
+                    match self.set_clipboard_text(line) {
+                        Ok(()) => match self.paste() {
+                            Ok(()) => continue,
+                            Err(err) if is_direct_adb_transport_or_timeout(&err) => {
+                                return Err(err);
+                            }
+                            Err(_) => {}
+                        },
+                        Err(err) if is_direct_adb_transport_or_timeout(&err) => return Err(err),
+                        Err(_) => {}
+                    }
+                }
+                self.type_ascii_chunks(line)?;
+            } else {
+                self.set_clipboard_text(line)?;
+                self.paste()?;
+            }
         }
         Ok(())
     }
@@ -3558,6 +4492,36 @@ impl DirectAdbSession {
             out.trim(),
             user_out.trim()
         )))
+    }
+}
+
+/// Wraps an Android `motionevent` shell script in a subshell so inner `exit 42` / `exit $rc`
+/// statements terminate only the subshell and the outer shell always prints `__RC=$?`.
+pub(crate) fn wrap_android_motionevent_status_command(script: &str) -> String {
+    format!("({script}); echo __RC=$?")
+}
+
+/// Classification of the shell output from [`wrap_android_motionevent_status_command`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MotioneventShellStatus {
+    /// `motionevent` completed cleanly (`__RC=0`).
+    Succeeded,
+    /// Device does not support `input motionevent` (`__RC=42`, unknown command, or usage text).
+    Unsupported,
+    /// `motionevent` failed mid-gesture or produced no success status marker.
+    Failed,
+}
+
+/// Classifies captured Direct ADB shell output for a wrapped `motionevent` script.
+pub(crate) fn classify_motionevent_shell_output(out: &str) -> MotioneventShellStatus {
+    let has_rc = |marker: &str| out.lines().any(|line| line.trim() == marker);
+    let lower = out.to_ascii_lowercase();
+    if has_rc("__RC=42") || lower.contains("unknown command") || lower.contains("usage:") {
+        MotioneventShellStatus::Unsupported
+    } else if has_rc("__RC=0") {
+        MotioneventShellStatus::Succeeded
+    } else {
+        MotioneventShellStatus::Failed
     }
 }
 
@@ -3718,16 +4682,56 @@ fn parse_wm_size_output(out: &str) -> Option<ScreenSize> {
     best
 }
 
-fn escape_android_input_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == ' ' {
-            out.push_str("%s");
-        } else {
-            out.push(ch);
+fn has_android_shell_error(output: &str) -> bool {
+    output.contains("monkey aborted")
+        || output
+            .to_ascii_lowercase()
+            .contains("failure calling service")
+        || output
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word.ends_with("Exception") || word == "Error")
+}
+
+fn first_diagnostic_line(output: &str) -> String {
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return "unknown error".to_string();
+    };
+    let is_header =
+        first.starts_with("Exception occurred while executing '") && first.ends_with("':");
+    match lines.next() {
+        Some(reason) if is_header => {
+            let hint = if reason.contains("INJECT_EVENTS") {
+                " The phone is blocking simulated input from adb. On Xiaomi phones, check that \"USB debugging (Security settings)\" is on in Developer options."
+            } else {
+                ""
+            };
+            format!("{first} {reason}{hint}")
         }
+        _ => first.to_string(),
     }
-    out
+}
+
+fn parse_android_sdk_level(stdout: &str) -> Option<u32> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|&sdk| sdk > 0)
+}
+
+const fn is_direct_adb_transport_or_timeout(err: &DirectAdbError) -> bool {
+    matches!(
+        err,
+        DirectAdbError::Io(_)
+            | DirectAdbError::Usb(_)
+            | DirectAdbError::Tls(_)
+            | DirectAdbError::Timeout(_)
+            | DirectAdbError::StreamClosed(_)
+    )
 }
 
 /// Diagnostic readiness snapshot for serverless Direct ADB (`phone doctor`).
@@ -3743,6 +4747,8 @@ pub struct DirectAdbDoctorReport {
     pub key_path: Option<PathBuf>,
     /// Whether an existing `~/.android/adbkey` is already present on disk.
     pub key_present: bool,
+    /// Permission or symlink issues detected in `~/.android` / `~/.android/adbkey`.
+    pub key_storage_issues: Vec<AdbKeyStorageIssue>,
 }
 
 /// Probes serverless Direct ADB readiness without modifying files or opening devices.
@@ -3753,13 +4759,20 @@ pub fn probe_direct_adb_doctor() -> DirectAdbDoctorReport {
         Err(err) => (false, Vec::new(), Some(err.to_string())),
     };
     let key_path = AdbKeyPair::default_path().ok();
-    let key_present = key_path.as_ref().is_some_and(|p| p.is_file());
+    let key_present = key_path
+        .as_deref()
+        .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()));
+    let key_storage_issues = key_path
+        .as_deref()
+        .map(probe_adb_key_storage)
+        .unwrap_or_default();
     DirectAdbDoctorReport {
         usb_available,
         usb_error,
         usb_devices,
         key_path,
         key_present,
+        key_storage_issues,
     }
 }
 
@@ -3995,10 +5008,23 @@ pub(crate) mod test_support {
                 .map_err(|_| DirectAdbError::StreamClosed("mock peer closed".to_string()))
         }
 
-        fn recv_packet(&mut self, _verify_checksum: bool) -> Result<AdbPacket, DirectAdbError> {
-            self.rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| DirectAdbError::Timeout("mock recv timed out".to_string()))
+        fn recv_packet(&mut self, verify_checksum: bool) -> Result<AdbPacket, DirectAdbError> {
+            self.recv_packet_with_timeout(verify_checksum, Duration::from_secs(5))
+        }
+
+        fn recv_packet_with_timeout(
+            &mut self,
+            _verify_checksum: bool,
+            timeout: Duration,
+        ) -> Result<AdbPacket, DirectAdbError> {
+            self.rx.recv_timeout(timeout).map_err(|err| match err {
+                std::sync::mpsc::RecvTimeoutError::Timeout => {
+                    DirectAdbError::Timeout("mock recv timed out".to_string())
+                }
+                std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                    DirectAdbError::StreamClosed("mock peer closed".to_string())
+                }
+            })
         }
 
         fn transport_kind(&self) -> DirectAdbTransportKind {
@@ -4462,18 +5488,23 @@ mod tests {
     #[test]
     fn wireless_adb_stls_tls13_loopback_handshake_and_shell() {
         let client_key = AdbKeyPair::generate_in_memory().expect("client key");
-        let server_key = AdbKeyPair::generate_in_memory().expect("server key");
-        let shared_server_cfg = tls_server_config(&server_key).expect("server tls cfg");
+        let pair_server_key = AdbKeyPair::generate_in_memory().expect("pair server key");
+        let connect_server_key_1 = AdbKeyPair::generate_in_memory().expect("ephemeral key 1");
+        let connect_server_key_2 = AdbKeyPair::generate_in_memory().expect("ephemeral key 2");
+        let pair_server_cfg = tls_server_config(&pair_server_key).expect("pair server tls cfg");
+        let connect_server_cfg_1 =
+            tls_server_config(&connect_server_key_1).expect("connect server tls cfg 1");
+        let connect_server_cfg_2 =
+            tls_server_config(&connect_server_key_2).expect("connect server tls cfg 2");
         let tmp = tempfile::tempdir().expect("tempdir");
         let known_devices_path = tmp.path().join("android").join("known-devices.json");
 
-        // Pair first to pin the server's certificate SHA-256 fingerprint in 0700/0600 storage.
+        // Pair first to record the paired host in 0700/0600 storage.
         let pair_listener = TcpListener::bind("127.0.0.1:0").expect("bind pair");
         let pair_addr = pair_listener.local_addr().unwrap();
-        let cfg_pair = Arc::clone(&shared_server_cfg);
         let pair_srv = thread::spawn(move || {
             let (sock, _) = pair_listener.accept().unwrap();
-            run_pairing_server_once_with_cfg(sock, "482913", "adb-pixel9-guid-01", cfg_pair)
+            run_pairing_server_once_with_cfg(sock, "482913", "adb-pixel9-guid-01", pair_server_cfg)
                 .expect("server pairing")
         });
         let pair_res = pair_wireless_with_known_devices(
@@ -4498,41 +5529,119 @@ mod tests {
             assert_eq!(mode, 0o600, "known-devices file must be 0600");
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().unwrap();
-        let srv = thread::spawn(move || {
-            let (sock, _) = listener.accept().unwrap();
-            run_stls_server_once_with_cfg(
-                sock,
-                shared_server_cfg,
+        // Real Android adbd generates a fresh ephemeral self-signed X.509 certificate for every
+        // Wireless Debugging connect handshake; verify two consecutive rotating server certs.
+        for (cfg, model_banner, reply) in [
+            (
+                connect_server_cfg_1,
                 "device::ro.product.model=Pixel_9_Pro;features=shell_v2",
                 "Pixel 9 Pro\n",
+            ),
+            (
+                connect_server_cfg_2,
+                "device::ro.product.model=Pixel_9_Pro;features=shell_v2",
+                "Pixel 9 Pro\n",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                let (sock, _) = listener.accept().unwrap();
+                run_stls_server_once_with_cfg(sock, cfg, model_banner, reply).expect("stls server")
+            });
+
+            let mut session = DirectAdbSession::connect_wireless_with_known_devices(
+                &addr.to_string(),
+                &client_key,
+                &known_devices_path,
             )
-            .expect("stls server")
-        });
+            .expect("stls connect with rotating ephemeral adbd cert");
+            assert_eq!(
+                session.transport_kind(),
+                DirectAdbTransportKind::WirelessTls
+            );
+            assert_eq!(session.banner().model.as_deref(), Some("Pixel_9_Pro"));
+            let out = session
+                .shell("getprop ro.product.model")
+                .expect("shell over tls");
+            assert_eq!(out, reply);
 
-        let mut session = DirectAdbSession::connect_wireless_with_known_devices(
-            &addr.to_string(),
-            &client_key,
-            &known_devices_path,
-        )
-        .expect("stls connect with pinned cert");
-        assert_eq!(
-            session.transport_kind(),
-            DirectAdbTransportKind::WirelessTls
-        );
-        assert_eq!(session.banner().model.as_deref(), Some("Pixel_9_Pro"));
-        let out = session
-            .shell("getprop ro.product.model")
-            .expect("shell over tls");
-        assert_eq!(out, "Pixel 9 Pro\n");
-
-        let dest = srv.join().expect("server join");
-        assert_eq!(dest, "shell:getprop ro.product.model");
+            let dest = srv.join().expect("server join");
+            assert_eq!(dest, "shell:getprop ro.product.model");
+        }
     }
 
     #[test]
-    fn direct_adb_types_long_text_in_short_calls() {
+    fn direct_adb_types_long_text_in_short_calls_when_clipboard_unsupported() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                if dest.starts_with("shell:cmd clipboard set-text ") {
+                    Some(b"No shell command implementation.\n".to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            });
+        let text = "x".repeat(2 * lusor_drivers::adb::MAX_INPUT_TEXT_CHARS + 1);
+        session.text(&text).expect("type text");
+        drop(session);
+        server.join().expect("mock phone");
+
+        let calls = calls.lock().expect("calls").clone();
+        assert_eq!(calls[0], format!("shell:cmd clipboard set-text '{text}'"));
+        let typed: Vec<&str> = calls[1..]
+            .iter()
+            .map(|call| {
+                call.strip_prefix("shell:input text ")
+                    .expect("input text call")
+            })
+            .collect();
+        assert_eq!(typed.concat(), text);
+        assert!(
+            typed
+                .iter()
+                .all(|t| t.len() <= lusor_drivers::adb::MAX_INPUT_TEXT_CHARS),
+            "{typed:?}"
+        );
+    }
+
+    #[test]
+    fn direct_adb_types_long_ascii_via_clipboard_and_caches_sdk_level() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                if dest == "shell:getprop ro.build.version.sdk" {
+                    Some(b"34\n".to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            });
+        let text = "abcdefghijklmnop";
+        assert!(text.len() >= ASCII_CLIPBOARD_PASTE_MIN_CHARS);
+        session.text(text).expect("first long ascii paste");
+        session.text(text).expect("second long ascii paste");
+        drop(session);
+        server.join().expect("mock phone");
+
+        let calls = calls.lock().expect("calls").clone();
+        assert_eq!(
+            calls,
+            vec![
+                format!("shell:cmd clipboard set-text '{text}'"),
+                "shell:getprop ro.build.version.sdk".to_string(),
+                "shell:input keycombination 113 50".to_string(),
+                format!("shell:cmd clipboard set-text '{text}'"),
+                "shell:input keycombination 113 50".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_adb_types_ascii_splits_percent_s_and_encodes_spaces() {
         let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let calls_c = Arc::clone(&calls);
         let (mut session, server) =
@@ -4540,25 +5649,274 @@ mod tests {
                 calls_c.lock().expect("calls").push(dest.to_string());
                 Some(Vec::new())
             });
-        let text = "x".repeat(2 * MAX_INPUT_TEXT_CHARS + 1);
-        session.text(&text).expect("type text");
+        session.text("100%safe").expect("type %s literal");
+        session.text("hi world").expect("type space");
         drop(session);
         server.join().expect("mock phone");
 
         let calls = calls.lock().expect("calls").clone();
-        let typed: Vec<&str> = calls
-            .iter()
-            .map(|call| {
-                call.strip_prefix("shell:input text '")
-                    .and_then(|rest| rest.strip_suffix('\''))
-                    .expect("input text call")
-            })
-            .collect();
-        assert_eq!(typed.concat(), text);
-        assert!(
-            typed.iter().all(|t| t.len() <= MAX_INPUT_TEXT_CHARS),
-            "{typed:?}"
+        assert_eq!(
+            calls,
+            vec![
+                r"shell:input text 100\%".to_string(),
+                "shell:input text safe".to_string(),
+                "shell:input text hi%sworld".to_string(),
+            ]
         );
+    }
+
+    #[test]
+    fn direct_adb_types_non_ascii_via_clipboard_and_refuses_when_unsupported() {
+        // API 34 uses Ctrl+V keycombination.
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                if dest == "shell:getprop ro.build.version.sdk" {
+                    Some(b"34\n".to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            });
+        session.text("café 🚀").expect("non-ascii paste on API 34");
+        drop(session);
+        server.join().expect("mock phone");
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![
+                "shell:cmd clipboard set-text 'café 🚀'".to_string(),
+                "shell:getprop ro.build.version.sdk".to_string(),
+                "shell:input keycombination 113 50".to_string(),
+            ]
+        );
+
+        // API 32 skips keycombination and sends KEYCODE_PASTE directly.
+        let calls_32 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_32_c = Arc::clone(&calls_32);
+        let (mut session_32, server_32) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_32_c.lock().expect("calls").push(dest.to_string());
+                if dest == "shell:getprop ro.build.version.sdk" {
+                    Some(b"32\n".to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            });
+        session_32.text("한글").expect("non-ascii paste on API 32");
+        drop(session_32);
+        server_32.join().expect("mock phone");
+        assert_eq!(
+            *calls_32.lock().expect("calls"),
+            vec![
+                "shell:cmd clipboard set-text '한글'".to_string(),
+                "shell:getprop ro.build.version.sdk".to_string(),
+                "shell:input keyevent 279".to_string(),
+            ]
+        );
+
+        // Unsupported clipboard refuses non-ASCII without pasting stale clipboard or falling back to input text.
+        let calls_err = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_err_c = Arc::clone(&calls_err);
+        let (mut session_err, server_err) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_err_c.lock().expect("calls").push(dest.to_string());
+                Some(b"No shell command implementation.\n".to_vec())
+            });
+        let err = session_err
+            .text("café")
+            .expect_err("non-ascii must fail when clipboard unsupported");
+        drop(session_err);
+        server_err.join().expect("mock phone");
+        assert!(
+            matches!(err, DirectAdbError::Protocol(_))
+                && err
+                    .to_string()
+                    .contains("refusing to paste stale clipboard"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            *calls_err.lock().expect("calls"),
+            vec!["shell:cmd clipboard set-text 'café'".to_string()]
+        );
+    }
+
+    #[test]
+    fn direct_adb_refuses_binder_failure_calling_service_on_clipboard_without_pasting() {
+        let calls_non_ascii = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_non_ascii_c = Arc::clone(&calls_non_ascii);
+        let (mut session_non_ascii, server_non_ascii) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_non_ascii_c
+                    .lock()
+                    .expect("calls")
+                    .push(dest.to_string());
+                Some(b"cmd: Failure calling service clipboard: Broken pipe (-32)\n".to_vec())
+            });
+        let err = session_non_ascii
+            .text("café")
+            .expect_err("Binder failure on cmd clipboard set-text must not paste stale clipboard");
+        drop(session_non_ascii);
+        server_non_ascii.join().expect("mock phone");
+        assert!(
+            matches!(err, DirectAdbError::Protocol(_))
+                && err.to_string().contains("Failure calling service"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            *calls_non_ascii.lock().expect("calls"),
+            vec!["shell:cmd clipboard set-text 'café'".to_string()]
+        );
+
+        let long_ascii = "a".repeat(ASCII_CLIPBOARD_PASTE_MIN_CHARS);
+        let calls_ascii = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_ascii_c = Arc::clone(&calls_ascii);
+        let (mut session_ascii, server_ascii) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_ascii_c.lock().expect("calls").push(dest.to_string());
+                if dest.starts_with("shell:cmd clipboard set-text ") {
+                    Some(
+                        b"Failure calling service clipboard: Failed transaction (2147483646)\n"
+                            .to_vec(),
+                    )
+                } else {
+                    Some(Vec::new())
+                }
+            });
+        session_ascii
+            .text(&long_ascii)
+            .expect("long ASCII falls back to paced input text chunks without pasting");
+        drop(session_ascii);
+        server_ascii.join().expect("mock phone");
+        let recorded = calls_ascii.lock().expect("calls");
+        assert_eq!(
+            recorded[0],
+            format!("shell:cmd clipboard set-text '{long_ascii}'")
+        );
+        assert!(
+            !recorded.iter().any(|cmd| cmd.contains("keycombination")
+                || cmd.contains("keyevent 279")
+                || cmd.contains("getprop ro.build.version.sdk")),
+            "must never paste stale clipboard after Binder failure: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .skip(1)
+                .all(|cmd| cmd.starts_with("shell:input text ")),
+            "expected paced input text fallback chunks: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn direct_adb_types_multiline_with_enter_and_strips_cr() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                if dest == "shell:getprop ro.build.version.sdk" {
+                    Some(b"34\n".to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            });
+        session.text("hi\r\ncafé").expect("multiline text");
+        drop(session);
+        server.join().expect("mock phone");
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![
+                "shell:input text hi".to_string(),
+                "shell:input keyevent 66".to_string(),
+                "shell:cmd clipboard set-text 'café'".to_string(),
+                "shell:getprop ro.build.version.sdk".to_string(),
+                "shell:input keycombination 113 50".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_adb_checks_shell_errors_on_input_commands() {
+        let (mut session, server) = super::test_support::mock_shell_session(
+            "DIRECT",
+            move |dest| {
+                if dest.starts_with("shell:input tap ") {
+                    Some(
+                        b"Exception occurred while executing 'tap':\njava.lang.SecurityException: Injecting input events requires INJECT_EVENTS\n"
+                            .to_vec(),
+                    )
+                } else if dest.starts_with("shell:input swipe ") {
+                    Some(b"Error: failed to inject swipe\n".to_vec())
+                } else if dest.starts_with("shell:input keyevent ") {
+                    Some(b"java.lang.SecurityException: denied\n".to_vec())
+                } else if dest.starts_with("shell:input text ") {
+                    Some(
+                        b"Exception occurred while executing 'text':\njava.lang.NullPointerException: Attempt to get length of null array\n"
+                            .to_vec(),
+                    )
+                } else {
+                    Some(Vec::new())
+                }
+            },
+        );
+
+        let tap_err = session.tap(10, 20).expect_err("tap shell error");
+        assert!(
+            tap_err.to_string().contains("INJECT_EVENTS")
+                && tap_err
+                    .to_string()
+                    .contains("USB debugging (Security settings)"),
+            "unexpected tap error: {tap_err}"
+        );
+
+        let swipe_err = session
+            .swipe(1, 2, 3, 4, 200)
+            .expect_err("swipe shell error");
+        assert!(
+            swipe_err
+                .to_string()
+                .contains("Error: failed to inject swipe"),
+            "unexpected swipe error: {swipe_err}"
+        );
+
+        let key_err = session.keyevent(66).expect_err("keyevent shell error");
+        assert!(
+            key_err.to_string().contains("SecurityException"),
+            "unexpected keyevent error: {key_err}"
+        );
+
+        let text_err = session.text("hi").expect_err("text shell error");
+        assert!(
+            text_err
+                .to_string()
+                .contains("NullPointerException: Attempt to get length of null array"),
+            "unexpected text error: {text_err}"
+        );
+
+        drop(session);
+        server.join().expect("mock phone");
+    }
+
+    #[test]
+    fn direct_adb_failed_dump_reports_the_reason_not_an_old_screen() {
+        let (mut session, server) = super::test_support::mock_shell_session("DIRECT", |dest| {
+            // The phone still holds an earlier dump, and the new one fails with exit code 0.
+            let file = if dest.contains("rm -f /sdcard/window_dump.xml;") {
+                "cat: /sdcard/window_dump.xml: No such file or directory"
+            } else {
+                "<hierarchy rotation=\"0\"></hierarchy>"
+            };
+            Some(format!("ERROR: could not get idle state.\n{file}\n").into_bytes())
+        });
+        let err = session.capture_ui().expect_err("old screen returned");
+        assert!(
+            err.to_string()
+                .ends_with("ERROR: could not get idle state."),
+            "{err}"
+        );
+        drop(session);
+        server.join().expect("mock phone");
     }
 
     #[test]
@@ -4653,7 +6011,7 @@ mod tests {
             "expected TLS pin mismatch error, got: {err}"
         );
 
-        // 4. Unpinned host in known-devices store must be rejected.
+        // 4. Unpaired host in known-devices store must be rejected.
         let tmp = tempfile::tempdir().unwrap();
         let empty_store = tmp.path().join("known-devices.json");
         let err = DirectAdbSession::connect_wireless_with_known_devices(
@@ -4661,11 +6019,189 @@ mod tests {
             &client_key,
             &empty_store,
         )
-        .expect_err("unpinned host must be rejected");
+        .expect_err("unpaired host must be rejected");
         assert!(
             matches!(err, DirectAdbError::Tls(_)) && err.to_string().contains("pair"),
             "expected pairing-required TLS error, got: {err}"
         );
+    }
+
+    #[test]
+    fn wireless_adb_paired_refuses_downgrade_and_explicit_pin_accepts_match() {
+        let client_key = AdbKeyPair::generate_in_memory().expect("client key");
+        let server_key = AdbKeyPair::generate_in_memory().expect("server key");
+
+        // Paired host in known-devices store still refuses plaintext CNXN and AUTH downgrades.
+        let tmp = tempfile::tempdir().unwrap();
+        let paired_store = tmp.path().join("paired-known-devices.json");
+        let dummy_fp = cert_sha256_hex(&server_key.self_signed_x509_der().unwrap());
+        save_known_device_pin(&paired_store, "127.0.0.1", &dummy_fp, Some("guid-01"))
+            .expect("seed paired host");
+
+        for downgrade_pkt in [
+            AdbPacket::cnxn(
+                A_VERSION_SKIP_CHECKSUM,
+                65536,
+                "device::ro.product.model=Fake",
+            )
+            .encode()
+            .unwrap(),
+            AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x42; 20])
+                .encode()
+                .unwrap(),
+        ] {
+            let dg_listener = TcpListener::bind("127.0.0.1:0").expect("bind downgrade");
+            let dg_addr = dg_listener.local_addr().unwrap();
+            let dg_srv = thread::spawn(move || {
+                let (mut sock, _) = dg_listener.accept().unwrap();
+                let mut hdr = [0u8; ADB_HEADER_LEN];
+                sock.read_exact(&mut hdr).unwrap();
+                let decoded = AdbPacketHeader::decode(&hdr).unwrap();
+                let mut body = vec![0u8; decoded.data_length as usize];
+                sock.read_exact(&mut body).unwrap();
+                sock.write_all(&downgrade_pkt).unwrap();
+                sock.flush().unwrap();
+            });
+            let err = DirectAdbSession::connect_wireless_with_known_devices(
+                &dg_addr.to_string(),
+                &client_key,
+                &paired_store,
+            )
+            .expect_err("paired wireless route must refuse plaintext downgrade");
+            let _ = dg_srv.join();
+            assert!(
+                matches!(err, DirectAdbError::Tls(_)) && err.to_string().contains("plaintext"),
+                "expected plaintext downgrade TLS error, got: {err}"
+            );
+        }
+
+        // Explicit pin succeeds when the server certificate matches the pin.
+        let matching_listener = TcpListener::bind("127.0.0.1:0").expect("bind matching pin");
+        let matching_addr = matching_listener.local_addr().unwrap();
+        let matching_cert_der = server_key.self_signed_x509_der().expect("matching cert");
+        let matching_pin = parse_sha256_hex(&cert_sha256_hex(&matching_cert_der)).unwrap();
+        let matching_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let matching_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::clone(&matching_provider))
+                .with_protocol_versions(&[&TLS13])
+                .expect("tls13")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(matching_cert_der)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                        server_key.private_key_pkcs8_der().expect("server key"),
+                    )),
+                )
+                .expect("matching server cfg"),
+        );
+        let matching_srv = thread::spawn(move || {
+            let (sock, _) = matching_listener.accept().unwrap();
+            run_stls_server_once_with_cfg(
+                sock,
+                matching_cfg,
+                "device::ro.product.model=Pinned_Pixel;features=shell_v2",
+                "ok\n",
+            )
+            .expect("matching pinned stls server")
+        });
+        let mut pinned_sess = DirectAdbSession::connect_wireless_pinned(
+            &matching_addr.to_string(),
+            &client_key,
+            matching_pin,
+        )
+        .expect("matching explicit pin should succeed");
+        assert_eq!(
+            pinned_sess.transport_kind(),
+            DirectAdbTransportKind::WirelessTls
+        );
+        assert_eq!(pinned_sess.shell("echo ok").expect("shell"), "ok\n");
+        let _ = matching_srv.join().expect("matching server join");
+    }
+
+    #[test]
+    fn wireless_adb_unconfigured_and_plaintext_refuse_stls_upgrade() {
+        let client_key = AdbKeyPair::generate_in_memory().expect("client key");
+        let server_key = AdbKeyPair::generate_in_memory().expect("server key");
+
+        // 1. connect_tcp_plaintext refuses a peer that requests an STLS TLS upgrade.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stls peer");
+        let addr = listener.local_addr().unwrap();
+        let sk_plain = server_key.clone();
+        let srv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = run_stls_server_once(sock, &sk_plain, "device::ro.product.model=X", "");
+        });
+        let err = DirectAdbSession::connect_tcp_plaintext(&addr.to_string(), &client_key)
+            .expect_err("connect_tcp_plaintext must refuse STLS upgrade");
+        let _ = srv.join();
+        assert!(
+            matches!(err, DirectAdbError::Tls(_))
+                && err
+                    .to_string()
+                    .contains("refusing unconfigured Wireless Debugging TLS upgrade"),
+            "expected unconfigured STLS refusal, got: {err}"
+        );
+
+        // 2. HandshakePolicy::default() refuses a peer that requests an STLS TLS upgrade.
+        assert_eq!(
+            HandshakePolicy::default().tls_cert_policy,
+            TlsServerCertPolicy::Refuse
+        );
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind stls peer 2");
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = thread::spawn(move || {
+            let (sock, _) = listener2.accept().unwrap();
+            let _ = run_stls_server_once(sock, &server_key, "device::ro.product.model=X", "");
+        });
+        let tcp = TcpAdbTransport::connect(&addr2.to_string(), DEFAULT_CONNECT_TIMEOUT)
+            .expect("tcp connect");
+        let err = DirectAdbSession::handshake_with_policy(
+            Box::new(tcp),
+            addr2.to_string(),
+            &client_key,
+            HandshakePolicy::default(),
+        )
+        .expect_err("HandshakePolicy::default() must refuse STLS upgrade");
+        let _ = srv2.join();
+        assert!(
+            matches!(err, DirectAdbError::Tls(_))
+                && err
+                    .to_string()
+                    .contains("refusing unconfigured Wireless Debugging TLS upgrade"),
+            "expected unconfigured STLS refusal, got: {err}"
+        );
+    }
+
+    #[test]
+    fn wireless_adb_env_pin_parser_fails_closed_on_invalid_or_non_utf8_values() {
+        assert_eq!(parse_env_tls_pin(None).expect("absent pin"), None);
+        assert_eq!(
+            parse_env_tls_pin(Some(std::ffi::OsStr::new("   "))).expect("blank pin"),
+            None
+        );
+
+        let valid_hex = "a".repeat(64);
+        let parsed = parse_env_tls_pin(Some(std::ffi::OsStr::new(&valid_hex)))
+            .expect("valid hex pin")
+            .expect("some pin");
+        assert_eq!(parsed, [0xaa; 32]);
+
+        let bad_hex = parse_env_tls_pin(Some(std::ffi::OsStr::new("not-a-pin")))
+            .expect_err("malformed hex must fail closed");
+        assert!(matches!(bad_hex, DirectAdbError::InvalidInput(_)));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
+            let err =
+                parse_env_tls_pin(Some(non_utf8)).expect_err("non-UTF-8 pin must fail closed");
+            assert!(
+                matches!(err, DirectAdbError::InvalidInput(_))
+                    && err.to_string().contains(ADB_TLS_PIN_SHA256_ENV),
+                "expected invalid UTF-8 pin error, got: {err}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4708,6 +6244,95 @@ mod tests {
         assert!(err2.to_string().contains("symlink"), "got: {err2}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn probe_adb_key_storage_is_read_only_and_detects_modes_and_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("missing-android");
+        let missing_key = missing_dir.join("adbkey");
+        assert!(
+            probe_adb_key_storage(&missing_key).is_empty(),
+            "missing ~/.android should be clean"
+        );
+        assert!(
+            !missing_dir.exists(),
+            "read-only probe must not create missing ~/.android directory"
+        );
+
+        let android_dir = tmp.path().join(".android");
+        fs::create_dir(&android_dir).unwrap();
+        fs::set_permissions(&android_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        let key_path = android_dir.join("adbkey");
+
+        let dir_only_issues = probe_adb_key_storage(&key_path);
+        assert_eq!(dir_only_issues.len(), 1);
+        assert_eq!(dir_only_issues[0].target, "dir");
+        assert_eq!(dir_only_issues[0].actual_mode, Some(0o750));
+        assert_eq!(dir_only_issues[0].expected_mode, Some(0o700));
+        assert!(dir_only_issues[0].detail.contains("0750"));
+        assert!(dir_only_issues[0].detail.contains("0700"));
+        assert!(dir_only_issues[0]
+            .fix_command
+            .as_deref()
+            .is_some_and(|cmd| cmd.starts_with("chmod 700 ")));
+        assert_eq!(
+            fs::symlink_metadata(&android_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750,
+            "read-only probe must not modify directory permissions"
+        );
+
+        fs::write(&key_path, b"dummy").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let both_issues = probe_adb_key_storage(&key_path);
+        assert_eq!(both_issues.len(), 2);
+        assert_eq!(both_issues[0].target, "dir");
+        assert_eq!(both_issues[1].target, "key");
+        assert_eq!(both_issues[1].actual_mode, Some(0o644));
+        assert_eq!(both_issues[1].expected_mode, Some(0o600));
+        assert!(both_issues[1].detail.contains("0644"));
+        assert!(both_issues[1].detail.contains("0600"));
+        assert!(both_issues[1]
+            .fix_command
+            .as_deref()
+            .is_some_and(|cmd| cmd.starts_with("chmod 600 ")));
+        assert_eq!(
+            fs::symlink_metadata(&key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "read-only probe must not modify key file permissions"
+        );
+
+        fs::set_permissions(&android_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            probe_adb_key_storage(&key_path).is_empty(),
+            "0700 dir and 0600 adbkey should be clean"
+        );
+
+        let key_link = android_dir.join("adbkey-link");
+        symlink(&key_path, &key_link).unwrap();
+        let link_issues = probe_adb_key_storage(&key_link);
+        assert_eq!(link_issues.len(), 1);
+        assert_eq!(link_issues[0].target, "key");
+        assert!(link_issues[0].detail.contains("symlink"));
+
+        let dir_link = tmp.path().join("android-dir-link");
+        symlink(&android_dir, &dir_link).unwrap();
+        let dir_link_issues = probe_adb_key_storage(&dir_link.join("adbkey"));
+        assert!(dir_link_issues
+            .iter()
+            .any(|issue| issue.target == "dir" && issue.detail.contains("symlink")));
+    }
+
     #[test]
     fn direct_usb_device_reports_detected_not_authorized() {
         let dev = DirectUsbAdbDevice {
@@ -4729,5 +6354,532 @@ mod tests {
         let unified = crate::backend::UnifiedDevice::from_adb(adb_dev);
         assert_eq!(unified.state, "detected");
         assert!(!unified.ready);
+    }
+
+    struct FailingRecvTransport {
+        recv_error: String,
+    }
+
+    impl AdbPacketTransport for FailingRecvTransport {
+        fn send_packet(&mut self, _packet: &AdbPacket) -> Result<(), DirectAdbError> {
+            Ok(())
+        }
+
+        fn recv_packet(&mut self, _verify_checksum: bool) -> Result<AdbPacket, DirectAdbError> {
+            Err(DirectAdbError::Usb(self.recv_error.clone()))
+        }
+
+        fn transport_kind(&self) -> DirectAdbTransportKind {
+            DirectAdbTransportKind::Usb
+        }
+    }
+
+    #[test]
+    fn connect_usb_retries_once_on_transient_bulk_in_fault_and_succeeds() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+        let expected_key = key.clone();
+        let (retry_transport, s2c, c2s) = mock_transport_pair();
+        let server = thread::spawn(move || {
+            let cnxn = c2s.recv().expect("client CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+
+            let token = vec![0x5Au8; 20];
+            s2c.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, token.clone()))
+                .expect("send token");
+
+            let sig = c2s.recv().expect("client signature");
+            assert_eq!(sig.command, A_AUTH);
+            assert_eq!(sig.arg0, ADB_AUTH_SIGNATURE);
+            expected_key
+                .verify_auth_token(&token, &sig.data)
+                .expect("signature valid");
+
+            s2c.send(AdbPacket::cnxn(
+                A_VERSION_SKIP_CHECKSUM,
+                65536,
+                "device::ro.product.model=Pixel_9;ro.product.device=tokay",
+            ))
+            .expect("send CNXN");
+        });
+
+        let mut retry_transport = Some(retry_transport);
+        let mut attempts = 0usize;
+        let session = DirectAdbSession::connect_usb_with_retry(
+            Some("R5CR123456"),
+            &key,
+            Duration::ZERO,
+            |serial| {
+                attempts += 1;
+                assert_eq!(serial, Some("R5CR123456"));
+                if attempts == 1 {
+                    Ok((
+                        Box::new(FailingRecvTransport {
+                            recv_error: "USB bulk IN failed: hardware fault or protocol violation"
+                                .to_string(),
+                        }) as Box<dyn AdbPacketTransport>,
+                        "R5CR123456".to_string(),
+                    ))
+                } else {
+                    let transport = retry_transport.take().expect("second transport");
+                    Ok((
+                        Box::new(transport) as Box<dyn AdbPacketTransport>,
+                        "R5CR123456".to_string(),
+                    ))
+                }
+            },
+        )
+        .expect("transient USB bulk IN fault should recover on single retry");
+        server.join().expect("server thread");
+
+        assert_eq!(attempts, 2);
+        assert_eq!(session.serial(), "R5CR123456");
+        assert_eq!(session.banner().model.as_deref(), Some("Pixel_9"));
+    }
+
+    #[test]
+    fn connect_usb_does_not_retry_non_transient_errors_and_bounds_transient_retries() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+
+        for make_err in [
+            || DirectAdbError::DeviceNotFound("no USB ADB devices connected".to_string()),
+            || {
+                DirectAdbError::Usb(
+                    "failed to open USB ADB device \"ABC\": permission denied (errno 13)"
+                        .to_string(),
+                )
+            },
+            || DirectAdbError::Usb("USB bulk IN failed: device disconnected".to_string()),
+            || DirectAdbError::InvalidInput("multiple USB ADB devices connected".to_string()),
+        ] {
+            let mut attempts = 0usize;
+            let err =
+                DirectAdbSession::connect_usb_with_retry(Some("ABC"), &key, Duration::ZERO, |_| {
+                    attempts += 1;
+                    Err(make_err())
+                })
+                .expect_err("non-transient error must fail");
+            assert_eq!(attempts, 1, "must not retry non-transient error: {err}");
+        }
+
+        // Persistent transient fault retries at most once (2 total attempts) and never loops.
+        let mut attempts = 0usize;
+        let err =
+            DirectAdbSession::connect_usb_with_retry(Some("ABC"), &key, Duration::ZERO, |_| {
+                attempts += 1;
+                Ok((
+                    Box::new(FailingRecvTransport {
+                        recv_error: "USB bulk IN failed: hardware fault or protocol violation"
+                            .to_string(),
+                    }) as Box<dyn AdbPacketTransport>,
+                    "ABC".to_string(),
+                ))
+            })
+            .expect_err("repeated fault must fail after single retry");
+        assert_eq!(attempts, 2);
+        assert!(err.to_string().contains("hardware fault"));
+    }
+
+    #[test]
+    fn passive_readiness_probe_accepts_direct_cnxn_and_signature_auth() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+
+        // 1. Direct CNXN response without AUTH.
+        let (mut transport1, s2c1, c2s1) = mock_transport_pair();
+        let srv1 = thread::spawn(move || {
+            let cnxn = c2s1.recv().expect("CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            s2c1.send(AdbPacket::cnxn(
+                A_VERSION_SKIP_CHECKSUM,
+                65536,
+                "device::ro.product.model=Pixel_9_Pro;ro.product.device=caiman",
+            ))
+            .expect("reply CNXN");
+        });
+        let res1 =
+            probe_readiness_over_transport(&mut transport1, Some(&key)).expect("direct CNXN probe");
+        srv1.join().expect("srv1");
+        assert_eq!(res1.state, AdbDeviceState::Device);
+        assert_eq!(
+            res1.banner.as_ref().and_then(|b| b.model.as_deref()),
+            Some("Pixel_9_Pro")
+        );
+
+        // 2. Stale CLSE followed by AUTH(TOKEN) -> AUTH(SIGNATURE) -> CNXN (never sends pubkey).
+        let expected_key = key.clone();
+        let (mut transport2, s2c2, c2s2) = mock_transport_pair();
+        let srv2 = thread::spawn(move || {
+            let cnxn = c2s2.recv().expect("CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            s2c2.send(AdbPacket::clse(99, 1)).expect("stale CLSE");
+            let token = vec![0x33u8; 20];
+            s2c2.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, token.clone()))
+                .expect("send token");
+            let sig = c2s2.recv().expect("signature packet");
+            assert_eq!(sig.command, A_AUTH);
+            assert_eq!(sig.arg0, ADB_AUTH_SIGNATURE);
+            expected_key
+                .verify_auth_token(&token, &sig.data)
+                .expect("valid signature");
+            s2c2.send(AdbPacket::cnxn(
+                A_VERSION_SKIP_CHECKSUM,
+                65536,
+                "device::ro.product.model=Pixel_10;ro.product.name=frankel",
+            ))
+            .expect("reply CNXN");
+        });
+        let res2 = probe_readiness_over_transport(&mut transport2, Some(&key))
+            .expect("signature auth probe");
+        srv2.join().expect("srv2");
+        assert_eq!(res2.state, AdbDeviceState::Device);
+        assert_eq!(
+            res2.banner.as_ref().and_then(|b| b.model.as_deref()),
+            Some("Pixel_10")
+        );
+    }
+
+    #[test]
+    fn passive_readiness_probe_reports_unauthorized_without_sending_pubkey() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+
+        // 1. With local key: signature rejected -> second AUTH(TOKEN) -> Unauthorized, NO pubkey.
+        let (mut transport, s2c, c2s) = mock_transport_pair();
+        let srv = thread::spawn(move || {
+            let cnxn = c2s.recv().expect("CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            s2c.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x11; 20]))
+                .expect("token 1");
+            let sig = c2s.recv().expect("signature");
+            assert_eq!(sig.command, A_AUTH);
+            assert_eq!(sig.arg0, ADB_AUTH_SIGNATURE);
+            s2c.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x22; 20]))
+                .expect("token 2");
+
+            // Client must disconnect cleanly without ever sending AUTH(RSAPUBLICKEY).
+            assert!(
+                c2s.recv_timeout(Duration::from_millis(200)).is_err(),
+                "passive readiness probe must never send AUTH(RSAPUBLICKEY)"
+            );
+        });
+        let res =
+            probe_readiness_over_transport(&mut transport, Some(&key)).expect("unauthorized probe");
+        drop(transport);
+        srv.join().expect("srv");
+        assert_eq!(res.state, AdbDeviceState::Unauthorized);
+        assert!(res.banner.is_none());
+
+        // 2. Without any local key: first AUTH(TOKEN) -> Unauthorized immediately, no AUTH sent.
+        let (mut transport_no_key, s2c2, c2s2) = mock_transport_pair();
+        let srv2 = thread::spawn(move || {
+            let cnxn = c2s2.recv().expect("CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            s2c2.send(AdbPacket::new(A_AUTH, ADB_AUTH_TOKEN, 0, vec![0x44; 20]))
+                .expect("token");
+            assert!(
+                c2s2.recv_timeout(Duration::from_millis(200)).is_err(),
+                "passive readiness probe without key must not send AUTH packets"
+            );
+        });
+        let res_no_key = probe_readiness_over_transport(&mut transport_no_key, None)
+            .expect("no-key unauthorized probe");
+        drop(transport_no_key);
+        srv2.join().expect("srv2");
+        assert_eq!(res_no_key.state, AdbDeviceState::Unauthorized);
+        assert!(res_no_key.banner.is_none());
+    }
+
+    #[test]
+    fn passive_readiness_probe_handles_busy_permissions_and_transient_fault_retry() {
+        let key = AdbKeyPair::generate_in_memory().expect("key");
+
+        // Busy interface must return detected immediately without retrying.
+        let mut busy_attempts = 0usize;
+        let busy = probe_usb_readiness_with_opener(Some(&key), Duration::ZERO, || {
+            busy_attempts += 1;
+            UsbProbeOpenOutcome::Busy
+        });
+        assert_eq!(busy_attempts, 1);
+        assert_eq!(busy.state, AdbDeviceState::Other("detected".to_string()));
+
+        // Permission denied maps to NoPermissions without retrying.
+        let mut perm_attempts = 0usize;
+        let perm = probe_usb_readiness_with_opener(Some(&key), Duration::ZERO, || {
+            perm_attempts += 1;
+            UsbProbeOpenOutcome::PermissionDenied
+        });
+        assert_eq!(perm_attempts, 1);
+        assert_eq!(perm.state, AdbDeviceState::NoPermissions);
+
+        // Transient bulk IN fault during probe retries once and recovers to Device.
+        let (retry_transport, s2c, c2s) = mock_transport_pair();
+        let srv = thread::spawn(move || {
+            let cnxn = c2s.recv().expect("CNXN");
+            assert_eq!(cnxn.command, A_CNXN);
+            s2c.send(AdbPacket::cnxn(
+                A_VERSION_SKIP_CHECKSUM,
+                65536,
+                "device::ro.product.model=Pixel_9",
+            ))
+            .expect("reply CNXN");
+        });
+        let mut retry_transport = Some(retry_transport);
+        let mut fault_attempts = 0usize;
+        let recovered = probe_usb_readiness_with_opener(Some(&key), Duration::ZERO, || {
+            fault_attempts += 1;
+            if fault_attempts == 1 {
+                UsbProbeOpenOutcome::Opened(Box::new(FailingRecvTransport {
+                    recv_error: "USB bulk IN failed: hardware fault or protocol violation"
+                        .to_string(),
+                }))
+            } else {
+                UsbProbeOpenOutcome::Opened(Box::new(
+                    retry_transport.take().expect("retry transport"),
+                ))
+            }
+        });
+        srv.join().expect("srv");
+        assert_eq!(fault_attempts, 2);
+        assert_eq!(recovered.state, AdbDeviceState::Device);
+        assert_eq!(
+            recovered.banner.as_ref().and_then(|b| b.model.as_deref()),
+            Some("Pixel_9")
+        );
+    }
+
+    #[test]
+    fn direct_usb_devices_readiness_and_devices_json_serialization() {
+        let make_usb = |serial: &str, product: &str| DirectUsbAdbDevice {
+            serial: serial.to_string(),
+            vendor_id: 0x18d1,
+            product_id: 0x4ee7,
+            manufacturer: Some("Google".to_string()),
+            product: Some(product.to_string()),
+            bus_id: "1".to_string(),
+            device_address: 4,
+            interface_number: 1,
+            bulk_in: 0x81,
+            bulk_out: 0x01,
+            max_packet_size: 512,
+        };
+
+        let devices = vec![
+            make_usb("DAEMON_HELD", "Pixel 8"),
+            make_usb("AUTH_USB", "USB Device"),
+            make_usb("UNAUTH_USB", "Pixel 9"),
+            make_usb("BUSY_USB", "Pixel 7"),
+        ];
+        let mut daemon_serials = std::collections::HashSet::new();
+        daemon_serials.insert("DAEMON_HELD".to_string());
+
+        let mut probed_serials = Vec::new();
+        let resolved = crate::backend::direct_usb_devices_with_readiness(
+            devices.clone(),
+            &daemon_serials,
+            true,
+            |serial| {
+                probed_serials.push(serial.to_string());
+                match serial {
+                    "AUTH_USB" => DirectUsbReadiness {
+                        state: AdbDeviceState::Device,
+                        banner: Some(AdbBannerInfo::parse(
+                            b"device::ro.product.model=Pixel_9_Pro;ro.product.device=caiman",
+                        )),
+                    },
+                    "UNAUTH_USB" => DirectUsbReadiness {
+                        state: AdbDeviceState::Unauthorized,
+                        banner: None,
+                    },
+                    _ => DirectUsbReadiness::detected(),
+                }
+            },
+        );
+
+        // Daemon-held serial must never be probed over USB.
+        assert_eq!(probed_serials, vec!["AUTH_USB", "UNAUTH_USB", "BUSY_USB"]);
+
+        let unified: Vec<crate::backend::UnifiedDevice> = resolved
+            .into_iter()
+            .map(|dev| {
+                let mut u = crate::backend::UnifiedDevice::from_adb(dev);
+                u.driver = "direct-adb".to_string();
+                u
+            })
+            .collect();
+        let serialized: Vec<serde_json::Value> = unified
+            .iter()
+            .map(|u| serde_json::to_value(u).expect("serialize UnifiedDevice"))
+            .collect();
+
+        // Daemon-held device: ready=true, state="device", no recoveryHint.
+        assert_eq!(serialized[0]["id"], "DAEMON_HELD");
+        assert_eq!(serialized[0]["driver"], "direct-adb");
+        assert_eq!(serialized[0]["state"], "device");
+        assert_eq!(serialized[0]["ready"], true);
+        assert!(serialized[0].get("recoveryHint").is_none());
+
+        // Probed authorized device: ready=true, state="device", model from CNXN banner, no recoveryHint.
+        assert_eq!(serialized[1]["id"], "AUTH_USB");
+        assert_eq!(serialized[1]["driver"], "direct-adb");
+        assert_eq!(serialized[1]["state"], "device");
+        assert_eq!(serialized[1]["ready"], true);
+        assert_eq!(serialized[1]["model"], "Pixel_9_Pro");
+        assert!(serialized[1].get("recoveryHint").is_none());
+
+        // Unauthorized device: ready=false, state="unauthorized", accurate recoveryHint.
+        assert_eq!(serialized[2]["id"], "UNAUTH_USB");
+        assert_eq!(serialized[2]["driver"], "direct-adb");
+        assert_eq!(serialized[2]["state"], "unauthorized");
+        assert_eq!(serialized[2]["ready"], false);
+        assert!(serialized[2]["recoveryHint"]
+            .as_str()
+            .is_some_and(|h| h.contains("authorization")));
+
+        // Busy/unprobed device: ready=false, state="detected".
+        assert_eq!(serialized[3]["id"], "BUSY_USB");
+        assert_eq!(serialized[3]["driver"], "direct-adb");
+        assert_eq!(serialized[3]["state"], "detected");
+        assert_eq!(serialized[3]["ready"], false);
+
+        // Non-detailed mode skips USB probing entirely.
+        let mut fast_probed = 0usize;
+        let fast = crate::backend::direct_usb_devices_with_readiness(
+            devices,
+            &std::collections::HashSet::new(),
+            false,
+            |_| {
+                fast_probed += 1;
+                DirectUsbReadiness::detected()
+            },
+        );
+        assert_eq!(fast_probed, 0);
+        assert!(fast
+            .iter()
+            .all(|d| d.state == AdbDeviceState::Other("detected".to_string())));
+    }
+
+    #[test]
+    fn direct_adb_media_keyevent_uses_cmd_media_session_dispatch_without_keyevent() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) = super::test_support::mock_shell_session(
+            "DIRECT",
+            move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                Some(
+                    b"Dispatching media key KeyEvent { action=ACTION_DOWN, keyCode=KEYCODE_MEDIA_PAUSE }\n__RC=0\n"
+                        .to_vec(),
+                )
+            },
+        );
+
+        let expected = [
+            (85u32, "play-pause"),
+            (126, "play"),
+            (127, "pause"),
+            (87, "next"),
+            (88, "previous"),
+            (89, "rewind"),
+            (90, "fast-forward"),
+        ];
+        for (code, _) in expected {
+            session
+                .keyevent(code)
+                .expect("direct-adb media_session dispatch succeeds");
+        }
+        drop(session);
+        server.join().expect("mock phone");
+
+        let recorded = calls.lock().expect("calls");
+        let expected_cmds: Vec<String> = expected
+            .iter()
+            .map(|(_, cmd)| format!("shell:cmd media_session dispatch {cmd}; echo __RC=$?"))
+            .collect();
+        assert_eq!(*recorded, expected_cmds);
+        assert!(
+            !recorded.iter().any(|cmd| cmd.contains("input keyevent")),
+            "must not call input keyevent on successful media_session dispatch: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn direct_adb_media_keyevent_falls_back_to_input_keyevent_on_errors() {
+        let cases: &[(&str, &[u8])] = &[
+            (
+                "failure calling service",
+                b"cmd: Failure calling service media_session: Broken pipe (-32)\n__RC=0\n",
+            ),
+            (
+                "cant find service",
+                b"cmd: Can't find service: media_session\n__RC=20\n",
+            ),
+            ("unknown command", b"Unknown command: dispatch\n__RC=0\n"),
+            (
+                "no shell command implementation",
+                b"No shell command implementation.\n__RC=0\n",
+            ),
+            ("error output", b"Error: failed to dispatch\n__RC=0\n"),
+            (
+                "security exception",
+                b"java.lang.SecurityException: denied\n__RC=0\n",
+            ),
+            ("nonzero silent", b"__RC=1\n"),
+        ];
+
+        for (label, response) in cases {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let calls_c = Arc::clone(&calls);
+            let resp = response.to_vec();
+            let (mut session, server) =
+                super::test_support::mock_shell_session("DIRECT", move |dest| {
+                    calls_c.lock().expect("calls").push(dest.to_string());
+                    if dest.starts_with("shell:cmd media_session dispatch ") {
+                        Some(resp.clone())
+                    } else {
+                        Some(Vec::new())
+                    }
+                });
+
+            session
+                .keyevent(127)
+                .expect("direct-adb media fallback to input keyevent succeeds");
+            drop(session);
+            server.join().expect("mock phone");
+
+            assert_eq!(
+                *calls.lock().expect("calls"),
+                vec![
+                    "shell:cmd media_session dispatch pause; echo __RC=$?".to_string(),
+                    "shell:input keyevent 127".to_string(),
+                ],
+                "case: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_adb_non_media_keyevent_skips_media_session_dispatch() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                Some(Vec::new())
+            });
+
+        for code in [3u32, 4, 66] {
+            session
+                .keyevent(code)
+                .expect("non-media direct-adb keyevent succeeds");
+        }
+        drop(session);
+        server.join().expect("mock phone");
+
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![
+                "shell:input keyevent 3".to_string(),
+                "shell:input keyevent 4".to_string(),
+                "shell:input keyevent 66".to_string(),
+            ]
+        );
     }
 }

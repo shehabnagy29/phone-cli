@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 
-use lusor_format::{Bounds, NodeFlags, StructuredNode};
+use crate::interact::{InteractElement, RawScreen};
+use lusor_format::{format_elements, Bounds, FormatOptions, NodeFlags, StructuredNode};
 use serde::{Deserialize, Serialize};
 
 /// Screen dimensions in device pixels.
@@ -577,21 +578,398 @@ fn build_structured_node(
     }
 }
 
+/// Names every unnamed control in a flat, pre-order node list, such as the capture of the
+/// on-device helper. A subtree is the run of deeper nodes after its root. The list has no closing
+/// tags, so text of a left-out neighbor can look like a child. The bounds check rejects it unless it
+/// lies inside the control.
+pub fn recover_control_names(nodes: &mut [StructuredNode], screen: Option<ScreenSize>) {
+    let mut spans = Vec::with_capacity(nodes.len());
+    for start in 0..nodes.len() {
+        let depth = nodes[start].depth;
+        let len = nodes[start + 1..]
+            .iter()
+            .take_while(|node| node.depth > depth)
+            .count();
+        let parent_scope = if depth == 0 {
+            Some(0)
+        } else {
+            nodes[..start]
+                .iter()
+                .rposition(|node| node.depth < depth)
+                .filter(|&parent| nodes[parent].depth + 1 == depth)
+                .map(|parent| parent + 1)
+        };
+        spans.push(NodeSpan {
+            parent_scope,
+            own_scope: start + 1,
+            subtree_end: start + 1 + len,
+        });
+        recover_control_name(&mut nodes[start..=start + len], screen);
+    }
+    recover_sibling_names(nodes, &spans, screen);
+}
+
+#[derive(Clone, Copy)]
+struct NodeSpan {
+    parent_scope: Option<usize>,
+    own_scope: usize,
+    subtree_end: usize,
+}
+
+fn is_readable(text: &str) -> bool {
+    text.chars().any(|c| c != '\u{fffc}' && !c.is_whitespace())
+}
+
+fn is_control_eligible(control: &StructuredNode, screen: Option<ScreenSize>) -> bool {
+    control.flags.clickable
+        && control.flags.enabled
+        && !control.flags.scrollable
+        && control.text.is_none()
+        && control.content_desc.is_none()
+        && control.class_name.starts_with("android.")
+        && control.flags.password != Some(true)
+        && !lusor_format::is_editable(control)
+        && !is_page_container(control, screen)
+}
+
+fn has_state_conflict(control: &StructuredNode, candidate: &StructuredNode) -> bool {
+    candidate.flags.focused
+        || (candidate.flags.checked == Some(true) && control.flags.checked != Some(true))
+        || (candidate.flags.selected == Some(true) && control.flags.selected != Some(true))
+}
+
+fn has_disqualifying_descendant(nodes: &[StructuredNode]) -> bool {
+    nodes.iter().any(|node| {
+        node.flags.scrollable
+            || lusor_format::is_actionable(node)
+            || lusor_format::is_editable(node)
+            || node.flags.password == Some(true)
+    })
+}
+
+/// Names an unnamed clickable control from the text inside it.
+///
+/// `subtree` is the control followed by all its descendants. Text that belongs to another
+/// control in it, to an editable or password field, or to an omitted wrapper is never used.
+/// As in `phone map`, a child with a title ID wins, then the first text.
+fn recover_control_name(subtree: &mut [StructuredNode], screen: Option<ScreenSize>) {
+    let Some((control, inside)) = subtree.split_first_mut() else {
+        return;
+    };
+    if !is_control_eligible(control, screen) || inside.iter().any(|node| node.flags.scrollable) {
+        return;
+    }
+
+    let mut title: Option<&str> = None;
+    let mut first: Option<&str> = None;
+    let mut image: Option<&str> = None;
+    let mut path = vec![control.depth];
+    let mut skipped: Option<usize> = None;
+    for node in &*inside {
+        if skipped.is_some_and(|depth| node.depth > depth) {
+            continue;
+        }
+        skipped = None;
+        path.retain(|&depth| depth < node.depth);
+        // A gap in depth means that the real parent was left out of the capture.
+        let orphan = path.last().is_none_or(|&depth| depth + 1 != node.depth);
+        if orphan
+            || lusor_format::is_actionable(node)
+            || lusor_format::is_editable(node)
+            || node.flags.password == Some(true)
+        {
+            skipped = Some(node.depth);
+            continue;
+        }
+        path.push(node.depth);
+        // A focused, checked or selected child keeps its own line and state.
+        if has_state_conflict(control, node) || !bounds_contain(control.bounds, node.bounds) {
+            continue;
+        }
+        let desc = node.content_desc.as_deref().filter(|s| is_readable(s));
+        match node.class_name.as_str() {
+            "android.widget.TextView" => {
+                let Some(text) = node.text.as_deref().filter(|s| is_readable(s)).or(desc) else {
+                    continue;
+                };
+                if title.is_none() && has_title_id(node) {
+                    title = Some(text);
+                }
+                first = first.or(Some(text));
+            }
+            "android.widget.ImageView" => {
+                image = image.or_else(|| node.text.as_deref().filter(|s| is_readable(s)).or(desc));
+            }
+            _ => {}
+        }
+    }
+
+    let name = title.or(first).or(image).map(ToString::to_string);
+    control.text = name;
+}
+
+/// Names unnamed clickable overlay controls that have no descendant label by checking
+/// identical-bounds non-actionable sibling label nodes under the same parent.
+fn recover_sibling_names(
+    nodes: &mut [StructuredNode],
+    spans: &[NodeSpan],
+    screen: Option<ScreenSize>,
+) {
+    let eligible: Vec<usize> = (0..nodes.len())
+        .filter(|&i| {
+            spans[i].parent_scope.is_some()
+                && is_control_eligible(&nodes[i], screen)
+                && !has_disqualifying_descendant(&nodes[i + 1..spans[i].subtree_end])
+        })
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+
+    let mut siblings_by_parent: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, span) in spans.iter().enumerate() {
+        if let Some(parent_scope) = span.parent_scope {
+            siblings_by_parent
+                .entry(parent_scope)
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let recovered: Vec<(usize, String)> = eligible
+        .into_iter()
+        .filter_map(|control_idx| {
+            let parent_scope = spans[control_idx].parent_scope?;
+            let siblings = siblings_by_parent.get(&parent_scope)?;
+            find_sibling_overlay_name(nodes, spans, control_idx, siblings)
+                .map(|name| (control_idx, name.to_string()))
+        })
+        .collect();
+
+    for (control_idx, name) in recovered {
+        nodes[control_idx].text = Some(name);
+    }
+}
+
+fn find_sibling_overlay_name<'a>(
+    nodes: &'a [StructuredNode],
+    spans: &[NodeSpan],
+    control_idx: usize,
+    siblings: &[usize],
+) -> Option<&'a str> {
+    let control = &nodes[control_idx];
+    let mut title: Option<&str> = None;
+    let mut first: Option<&str> = None;
+    let mut image: Option<&str> = None;
+
+    for &sib_idx in siblings {
+        if sib_idx == control_idx {
+            continue;
+        }
+        let sib = &nodes[sib_idx];
+        if sib.bounds != control.bounds
+            || lusor_format::is_actionable(sib)
+            || lusor_format::is_editable(sib)
+            || sib.flags.password == Some(true)
+            || has_state_conflict(control, sib)
+        {
+            continue;
+        }
+        let sib_end = spans[sib_idx].subtree_end;
+        if has_disqualifying_descendant(&nodes[sib_idx + 1..sib_end]) {
+            continue;
+        }
+        match sib.class_name.as_str() {
+            "android.widget.TextView" => {
+                if let Some(text) = readable_text_or_desc(sib) {
+                    if title.is_none() && has_title_id(sib) {
+                        title = Some(text);
+                    }
+                    first = first.or(Some(text));
+                }
+            }
+            "android.view.View" => {
+                if let Some(desc) = sib.content_desc.as_deref().filter(|s| is_readable(s)) {
+                    first = first.or(Some(desc));
+                } else {
+                    collect_sibling_view_child_label(
+                        nodes, spans, control, sib_idx, &mut title, &mut first,
+                    );
+                }
+            }
+            "android.widget.ImageView" => {
+                image = image.or_else(|| sib.content_desc.as_deref().filter(|s| is_readable(s)));
+            }
+            _ => {}
+        }
+    }
+
+    title.or(first).or(image)
+}
+
+fn readable_text_or_desc(node: &StructuredNode) -> Option<&str> {
+    let desc = node.content_desc.as_deref().filter(|s| is_readable(s));
+    node.text.as_deref().filter(|s| is_readable(s)).or(desc)
+}
+
+fn collect_sibling_view_child_label<'a>(
+    nodes: &'a [StructuredNode],
+    spans: &[NodeSpan],
+    control: &StructuredNode,
+    sib_idx: usize,
+    title: &mut Option<&'a str>,
+    first: &mut Option<&'a str>,
+) {
+    let sib = &nodes[sib_idx];
+    let sib_scope = spans[sib_idx].own_scope;
+    for child_idx in (sib_idx + 1)..spans[sib_idx].subtree_end {
+        if spans[child_idx].parent_scope != Some(sib_scope) {
+            continue;
+        }
+        let child = &nodes[child_idx];
+        if child.class_name != "android.widget.TextView"
+            || has_state_conflict(control, child)
+            || !bounds_contain(sib.bounds, child.bounds)
+        {
+            continue;
+        }
+        let Some(text) = readable_text_or_desc(child) else {
+            continue;
+        };
+        if title.is_none() && has_title_id(child) {
+            *title = Some(text);
+        }
+        *first = first.or(Some(text));
+    }
+}
+
+fn has_title_id(node: &StructuredNode) -> bool {
+    node.resource_id.as_deref().is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        lower.ends_with("/title") || lower.ends_with("_title")
+    })
+}
+
+/// Lists and pages are not rows. Same classes and 55% height limit as in `phone map`.
+fn is_page_container(node: &StructuredNode, screen: Option<ScreenSize>) -> bool {
+    let class = node.class_name.to_ascii_lowercase();
+    let height = i64::from(node.bounds.bottom) - i64::from(node.bounds.top);
+    [
+        "scrollview",
+        "recyclerview",
+        "listview",
+        "gridview",
+        "viewpager",
+        "webview",
+    ]
+    .iter()
+    .any(|name| class.contains(name))
+        || screen.is_some_and(|size| height * 100 >= i64::from(size.height.max(1)) * 55)
+}
+
+const fn bounds_contain(outer: Bounds, inner: Bounds) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+struct ScopeTracker {
+    spans: Vec<NodeSpan>,
+    scopes: Vec<usize>,
+    next_scope: usize,
+}
+
+impl ScopeTracker {
+    const fn new() -> Self {
+        Self {
+            spans: Vec::new(),
+            scopes: Vec::new(),
+            next_scope: 1,
+        }
+    }
+
+    fn alloc_scope(&mut self) -> usize {
+        let scope = self.next_scope;
+        self.next_scope += 1;
+        scope
+    }
+
+    fn on_hierarchy(&mut self, token: &TagToken<'_>) {
+        if token.closing {
+            self.scopes.pop();
+        } else if !token.self_closing {
+            let scope = self.alloc_scope();
+            self.scopes.push(scope);
+        }
+    }
+
+    fn record_node(&mut self, own_scope: usize, subtree_end: usize) {
+        self.spans.push(NodeSpan {
+            parent_scope: Some(self.scopes.last().copied().unwrap_or(0)),
+            own_scope,
+            subtree_end,
+        });
+    }
+    fn on_node_close(
+        &mut self,
+        index: Option<usize>,
+        nodes: &mut [StructuredNode],
+        screen: ScreenSize,
+    ) {
+        self.scopes.pop();
+        if let Some(idx) = index {
+            self.spans[idx].subtree_end = nodes.len();
+            recover_control_name(&mut nodes[idx..], Some(screen));
+        }
+    }
+}
+
+const fn rotated_screen(screen_input: Option<ScreenSize>, rotation: u32) -> Option<ScreenSize> {
+    match screen_input {
+        Some(size) if rotation % 2 == 1 => Some(ScreenSize::new(size.height, size.width)),
+        other => other,
+    }
+}
+
+fn handle_window_token(
+    token: &TagToken<'_>,
+    selected_windows: Option<&[bool]>,
+    window_index: &mut usize,
+    open_windows: &mut Vec<bool>,
+) {
+    if token.closing {
+        open_windows.pop();
+        return;
+    }
+    if !token.self_closing {
+        let keep = selected_windows
+            .and_then(|selected| selected.get(*window_index))
+            .copied()
+            .unwrap_or(false);
+        open_windows.push(keep);
+    }
+    *window_index += 1;
+}
+
 fn parse_uiautomator_internal(
     xml: &str,
     screen_input: Option<ScreenSize>,
     apply_rotation: bool,
     collect_nodes: bool,
     collect_packages: bool,
+    mut raw_elements: Option<&mut Vec<InteractElement>>,
 ) -> ParsedHierarchy {
+    let screen_input = screen_input.filter(|s| s.width > 0 && s.height > 0);
     let mut rotation = 0u32;
     let mut saw_hierarchy = false;
     let mut screen = screen_input;
     let mut effective = screen.unwrap_or(ScreenSize::new(u32::MAX, u32::MAX));
 
-    let mut nodes = Vec::new();
-    let mut kept: Vec<bool> = Vec::new();
-    let mut depth: isize = -1;
+    let mut nodes: Vec<StructuredNode> = Vec::new();
+    let mut tracker = ScopeTracker::new();
+    // Keep omitted ancestors on the stack so a visible grandchild cannot become a child.
+    let mut parents: Vec<Option<usize>> = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut system_ui_count = 0usize;
@@ -604,16 +982,12 @@ fn parse_uiautomator_internal(
             continue;
         }
         if token.name == "window" {
-            if token.closing {
-                open_windows.pop();
-            } else {
-                if !token.self_closing {
-                    open_windows.push(selected_windows.as_ref().is_some_and(|selected| {
-                        selected.get(window_index).copied().unwrap_or(false)
-                    }));
-                }
-                window_index += 1;
-            }
+            handle_window_token(
+                &token,
+                selected_windows.as_deref(),
+                &mut window_index,
+                &mut open_windows,
+            );
             continue;
         }
         if open_windows.last() == Some(&false) {
@@ -621,65 +995,66 @@ fn parse_uiautomator_internal(
         }
 
         if token.name == "hierarchy" {
+            if raw_elements.is_some() {
+                tracker.on_hierarchy(&token);
+            }
             if apply_rotation && !token.closing && !saw_hierarchy {
                 saw_hierarchy = true;
                 rotation = parse_rotation_attr(token.attrs_raw).unwrap_or(0);
-                screen = screen_input.map(|size| {
-                    if rotation % 2 == 1 {
-                        ScreenSize::new(size.height, size.width)
-                    } else {
-                        size
-                    }
-                });
+                screen = rotated_screen(screen_input, rotation);
                 effective = screen.unwrap_or(ScreenSize::new(u32::MAX, u32::MAX));
             }
             continue;
         }
 
         if token.closing {
-            depth -= 1;
+            if let Some(popped) = parents.pop() {
+                if raw_elements.is_some() {
+                    tracker.on_node_close(popped, &mut nodes, effective);
+                }
+            }
             continue;
         }
-        depth += 1;
 
         let attrs = RawNodeAttrs::parse(token.attrs_raw);
         let bounds = attrs
             .bounds
             .and_then(|raw| parse_bounds(&unescape_xml(raw)));
         let visible = bounds.map_or(0, |b| visibility_pct(b, effective));
-        let is_kept = bounds.is_some() && visible > 0;
-
-        if collect_nodes {
-            if let Ok(u_depth) = usize::try_from(depth) {
-                if u_depth >= kept.len() {
-                    kept.resize(u_depth + 1, false);
-                }
-                kept[u_depth] = is_kept;
-            }
-        }
-
+        let mut index = None;
+        let own_scope = raw_elements.as_ref().map_or(0, |_| tracker.alloc_scope());
         if let Some(bounds) = bounds.filter(|_| visible > 0) {
             if collect_packages {
                 record_package(attrs.package, &mut counts, &mut order, &mut system_ui_count);
             }
-
             if collect_nodes {
-                let u_depth = usize::try_from(depth).unwrap_or(0);
-                let parent_kept = u_depth > 0 && kept.get(u_depth - 1).copied().unwrap_or(false);
-                nodes.push(build_structured_node(
+                index = Some(nodes.len());
+                let node = build_structured_node(
                     nodes.len() + 1,
                     &attrs,
                     bounds,
-                    u_depth,
+                    parents.len(),
                     visible,
-                    parent_kept,
-                ));
+                    parents.last().is_some_and(Option::is_some),
+                );
+                if let Some(elements) = &mut raw_elements {
+                    elements.push(InteractElement::from_structured_node(&node));
+                    tracker.record_node(own_scope, nodes.len() + 1);
+                }
+                nodes.push(node);
             }
         }
 
-        if token.self_closing {
-            depth -= 1;
+        if collect_nodes && !token.self_closing {
+            parents.push(index);
+            if raw_elements.is_some() {
+                tracker.scopes.push(own_scope);
+            }
         }
+    }
+
+    if raw_elements.is_some() {
+        recover_sibling_names(&mut nodes, &tracker.spans, Some(effective));
     }
 
     ParsedHierarchy {
@@ -701,19 +1076,35 @@ pub fn parse_uiautomator_hierarchy(
     xml: &str,
     physical_screen: Option<ScreenSize>,
 ) -> ParsedHierarchy {
-    parse_uiautomator_internal(xml, physical_screen, true, true, true)
+    parse_uiautomator_internal(xml, physical_screen, true, true, true, None)
+}
+
+/// Build one Android snapshot. Capture raw elements before naming wrappers
+/// in the display tree so selectors still match exactly the original nodes.
+#[must_use]
+pub fn parse_uiautomator_snapshot(xml: &str, physical_screen: Option<ScreenSize>) -> RawScreen {
+    let mut elements = Vec::new();
+    let parsed =
+        parse_uiautomator_internal(xml, physical_screen, true, true, true, Some(&mut elements));
+    let formatted = format_elements(&parsed.nodes, &FormatOptions::default());
+    RawScreen {
+        size: parsed.screen,
+        app: parsed.package_name,
+        elements,
+        formatted: Some(formatted.elements),
+    }
 }
 
 /// Infers the dominant visible Android package name from a `uiautomator` XML dump.
 #[must_use]
 pub fn uiautomator_package(xml: &str, screen: ScreenSize) -> Option<String> {
-    parse_uiautomator_internal(xml, Some(screen), false, false, true).package_name
+    parse_uiautomator_internal(xml, Some(screen), false, false, true, None).package_name
 }
 
 /// Parses an Android `uiautomator` XML hierarchy into visible [`StructuredNode`] items.
 #[must_use]
 pub fn parse_uiautomator_xml(xml: &str, screen: ScreenSize) -> Vec<StructuredNode> {
-    parse_uiautomator_internal(xml, Some(screen), false, true, false).nodes
+    parse_uiautomator_internal(xml, Some(screen), false, true, false, None).nodes
 }
 
 #[cfg(test)]
@@ -980,5 +1371,185 @@ mod tests {
 
         assert!(has_active_window(&xml));
         assert_eq!(visible_texts(&xml), ["Allow"]);
+    }
+
+    #[test]
+    fn recovers_sibling_overlay_labels_without_crossing_windows_or_overriding_descendants() {
+        let xml = r#"<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">
+    <node class="android.view.View" content-desc="Filter" enabled="true" bounds="[45,256][169,380]" />
+    <node class="android.widget.Button" clickable="true" enabled="true" bounds="[45,256][169,380]" />
+    <node class="android.view.View" enabled="true" bounds="[180,256][394,380]">
+      <node class="android.widget.TextView" text="Price" enabled="true" bounds="[225,298][309,339]" />
+    </node>
+    <node class="android.widget.Button" clickable="true" enabled="true" bounds="[180,256][394,380]" />
+    <node class="android.widget.TextView" text="Sibling" enabled="true" bounds="[45,400][300,480]" />
+    <node class="android.widget.Button" clickable="true" enabled="true" bounds="[45,400][300,480]">
+      <node class="android.widget.TextView" text="OwnChild" enabled="true" bounds="[45,400][300,480]" />
+    </node>
+  </node>
+</hierarchy>"#;
+        let screen = Some(ScreenSize::new(1080, 2400));
+        let snap = parse_uiautomator_snapshot(xml, screen);
+        let formatted = snap.formatted.as_deref().unwrap_or("");
+        assert!(formatted.contains("<Button /> \"Filter\""), "{formatted}");
+        assert!(formatted.contains("<Button /> \"Price\""), "{formatted}");
+        assert!(formatted.contains("<Button /> \"OwnChild\""), "{formatted}");
+        assert!(!formatted.contains("<Button /> \"Sibling\""), "{formatted}");
+        assert!(snap.elements[2].text.is_none());
+        assert!(snap.elements[5].text.is_none());
+
+        let mut flat = parse_uiautomator_xml(xml, ScreenSize::new(1080, 2400));
+        recover_control_names(&mut flat, screen);
+        assert_eq!(flat[2].text.as_deref(), Some("Filter"));
+        assert_eq!(flat[5].text.as_deref(), Some("Price"));
+        assert_eq!(flat[7].text.as_deref(), Some("OwnChild"));
+
+        // Identical-bounds nodes in different windows must not share sibling labels.
+        let popup = r#"<window active="false" layer="2" type="TYPE_APPLICATION"><hierarchy rotation="0"><node class="android.widget.TextView" package="com.example.shop" text="PopupLabel" enabled="true" bounds="[45,256][169,380]" /></hierarchy></window>"#;
+        let multi = format!(
+            r#"<displays><display id="0"><window title="Shop" active="true" layer="1" type="TYPE_APPLICATION">{popup}<hierarchy rotation="0"><node class="android.widget.Button" package="com.example.shop" clickable="true" enabled="true" bounds="[45,256][169,380]" /></hierarchy></window></display></displays>"#
+        );
+        let multi_snap = parse_uiautomator_snapshot(&multi, screen);
+        let multi_fmt = multi_snap.formatted.as_deref().unwrap_or("");
+        assert!(
+            !multi_fmt.contains("<Button /> \"PopupLabel\""),
+            "{multi_fmt}"
+        );
+    }
+
+    struct StaticScreenBackend {
+        screen: RawScreen,
+        taps: Vec<crate::interact::Point>,
+    }
+
+    impl crate::interact::InteractBackend for StaticScreenBackend {
+        fn platform(&self) -> lusor_format::Platform {
+            lusor_format::Platform::Android
+        }
+
+        fn read_screen(&mut self) -> Result<RawScreen, String> {
+            Ok(self.screen.clone())
+        }
+
+        fn tap(&mut self, point: crate::interact::Point) -> Result<(), String> {
+            self.taps.push(point);
+            Ok(())
+        }
+
+        fn type_text(&mut self, _text: &str, _clear: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_value(
+            &mut self,
+            _frame: crate::interact::Frame,
+            _value: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn swipe(
+            &mut self,
+            _start: crate::interact::Point,
+            _end: crate::interact::Point,
+            _duration_ms: u32,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn key(&mut self, _key: Option<&str>, _key_code: Option<u32>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn back(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn home(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn recent(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn open_app(&mut self, _app: &str, _activity: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn spinner_dropdown_snapshot_preserves_physical_display_size_and_allows_tap_text() {
+        let xml = r#"<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout" package="com.example.video" enabled="true" bounds="[420,978][888,1266]">
+    <node class="android.widget.ListView" package="com.example.video" scrollable="false" enabled="true" bounds="[420,978][888,1266]">
+      <node class="android.widget.CheckedTextView" package="com.example.video" text="Auto" clickable="true" enabled="true" bounds="[420,978][888,1122]" />
+      <node class="android.widget.CheckedTextView" package="com.example.video" text="Higher picture quality" clickable="true" enabled="true" bounds="[420,1122][888,1266]" />
+      <node class="android.widget.CheckedTextView" package="com.example.video" text="Data saver" clickable="true" enabled="true" bounds="[420,1266][960,1410]" />
+    </node>
+  </node>
+</hierarchy>"#;
+        let screen = ScreenSize::new(1080, 2400);
+        let snap = parse_uiautomator_snapshot(xml, Some(screen));
+        assert_eq!(snap.size, Some(screen));
+
+        let mut engine = crate::interact::InteractEngine::new(StaticScreenBackend {
+            screen: snap,
+            taps: Vec::new(),
+        });
+        let target_a = crate::interact::Target::Selector(crate::interact::Selector::text(
+            "Higher picture quality",
+        ));
+        let tapped_a = engine.tap(&target_a).expect("tap spinner item inside root");
+        assert_eq!(tapped_a.point, crate::interact::Point { x: 654, y: 1194 });
+
+        let target_b =
+            crate::interact::Target::Selector(crate::interact::Selector::text("Data saver"));
+        let tapped_b = engine
+            .tap(&target_b)
+            .expect("tap spinner item extending past popup root bounds");
+        assert_eq!(tapped_b.point, crate::interact::Point { x: 690, y: 1338 });
+        assert_eq!(
+            engine.backend().taps,
+            vec![
+                crate::interact::Point { x: 654, y: 1194 },
+                crate::interact::Point { x: 690, y: 1338 },
+            ]
+        );
+    }
+
+    #[test]
+    fn tall_scroll_container_clips_visibility_to_physical_display_size() {
+        let xml = r#"<hierarchy rotation="0">
+  <node class="androidx.recyclerview.widget.RecyclerView" package="com.example.video" scrollable="true" enabled="true" bounds="[0,0][1080,4642]">
+    <node class="android.widget.TextView" package="com.example.video" text="Top Video" clickable="true" enabled="true" bounds="[48,300][1032,420]" />
+    <node class="android.widget.TextView" package="com.example.video" text="Edge Video" clickable="true" enabled="true" bounds="[48,2300][1032,2500]" />
+    <node class="android.widget.TextView" package="com.example.video" text="Offscreen Video" clickable="true" enabled="true" bounds="[48,2600][1032,2720]" />
+  </node>
+</hierarchy>"#;
+        let screen = ScreenSize::new(1080, 2400);
+        let parsed = parse_uiautomator_hierarchy(xml, Some(screen));
+        assert_eq!(parsed.screen, Some(screen));
+        assert_eq!(parsed.nodes.len(), 3);
+        assert_eq!(parsed.nodes[0].visibility_pct.to_bits(), 51.0_f64.to_bits());
+        assert_eq!(parsed.nodes[1].text.as_deref(), Some("Top Video"));
+        assert_eq!(
+            parsed.nodes[1].visibility_pct.to_bits(),
+            100.0_f64.to_bits()
+        );
+        assert_eq!(parsed.nodes[2].text.as_deref(), Some("Edge Video"));
+        assert_eq!(parsed.nodes[2].visibility_pct.to_bits(), 50.0_f64.to_bits());
+    }
+
+    #[test]
+    fn zero_physical_screen_does_not_drop_visible_nodes() {
+        let xml = r#"<hierarchy rotation="0">
+  <node class="android.widget.Button" package="com.example.app" text="Continue" clickable="true" enabled="true" bounds="[100,200][500,320]" />
+</hierarchy>"#;
+        let parsed = parse_uiautomator_hierarchy(xml, Some(ScreenSize::new(0, 0)));
+        assert_eq!(parsed.screen, None);
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].text.as_deref(), Some("Continue"));
     }
 }

@@ -1,0 +1,725 @@
+{
+  "schemaVersion": 1,
+  "app": "com.ubercab.eats",
+  "platform": "android",
+  "sanitized": true,
+  "screens": [
+    {
+      "key": "k0f6a26f93dcf69ce11ae375b4268c492",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",9],[\"LinearLayout\",2],[\"ScrollView\",1],[\"ViewGroup\",4]],6]",
+      "controls": [
+        "Back",
+        "Clear",
+        "Uber One",
+        "Offers",
+        "Under 30 min",
+        "See all",
+        "Fastest",
+        "#2 most ordered 5– mini taquitos al pastor $18.99",
+        "Add item",
+        "6#.3.Quesabirrias/w/consome- $20.99, 94% liked rate, by 35 ratings",
+        "Quick Add . 1 in cart.",
+        "#1 most ordered Number #2#one-Quesa Birria Taco $5.99"
+      ]
+    },
+    {
+      "key": "kbb27e9f0c9a6553f7693439f44632905",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",10],[\"LinearLayout\",2],[\"ScrollView\",1],[\"UberComposeView\",1],[\"View\",10],[\"ViewGroup\",4]],6]",
+      "controls": []
+    },
+    {
+      "key": "ka9b785cc157856de8ce5fc4e80c0e0b3",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",5],[\"LinearLayout\",2],[\"ScrollView\",1],[\"View\",1]],4]",
+      "controls": [
+        "Continue",
+        "Not now"
+      ]
+    },
+    {
+      "key": "kcace6a14c46468341578d9b81a635b71",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",5],[\"EditText\",1],[\"FrameLayout\",5],[\"Image\",1],[\"LinearLayout\",3],[\"Spinner\",1],[\"TextView\",7],[\"View\",9],[\"ViewGroup\",3],[\"WebView\",2]],18]",
+      "controls": [
+        "Continue with Passkeys",
+        "Continue",
+        "Continue with Google, opens in new window",
+        "Continue with Email",
+        "Find my account"
+      ]
+    },
+    {
+      "key": "kb0ee9bacddefb3c8cae0bd7910cb961b",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",5],[\"LinearLayout\",3],[\"ViewGroup\",3],[\"WebView\",1]],6]",
+      "controls": []
+    },
+    {
+      "key": "k614d68f139b60e10b4730ba823d1cce8",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"FrameLayout\",6],[\"ImageView\",2],[\"LinearLayout\",3],[\"RelativeLayout\",1],[\"TextView\",1],[\"ViewGroup\",5]],7]",
+      "controls": [
+        "Continue"
+      ]
+    },
+    {
+      "key": "k4e132a286eefbe6155e33385fcdb0557",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",10],[\"LinearLayout\",2],[\"ScrollView\",1],[\"View\",1],[\"ViewGroup\",4]],6]",
+      "controls": [
+        "Back",
+        "Clear"
+      ]
+    },
+    {
+      "key": "k0114c731ab78cba4e37ab5387b378beb",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",2],[\"FrameLayout\",16],[\"LinearLayout\",4],[\"ListView\",2],[\"TabWidget\",1],[\"TextView\",9],[\"View\",17],[\"ViewGroup\",5],[\"WebView\",2]],9]",
+      "controls": [
+        "Close",
+        "Add item"
+      ]
+    },
+    {
+      "key": "k6339b974f182bba2d7f89e295479dced",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",10],[\"LinearLayout\",2],[\"ScrollView\",1],[\"UberComposeView\",1],[\"View\",22],[\"ViewGroup\",4]],6]",
+      "controls": []
+    },
+    {
+      "key": "k491746a37fcf5f47339f69d4ec0da5d0",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",2],[\"FrameLayout\",16],[\"LinearLayout\",4],[\"ListView\",2],[\"TabWidget\",1],[\"TextView\",3],[\"View\",12],[\"ViewGroup\",5],[\"WebView\",2]],9]",
+      "controls": [
+        "Close",
+        "Shiitake Al Pastor Taco $4.00 Earn $5 Uber Cash for photo",
+        "Shiitake Tomatillo Taco $4.00"
+      ]
+    },
+    {
+      "key": "kfbf327728f07050e03786b96b33b7bd8",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"FrameLayout\",9],[\"LinearLayout\",2],[\"ScrollView\",1],[\"TextView\",2],[\"UberComposeView\",1],[\"View\",10],[\"ViewGroup\",2]],3]",
+      "controls": []
+    },
+    {
+      "key": "kebe13aaf6c78d2645cb4da4c15c4619c",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",3],[\"FrameLayout\",9],[\"LinearLayout\",4],[\"ListView\",3],[\"TextView\",5],[\"View\",10],[\"ViewGroup\",4],[\"WebView\",2]],8]",
+      "controls": [
+        "Close",
+        "Search for an address",
+        "Set home",
+        "Set work",
+        "Add label",
+        "Schedule"
+      ]
+    },
+    {
+      "key": "k6a73c7fda1fea227f413e42bbcfac41a",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",3],[\"LinearLayout\",2],[\"TextView\",1],[\"ViewGroup\",3]],4]",
+      "controls": []
+    },
+    {
+      "key": "k31147bd676c58815bc81668d6bb86bbe",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",7],[\"LinearLayout\",2],[\"ViewGroup\",1]],2]",
+      "controls": []
+    },
+    {
+      "key": "kc55a52cef95991bd968cc4e9905fd556",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",4],[\"FrameLayout\",9],[\"LinearLayout\",4],[\"ListView\",2],[\"TextView\",7],[\"View\",10],[\"ViewGroup\",4],[\"WebView\",2]],8]",
+      "controls": [
+        "Close",
+        "Search for an address",
+        "Set home",
+        "Set work",
+        "Add label",
+        "Turn on",
+        "Schedule"
+      ]
+    },
+    {
+      "key": "kcf1c7d71ddb295cbdcf18fb0b6a2a878",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",3],[\"FrameLayout\",9],[\"LinearLayout\",4],[\"ListView\",2],[\"TextView\",4],[\"View\",10],[\"ViewGroup\",4],[\"WebView\",2]],8]",
+      "controls": [
+        "Close",
+        "Search for an address",
+        "Set home",
+        "Set work",
+        "Add label",
+        "Schedule"
+      ]
+    },
+    {
+      "key": "k9f782d949ff882bce39714ceadf723d7",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",3],[\"EditText\",1],[\"FrameLayout\",9],[\"LinearLayout\",4],[\"ListView\",3],[\"TextView\",3],[\"View\",18],[\"ViewGroup\",4],[\"WebView\",2]],9]",
+      "controls": [
+        "Close",
+        "Search for an address",
+        "Set home",
+        "Set work",
+        "Add label"
+      ]
+    },
+    {
+      "key": "kbb4f9608f0975e8181d53e1445090e66",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",3],[\"EditText\",1],[\"FrameLayout\",9],[\"LinearLayout\",4],[\"ListView\",3],[\"TextView\",3],[\"View\",17],[\"ViewGroup\",4],[\"WebView\",2]],9]",
+      "controls": [
+        "Search for an address",
+        "Set home",
+        "Set work",
+        "Add label",
+        "Close",
+        "Clear input"
+      ]
+    },
+    {
+      "key": "k0e35c35def36ad4536c2b03311c6c38a",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",2],[\"FrameLayout\",9],[\"LinearLayout\",4],[\"ListView\",2],[\"TextView\",5],[\"View\",9],[\"ViewGroup\",4],[\"WebView\",2]],8]",
+      "controls": [
+        "Search for an address",
+        "Set home",
+        "Set work",
+        "Add label",
+        "Schedule"
+      ]
+    },
+    {
+      "key": "k1729c36fb297c035732ad72bd6d95559",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",5],[\"FrameLayout\",9],[\"LinearLayout\",4],[\"ListView\",2],[\"TextView\",14],[\"View\",21],[\"ViewGroup\",4],[\"WebView\",2]],8]",
+      "controls": [
+        "Search for an address",
+        "Set home",
+        "Set work",
+        "Add label",
+        "Schedule",
+        "Back",
+        "Start shopping",
+        "I'm not at a hotel"
+      ]
+    },
+    {
+      "key": "kb04eb37517efe43acedf68809440c4db",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",2],[\"FrameLayout\",12],[\"ImageView\",1],[\"LinearLayout\",7],[\"ScrollView\",2],[\"TextView\",1],[\"UberComposeView\",1],[\"View\",7],[\"ViewGroup\",7]],13]",
+      "controls": [
+        "Add Payment Method Now",
+        "Do it Later"
+      ]
+    },
+    {
+      "key": "k16c04046497fd2c075b5110b7ddf3cf5",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"EditText\",1],[\"FrameLayout\",5],[\"LinearLayout\",3],[\"TextView\",3],[\"View\",4],[\"ViewGroup\",3],[\"WebView\",2]],9]",
+      "controls": []
+    },
+    {
+      "key": "k6bee9eb61de9bf35d5dcb443dd759091",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"EditText\",4],[\"FrameLayout\",5],[\"LinearLayout\",3],[\"TextView\",4],[\"View\",4],[\"ViewGroup\",3],[\"WebView\",2]],13]",
+      "controls": [
+        "Resend"
+      ]
+    },
+    {
+      "key": "k9e8c602fc2c91a6f89114c7d960302b0",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"EditText\",4],[\"FrameLayout\",6],[\"LinearLayout\",3],[\"TextView\",4],[\"View\",5],[\"ViewGroup\",3],[\"WebView\",2]],13]",
+      "controls": [
+        "Resend"
+      ]
+    },
+    {
+      "key": "k63edd4ca2e845da469be4a231446ca97",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"EditText\",4],[\"FrameLayout\",7],[\"ImageButton\",1],[\"LinearLayout\",8],[\"RelativeLayout\",1],[\"TextView\",7],[\"View\",4],[\"ViewGroup\",3],[\"WebView\",2]],16]",
+      "controls": [
+        "Resend",
+        "More options"
+      ]
+    },
+    {
+      "key": "k66735bc53eedcfbf03a79f95d4afe9db",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",5],[\"LinearLayout\",3],[\"TextView\",2],[\"View\",2],[\"ViewGroup\",3],[\"WebView\",2]],7]",
+      "controls": []
+    },
+    {
+      "key": "ka83205eae28d1fd71a512a35f49921fd",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",3],[\"FrameLayout\",5],[\"LinearLayout\",3],[\"TextView\",10],[\"ToggleButton\",1],[\"View\",8],[\"ViewGroup\",3],[\"WebView\",2]],14]",
+      "controls": [
+        "Click here if you're under 18.",
+        "I agree",
+        "Back",
+        "Next"
+      ]
+    },
+    {
+      "key": "k91c0a5eb0f83c04d81e7c921b6712192",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"FrameLayout\",7],[\"ImageView\",2],[\"LinearLayout\",3],[\"RelativeLayout\",1],[\"TextView\",1],[\"ViewGroup\",5]],8]",
+      "controls": [
+        "Continue"
+      ]
+    },
+    {
+      "key": "ke1b2acbb28591da7c14e302282eca29f",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"FrameLayout\",9],[\"LinearLayout\",3],[\"RadioButton\",2],[\"RadioGroup\",1],[\"TextView\",3],[\"UberComposeView\",1],[\"View\",4],[\"ViewGroup\",7],[\"WebView\",2]],8]",
+      "controls": [
+        "Phone Provide a phone number to use at log in Recommended",
+        "Passkey Passkeys allow you to log in with your face, fingerprint, or device pin",
+        "Next"
+      ]
+    },
+    {
+      "key": "k4404a77204ca78485fbbc6c8fa5c211a",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"EditText\",2],[\"FrameLayout\",9],[\"ImageButton\",1],[\"LinearLayout\",4],[\"TextView\",8],[\"UberComposeView\",1],[\"View\",8],[\"ViewGroup\",8],[\"WebView\",2]],10]",
+      "controls": [
+        "Back",
+        "Update"
+      ]
+    },
+    {
+      "key": "k5fabbde9c8eb5d3c60aaf3ebdd22d113",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",10],[\"ImageView\",1],[\"LinearLayout\",5],[\"ScrollView\",1],[\"TextView\",1],[\"UberComposeView\",1],[\"View\",6],[\"ViewGroup\",7]],7]",
+      "controls": []
+    },
+    {
+      "key": "ka07c9af8230f1f67d30786c654b17752",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",10],[\"LinearLayout\",2],[\"View\",2],[\"ViewGroup\",2],[\"WebView\",1]],5]",
+      "controls": []
+    },
+    {
+      "key": "kc483052da041d10f42ef995399ae6eca",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",2],[\"FrameLayout\",16],[\"LinearLayout\",4],[\"ListView\",1],[\"TextView\",3],[\"View\",8],[\"ViewGroup\",7],[\"WebView\",2]],11]",
+      "controls": [
+        "Chinese",
+        "Mexican",
+        "Greek",
+        "Japanese",
+        "Indian",
+        "American",
+        "Thai",
+        "Italian",
+        "Continue",
+        "Skip"
+      ]
+    },
+    {
+      "key": "k7f0daa685d47a9de9ebdd896202244a9",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",2],[\"FrameLayout\",16],[\"LinearLayout\",4],[\"ListView\",1],[\"TextView\",16],[\"ToggleButton\",6],[\"View\",14],[\"ViewGroup\",7],[\"WebView\",2]],22]",
+      "controls": [
+        "Chinese",
+        "Mexican",
+        "Greek",
+        "Japanese",
+        "Indian",
+        "American",
+        "Thai",
+        "Italian",
+        "Offers",
+        "Local spots",
+        "National brands",
+        "Quick delivery",
+        "Grocery and convenience",
+        "Something else",
+        "Continue",
+        "Skip"
+      ]
+    },
+    {
+      "key": "k943ffe1a1a34f84b15c812e9f4e01908",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",3],[\"FrameLayout\",16],[\"Image\",4],[\"LinearLayout\",4],[\"ProgressBar\",1],[\"TextView\",26],[\"ToggleButton\",6],[\"View\",21],[\"ViewGroup\",7],[\"WebView\",2]],22]",
+      "controls": [
+        "Offers",
+        "Local spots",
+        "National brands",
+        "Quick delivery",
+        "Grocery and convenience",
+        "Something else",
+        "Continue",
+        "Skip",
+        "Start shopping"
+      ]
+    },
+    {
+      "key": "k3cb0e020c95e88a7e188d12308323c7e",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"Button\",1],[\"FrameLayout\",16],[\"Image\",4],[\"LinearLayout\",4],[\"TextView\",14],[\"View\",10],[\"ViewGroup\",7],[\"WebView\",2]],11]",
+      "controls": [
+        "Start shopping"
+      ]
+    },
+    {
+      "key": "k521945b5baf555266910b879a11f9636",
+      "app": "com.ubercab.eats",
+      "title": "",
+      "layout": "[\"com.ubercab.eats\",[[\"FrameLayout\",3],[\"LinearLayout\",16],[\"TextView\",1],[\"View\",18],[\"ViewGroup\",3]],8]",
+      "controls": []
+    }
+  ],
+  "edges": [
+    {
+      "from": "kbb27e9f0c9a6553f7693439f44632905",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search tab, 2 of 5"
+      },
+      "to": "k0f6a26f93dcf69ce11ae375b4268c492",
+      "count": 3
+    },
+    {
+      "from": "k6bee9eb61de9bf35d5dcb443dd759091",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "9"
+      },
+      "to": "k9e8c602fc2c91a6f89114c7d960302b0",
+      "count": 3
+    },
+    {
+      "from": "ka9b785cc157856de8ce5fc4e80c0e0b3",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Not now"
+      },
+      "to": "kbb27e9f0c9a6553f7693439f44632905",
+      "count": 2
+    },
+    {
+      "from": "k614d68f139b60e10b4730ba823d1cce8",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Continue"
+      },
+      "to": "kb0ee9bacddefb3c8cae0bd7910cb961b",
+      "count": 2
+    },
+    {
+      "from": "k6339b974f182bba2d7f89e295479dced",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "BREAKFAST BURRITOS $10.00"
+      },
+      "to": "k0f6a26f93dcf69ce11ae375b4268c492",
+      "count": 1
+    },
+    {
+      "from": "k6339b974f182bba2d7f89e295479dced",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Taqueria Dona Juanita"
+      },
+      "to": "k0f6a26f93dcf69ce11ae375b4268c492",
+      "count": 1
+    },
+    {
+      "from": "k6339b974f182bba2d7f89e295479dced",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Birrieria Mama Rosa"
+      },
+      "to": "k0f6a26f93dcf69ce11ae375b4268c492",
+      "count": 1
+    },
+    {
+      "from": "kebe13aaf6c78d2645cb4da4c15c4619c",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k6a73c7fda1fea227f413e42bbcfac41a",
+      "count": 1
+    },
+    {
+      "from": "kfbf327728f07050e03786b96b33b7bd8",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Try again"
+      },
+      "to": "k31147bd676c58815bc81668d6bb86bbe",
+      "count": 1
+    },
+    {
+      "from": "k0114c731ab78cba4e37ab5387b378beb",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Speciality Burritos"
+      },
+      "to": "k491746a37fcf5f47339f69d4ec0da5d0",
+      "count": 1
+    },
+    {
+      "from": "kc55a52cef95991bd968cc4e9905fd556",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "kbb27e9f0c9a6553f7693439f44632905",
+      "count": 1
+    },
+    {
+      "from": "ka83205eae28d1fd71a512a35f49921fd",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Next"
+      },
+      "to": "k91c0a5eb0f83c04d81e7c921b6712192",
+      "count": 1
+    },
+    {
+      "from": "k0f6a26f93dcf69ce11ae375b4268c492",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "burrito"
+      },
+      "to": "k4e132a286eefbe6155e33385fcdb0557",
+      "count": 1
+    },
+    {
+      "from": "kb04eb37517efe43acedf68809440c4db",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Do it Later"
+      },
+      "to": "ka07c9af8230f1f67d30786c654b17752",
+      "count": 1
+    },
+    {
+      "from": "kbb27e9f0c9a6553f7693439f44632905",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Current location"
+      },
+      "to": "k521945b5baf555266910b879a11f9636",
+      "count": 1
+    },
+    {
+      "from": "kbb4f9608f0975e8181d53e1445090e66",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Add label"
+      },
+      "to": "k0e35c35def36ad4536c2b03311c6c38a",
+      "count": 1
+    },
+    {
+      "from": "kc483052da041d10f42ef995399ae6eca",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Skip"
+      },
+      "to": "k7f0daa685d47a9de9ebdd896202244a9",
+      "count": 1
+    },
+    {
+      "from": "kcace6a14c46468341578d9b81a635b71",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Continue with Email"
+      },
+      "to": "k16c04046497fd2c075b5110b7ddf3cf5",
+      "count": 1
+    },
+    {
+      "from": "kcf1c7d71ddb295cbdcf18fb0b6a2a878",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search for an address"
+      },
+      "to": "k9f782d949ff882bce39714ceadf723d7",
+      "count": 1
+    },
+    {
+      "from": "ke1b2acbb28591da7c14e302282eca29f",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Next"
+      },
+      "to": "k4404a77204ca78485fbbc6c8fa5c211a",
+      "count": 1
+    },
+    {
+      "from": "k3cb0e020c95e88a7e188d12308323c7e",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Start shopping"
+      },
+      "to": "ka9b785cc157856de8ce5fc4e80c0e0b3",
+      "count": 1
+    },
+    {
+      "from": "k6bee9eb61de9bf35d5dcb443dd759091",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "1"
+      },
+      "to": "k9e8c602fc2c91a6f89114c7d960302b0",
+      "count": 1
+    },
+    {
+      "from": "k6bee9eb61de9bf35d5dcb443dd759091",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "6"
+      },
+      "to": "k9e8c602fc2c91a6f89114c7d960302b0",
+      "count": 1
+    },
+    {
+      "from": "k7f0daa685d47a9de9ebdd896202244a9",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Skip"
+      },
+      "to": "k943ffe1a1a34f84b15c812e9f4e01908",
+      "count": 1
+    },
+    {
+      "from": "k1729c36fb297c035732ad72bd6d95559",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Schedule"
+      },
+      "to": "kbb27e9f0c9a6553f7693439f44632905",
+      "count": 1
+    },
+    {
+      "from": "k5fabbde9c8eb5d3c60aaf3ebdd22d113",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Skip"
+      },
+      "to": "kb04eb37517efe43acedf68809440c4db",
+      "count": 1
+    },
+    {
+      "from": "k9e8c602fc2c91a6f89114c7d960302b0",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "9"
+      },
+      "to": "k63edd4ca2e845da469be4a231446ca97",
+      "count": 1
+    },
+    {
+      "from": "k9e8c602fc2c91a6f89114c7d960302b0",
+      "app": "com.ubercab.eats",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "9"
+      },
+      "to": "k66735bc53eedcfbf03a79f95d4afe9db",
+      "count": 1
+    }
+  ]
+}

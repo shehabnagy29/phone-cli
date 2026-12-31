@@ -6,7 +6,7 @@ description: "Control real iPhones on iOS 27+ with zero Xcode, older iPhones and
 `phone-cli` supports four local Apple paths and one hosted path:
 
 - **Physical iPhone (iOS 27+, zero Xcode).** Built directly into the single `phone` binary over USB, Wi-Fi, or Tailscale on macOS, Linux, and Windows.
-- **Physical iPhone (iOS 17 to 26) and Xcode Simulator.** Uses WebDriverAgent via `phone wda start` (or `phone wda start --simulator`) on macOS or `--wda-url <url>` over an isolated tunnel or USB `iproxy`.
+- **Physical iPhone (iOS 17 to 26) and Xcode Simulator.** Uses Lusor's `apps/ios-wda` runner via `phone wda start` (or `phone wda start --simulator`) on macOS, or `--wda-url <url>` over an isolated tunnel, USB `iproxy`, or iOS Simulator.
 - **Local `vphone-cli` 3.x virtual Apple device.** Runs real Apple firmware on Apple Silicon Macs with Full SIP enabled and zero Xcode, discovered automatically over `~/.vphone/machines/*/vphone.sock` or targeted with `--vphone-sock` / loopback `--vphone-url`.
 - **Linux `x86sim` Apple Simulator (optional external tool).** Discovers and controls iOS, iPadOS, tvOS, watchOS, and visionOS simulators on x86_64 Linux by invoking a user-installed `x86sim` binary strictly out-of-process (`X86SIM_BIN` or `PATH`) or via loopback `--x86sim-url` / `--x86sim-sock`, with zero GPL code linked or bundled.
 - **Lusor Cloud (`--cloud`).** Runs the same commands on hosted Cloud iPhones for unattended, parallel, or Linux-accessible jobs with real App Store apps.
@@ -58,13 +58,15 @@ If more than one iPhone is connected, pass `--device <udid>` (or `-d <udid>`). Y
 
 ## Older iOS (iOS 17 to 26) and iOS Simulators
 
-For an iPhone running iOS 17 to 26 or for an iOS Simulator on a Mac with Xcode, pass `--wda-url <url>` to connect to a WebDriverAgent endpoint.
+For an iPhone running iOS 17 to 26 or for an iOS Simulator on a Mac with Xcode, run `phone wda start` (or `phone wda start --simulator`), or pass `--wda-url <url>` to connect to Lusor's [`apps/ios-wda`](https://github.com/lusor-ai/lusor/tree/main/apps/ios-wda) runner.
+
+`--wda-url` requires Lusor's `apps/ios-wda` runner, which exposes `/state` and `/inputs/launch`. Stock Appium WebDriverAgent does not implement those routes and returns HTTP 404.
 
 Supported `--wda-url` connection paths:
 
-- **Isolated tunnel.** Forward WebDriverAgent over an encrypted CoreDevice tunnel or an SSH loopback forward.
+- **Isolated tunnel.** Forward Lusor's `apps/ios-wda` runner over an encrypted CoreDevice tunnel or an SSH loopback forward.
 - **USB `iproxy`.** Forward port `8100` over USB with `iproxy 8100 8100`.
-- **iOS Simulator.** Point `--wda-url` at the local WebDriverAgent port running on the Simulator.
+- **iOS Simulator.** Point `--wda-url` at the local port running Lusor's `apps/ios-wda` runner on the Simulator.
 
 ```bash
 phone devices --wda-url http://127.0.0.1:8100

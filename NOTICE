@@ -12,3 +12,9 @@ Third-party open-source components:
 - idevice v0.1.69 (https://github.com/jkcoxson/idevice)
   Copyright (c) Jackson Coxson
   Licensed under the MIT License.
+
+- Android Open Source Project, translated button labels used by `phone walk`
+  (https://android.googlesource.com/platform/packages/apps/Settings,
+  https://android.googlesource.com/platform/frameworks/base)
+  Copyright (C) The Android Open Source Project
+  Licensed under the Apache License, Version 2.0.

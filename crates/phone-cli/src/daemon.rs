@@ -41,8 +41,7 @@ use serde_json::{json, Value};
 
 use crate::backend::{
     active_screen_size, attach_snapshot_screenshot, execute_engine_long_tap, execute_engine_open,
-    execute_engine_press, execute_engine_scroll, execute_engine_swipe, execute_engine_tap,
-    execute_engine_type, finalize_screenshot_output, format_snapshot_output, map_interact_error,
+    execute_engine_press, finalize_screenshot_output, format_snapshot_output, map_interact_error,
     open_warm_local_target, resolve_warm_local_identity,
 };
 use crate::cli::{
@@ -53,7 +52,7 @@ use crate::lease::{enforce_default_device_lease, precheck_explicit_device_lease}
 use crate::live::{
     format_open_action_label, record_live_action_event_best_effort, LiveActionEvent,
 };
-use crate::output::{decode_base64, encode_base64, CliError, CommandOutput};
+use crate::output::{decode_base64, encode_base64, CliError, CommandOutput, EXIT_OK, EXIT_RUNTIME};
 use crate::session::{
     default_session_key, default_sessions_dir, load_session_optional, save_session,
     PersistedSession, SessionLockGuard,
@@ -217,6 +216,19 @@ impl InteractBackend for BoxedWarmBackend {
         self.inner.tap(point)
     }
 
+    fn tap_with_hold(&mut self, point: Point, hold_ms: u32) -> Result<bool, String> {
+        self.inner.tap_with_hold(point, hold_ms)
+    }
+
+    fn tap_humanized(
+        &mut self,
+        point: Point,
+        frame: Option<Frame>,
+        screen: Option<ScreenSize>,
+    ) -> Result<lusor_drivers::humanize::HumanizedTapOutcome, String> {
+        self.inner.tap_humanized(point, frame, screen)
+    }
+
     fn check_untargeted_type(&mut self) -> Result<(), String> {
         self.inner.check_untargeted_type()
     }
@@ -225,12 +237,45 @@ impl InteractBackend for BoxedWarmBackend {
         self.inner.type_text(text, clear)
     }
 
+    fn type_text_humanized(&mut self, text: &str, clear: bool) -> Result<(), String> {
+        self.inner.type_text_humanized(text, clear)
+    }
+
     fn set_value(&mut self, frame: Frame, value: &str) -> Result<(), String> {
         self.inner.set_value(frame, value)
     }
 
     fn swipe(&mut self, start: Point, end: Point, duration_ms: u32) -> Result<(), String> {
         self.inner.swipe(start, end, duration_ms)
+    }
+
+    fn swipe_waypoints(
+        &mut self,
+        waypoints: &[lusor_drivers::humanize::SwipeWaypoint],
+        fallback_duration_ms: u32,
+    ) -> Result<bool, String> {
+        self.inner.swipe_waypoints(waypoints, fallback_duration_ms)
+    }
+
+    fn swipe_humanized(
+        &mut self,
+        start: Point,
+        end: Point,
+        duration_ms: u32,
+        screen: Option<ScreenSize>,
+    ) -> Result<lusor_drivers::humanize::HumanizedSwipeOutcome, String> {
+        self.inner.swipe_humanized(start, end, duration_ms, screen)
+    }
+
+    fn swipe_catch(
+        &mut self,
+        start: Point,
+        end: Point,
+        opts: lusor_drivers::humanize::SwipeCatchOpts,
+        screen: Option<ScreenSize>,
+        humanize: bool,
+    ) -> Result<lusor_drivers::humanize::SwipeCatchOutcome, String> {
+        self.inner.swipe_catch(start, end, opts, screen, humanize)
     }
 
     fn key(&mut self, key: Option<&str>, key_code: Option<u32>) -> Result<(), String> {
@@ -785,6 +830,8 @@ struct DaemonGlobalWire {
     #[serde(default)]
     embedded_usbmuxd: bool,
     #[serde(default)]
+    humanize: bool,
+    #[serde(default)]
     disallow_macos_desktop: bool,
     #[serde(default)]
     json: bool,
@@ -816,6 +863,7 @@ impl DaemonGlobalWire {
             wait_secs: global.wait_secs,
             direct_adb: global.direct_adb,
             embedded_usbmuxd: global.embedded_usbmuxd,
+            humanize: global.effective_humanize(),
             disallow_macos_desktop: global.disallow_macos_desktop,
             json: global.json,
             format: global.format.as_str().to_string(),
@@ -847,6 +895,7 @@ impl DaemonGlobalWire {
             daemon_sock: None,
             direct_adb: self.direct_adb,
             embedded_usbmuxd: self.embedded_usbmuxd,
+            humanize: Some(self.humanize),
             disallow_macos_desktop: self.disallow_macos_desktop,
             json: self.json,
             format,
@@ -940,6 +989,15 @@ enum DaemonOpWire {
     SwipeDirected {
         direction: String,
         duration_ms: u32,
+    },
+    SwipeCatchCoords {
+        start: Point,
+        end: Point,
+        opts: lusor_drivers::humanize::SwipeCatchOpts,
+    },
+    SwipeCatchDirected {
+        direction: String,
+        opts: lusor_drivers::humanize::SwipeCatchOpts,
     },
     Scroll {
         direction: String,
@@ -3031,7 +3089,11 @@ fn execute_op_on_warm_session(
             let spec = TapSpec {
                 target: target.into(),
             };
-            let out = execute_engine_tap(&mut session.engine, &spec)?;
+            let out = crate::backend::execute_engine_tap_with_humanize(
+                &mut session.engine,
+                &spec,
+                global.effective_humanize(),
+            )?;
             if let Some(mobile_plat) = session.platform.as_mobile_platform() {
                 if let (Some(x), Some(y)) = (
                     out.json["x"].as_i64().and_then(|v| i32::try_from(v).ok()),
@@ -3071,7 +3133,11 @@ fn execute_op_on_warm_session(
                 clear,
                 submit,
             };
-            let out = execute_engine_type(&mut session.engine, &spec)?;
+            let out = crate::backend::execute_engine_type_with_humanize(
+                &mut session.engine,
+                &spec,
+                global.effective_humanize(),
+            )?;
             if let Some(mobile_plat) = session.platform.as_mobile_platform() {
                 let label = out.json["ref"].as_str().map_or_else(
                     || {
@@ -3097,7 +3163,11 @@ fn execute_op_on_warm_session(
                 end,
                 duration_ms,
             };
-            let out = execute_engine_swipe(&mut session.engine, &spec)?;
+            let out = crate::backend::execute_engine_swipe_with_humanize(
+                &mut session.engine,
+                &spec,
+                global.effective_humanize(),
+            )?;
             Ok(DaemonResponseWire::from_output(out))
         }
         DaemonOpWire::SwipeDirected {
@@ -3109,7 +3179,36 @@ fn execute_op_on_warm_session(
                 direction: dir,
                 duration_ms,
             };
-            let out = execute_engine_swipe(&mut session.engine, &spec)?;
+            let out = crate::backend::execute_engine_swipe_with_humanize(
+                &mut session.engine,
+                &spec,
+                global.effective_humanize(),
+            )?;
+            Ok(DaemonResponseWire::from_output(out))
+        }
+        DaemonOpWire::SwipeCatchCoords { start, end, opts } => {
+            let spec = crate::cli::SwipeCatchSpec {
+                target: crate::cli::SwipeCatchTarget::Coords { start, end },
+                opts,
+            };
+            let out = crate::backend::execute_engine_swipe_catch(
+                &mut session.engine,
+                &spec,
+                global.effective_humanize(),
+            )?;
+            Ok(DaemonResponseWire::from_output(out))
+        }
+        DaemonOpWire::SwipeCatchDirected { direction, opts } => {
+            let dir = Direction::parse(&direction)?;
+            let spec = crate::cli::SwipeCatchSpec {
+                target: crate::cli::SwipeCatchTarget::Directed { direction: dir },
+                opts,
+            };
+            let out = crate::backend::execute_engine_swipe_catch(
+                &mut session.engine,
+                &spec,
+                global.effective_humanize(),
+            )?;
             Ok(DaemonResponseWire::from_output(out))
         }
         DaemonOpWire::Scroll { direction, amount } => {
@@ -3134,7 +3233,12 @@ fn execute_op_on_warm_session(
                 );
                 return Ok(DaemonResponseWire::from_output(out));
             }
-            let out = execute_engine_scroll(&mut session.engine, dir, amount)?;
+            let out = crate::backend::execute_engine_scroll_with_humanize(
+                &mut session.engine,
+                dir,
+                amount,
+                global.effective_humanize(),
+            )?;
             Ok(DaemonResponseWire::from_output(out))
         }
         DaemonOpWire::Press { key } => {
@@ -3558,9 +3662,17 @@ pub fn run_daemon_command(
                 requests_served: 0,
                 active_sessions: Vec::new(),
             });
+            let exit_code = if status.running {
+                EXIT_OK
+            } else {
+                EXIT_RUNTIME
+            };
             let text = format_daemon_status_text(&status);
-            let val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
-            Ok(CommandOutput::ok(text, val))
+            let mut val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
+            if let Value::Object(map) = &mut val {
+                map.insert("ok".to_string(), json!(true));
+            }
+            Ok(CommandOutput::ok(text, val).with_exit_code(exit_code))
         }
         DaemonAction::Serve { idle_secs } => {
             let socket_path = resolve_daemon_socket_path(global.daemon_sock.as_deref())?;
@@ -3707,6 +3819,21 @@ fn command_to_daemon_op(command: &CliCommand) -> Option<DaemonOpWire> {
             direction: direction.as_str().to_string(),
             duration_ms: *duration_ms,
         }),
+        CliCommand::SwipeCatch(spec) => match &spec.target {
+            crate::cli::SwipeCatchTarget::Coords { start, end } => {
+                Some(DaemonOpWire::SwipeCatchCoords {
+                    start: *start,
+                    end: *end,
+                    opts: spec.opts,
+                })
+            }
+            crate::cli::SwipeCatchTarget::Directed { direction } => {
+                Some(DaemonOpWire::SwipeCatchDirected {
+                    direction: direction.as_str().to_string(),
+                    opts: spec.opts,
+                })
+            }
+        },
         CliCommand::Scroll { direction, amount } => Some(DaemonOpWire::Scroll {
             direction: direction.as_str().to_string(),
             amount: *amount,
@@ -3804,4 +3931,116 @@ fn attach_snapshot_screenshot_from_client(
     spec: &SnapshotScreenshotSpec,
 ) -> Result<(), CliError> {
     attach_snapshot_screenshot(out, seq, png_bytes, spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn daemon_status_exits_one_when_stopped_and_preserves_text_and_json() {
+        let dir = TempDir::new().expect("tempdir");
+        let sock_path = dir.path().join("daemon.sock");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let global = GlobalOptions {
+            daemon_sock: Some(sock_str.clone()),
+            ..GlobalOptions::default()
+        };
+
+        let out = run_daemon_command(&global, &DaemonAction::Status)
+            .expect("daemon status should return CommandOutput when stopped");
+        assert_eq!(out.exit_code, EXIT_RUNTIME);
+        assert_eq!(out.text, format!("daemon: stopped (socket: {sock_str})"));
+        assert_eq!(out.json["running"], json!(false));
+        assert_eq!(out.json["socket"], json!(sock_str));
+
+        let envelope = out.to_json_envelope();
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(envelope["running"], json!(false));
+        assert_eq!(envelope["socket"], json!(sock_str));
+
+        let text_code = crate::run_with_args(&[
+            "--daemon-sock".to_string(),
+            sock_str.clone(),
+            "daemon".to_string(),
+            "status".to_string(),
+        ]);
+        assert_eq!(text_code, EXIT_RUNTIME);
+
+        let json_code = crate::run_with_args(&[
+            "--json".to_string(),
+            "--daemon-sock".to_string(),
+            sock_str,
+            "daemon".to_string(),
+            "status".to_string(),
+        ]);
+        assert_eq!(json_code, EXIT_RUNTIME);
+    }
+
+    #[test]
+    fn daemon_status_exits_zero_when_running_and_one_after_stop() {
+        let dir = TempDir::new().expect("tempdir");
+        let sock_path = dir.path().join("run").join("daemon.sock");
+        let sessions_dir = dir.path().join("sessions");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+
+        let handle = spawn_in_process_daemon(DaemonServerConfig {
+            socket_path: sock_path.clone(),
+            idle_secs: 60,
+            sessions_dir,
+            opener: None,
+            resolver: None,
+        })
+        .expect("start in-process daemon");
+
+        let global = GlobalOptions {
+            daemon_sock: Some(sock_str.clone()),
+            ..GlobalOptions::default()
+        };
+
+        let out = run_daemon_command(&global, &DaemonAction::Status)
+            .expect("daemon status should succeed while running");
+        assert_eq!(out.exit_code, EXIT_OK);
+        assert!(out.text.starts_with("daemon: running "));
+        assert_eq!(out.json["running"], json!(true));
+        assert_eq!(out.json["pid"], json!(std::process::id()));
+
+        let envelope = out.to_json_envelope();
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(envelope["running"], json!(true));
+        assert_eq!(envelope["socket"], json!(sock_str));
+
+        let text_code = crate::run_with_args(&[
+            "--daemon-sock".to_string(),
+            sock_str.clone(),
+            "daemon".to_string(),
+            "status".to_string(),
+        ]);
+        assert_eq!(text_code, EXIT_OK);
+
+        let json_code = crate::run_with_args(&[
+            "--json".to_string(),
+            "--daemon-sock".to_string(),
+            sock_str.clone(),
+            "daemon".to_string(),
+            "status".to_string(),
+        ]);
+        assert_eq!(json_code, EXIT_OK);
+
+        handle.stop_and_join().expect("clean daemon shutdown");
+
+        let stopped_out = run_daemon_command(&global, &DaemonAction::Status)
+            .expect("daemon status should return CommandOutput after stop");
+        assert_eq!(stopped_out.exit_code, EXIT_RUNTIME);
+        assert_eq!(
+            stopped_out.text,
+            format!("daemon: stopped (socket: {sock_str})")
+        );
+        assert_eq!(stopped_out.json["running"], json!(false));
+        let stopped_envelope = stopped_out.to_json_envelope();
+        assert_eq!(stopped_envelope["ok"], json!(true));
+        assert_eq!(stopped_envelope["running"], json!(false));
+        assert_eq!(stopped_envelope["socket"], json!(sock_str));
+    }
 }

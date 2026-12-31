@@ -1,0 +1,1538 @@
+{
+  "schemaVersion": 1,
+  "app": "com.amazon.Amazon",
+  "platform": "ios",
+  "sanitized": true,
+  "screens": [
+    {
+      "key": "ke695c5b0139f051c813818920dedb243",
+      "app": "com.amazon.Amazon",
+      "title": "amazon.com",
+      "layout": "[\"\",[[\"Button\",3],[\"Link\",6],[\"StaticText\",9]],0]",
+      "controls": [
+        "Cancel",
+        "Continue",
+        "Need help?"
+      ]
+    },
+    {
+      "key": "k7157217b3eb46a67c198f6a823c1cde6",
+      "app": "com.amazon.Amazon",
+      "title": "amazon.com",
+      "layout": "[\"\",[[\"Button\",4],[\"Link\",6],[\"StaticText\",9]],0]",
+      "controls": [
+        "Cancel",
+        "Continue",
+        "Need help?"
+      ]
+    },
+    {
+      "key": "k0b1fed62031984726f57b32dd8a190c6",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",3],[\"Link\",5],[\"StaticText\",7],[\"Switch\",1]],0]",
+      "controls": [
+        "ic back",
+        "Sign in",
+        "Sign in with a passkey"
+      ]
+    },
+    {
+      "key": "kbe044ecdbfb54e709fc6068028a1e67e",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",9],[\"SearchField\",1],[\"StaticText\",5]],8]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Settings",
+        "Choose language and store for shopping on Amazon US",
+        "Sign in",
+        "Create account"
+      ]
+    },
+    {
+      "key": "kb7e142343d62ec84f07c6559b4d48459",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",4],[\"Link\",5],[\"StaticText\",7],[\"Switch\",1]],0]",
+      "controls": [
+        "ic back",
+        "Clear password text field",
+        "Sign in",
+        "Sign in with a passkey"
+      ]
+    },
+    {
+      "key": "k9adc34e30707446f90a77c2f12e018f6",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",9],[\"SearchField\",1],[\"StaticText\",6]],8]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Settings",
+        "Choose language and store for shopping on Amazon US",
+        "Sign in",
+        "Create account"
+      ]
+    },
+    {
+      "key": "kc637b8fe05f40aa8b99f5b4d75430bcd",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",1]],1]",
+      "controls": [
+        "Back"
+      ]
+    },
+    {
+      "key": "kd885289afadf80cb05a5f4c5ce0af273",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",10],[\"Image\",1],[\"Link\",15],[\"SearchField\",1]],11]",
+      "controls": [
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Alexa",
+        "Replay: Free delivery on millions of items",
+        "Unmute: Free delivery on millions of items",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "kb1e8e57791f62b284feb1621d3abdad4",
+      "app": "com.amazon.Amazon",
+      "title": "select a delivery address",
+      "layout": "[\"\",[[\"Button\",3],[\"Link\",5],[\"StaticText\",4]],0]",
+      "controls": [
+        "Cancel"
+      ]
+    },
+    {
+      "key": "k35c864898e0a8c2a4ee689e493f4abf5",
+      "app": "com.amazon.Amazon",
+      "title": "two-step verification",
+      "layout": "[\"\",[[\"Button\",2],[\"Link\",4],[\"StaticText\",5],[\"Switch\",1]],0]",
+      "controls": [
+        "ic back",
+        "Sign in"
+      ]
+    },
+    {
+      "key": "k9342ff9e3482b25076d78be202b94d67",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",1]],0]",
+      "controls": [
+        "ic back"
+      ]
+    },
+    {
+      "key": "k4b66b4e7781a57d52b20430ea596a731",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",1],[\"StaticText\",1]],0]",
+      "controls": [
+        "Cancel"
+      ]
+    },
+    {
+      "key": "k6ecaa30bf9ba01aa2af0158e6a3099c2",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",5],[\"Link\",5],[\"SearchField\",1],[\"StaticText\",18]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Add to Cart from seller Video & Audio Center - Same Day Shipping and price $248…",
+        "Add to Cart from seller OlympicWireless and price $199.95",
+        "Add to Cart from seller ADV Sellers and price $199.99"
+      ]
+    },
+    {
+      "key": "k539f0889408627868246039b053cfadb",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",12],[\"Image\",1],[\"Link\",19],[\"SearchField\",1],[\"StaticText\",3]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "All Filters Icon",
+        "Delivery",
+        "Price",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "kd7b97d537b650a29125521518a6cfebc",
+      "app": "com.amazon.Amazon",
+      "title": "search amazon iphone 18 pro case",
+      "layout": "[\"\",[[\"Button\",27],[\"StaticText\",2]],2]",
+      "controls": [
+        "Back",
+        "Clear text",
+        "Rugged",
+        "Slim",
+        "Wallet",
+        "Clear",
+        "Folio",
+        "iphone 18 pro case",
+        "append suggestion iphone 18 pro case",
+        "iphone 18 pro case magsafe",
+        "append suggestion iphone 18 pro case magsafe",
+        "iphone 18 pro case clear",
+        "append suggestion iphone 18 pro case clear",
+        "iphone 18 pro case otterbox",
+        "append suggestion iphone 18 pro case otterbox",
+        "iphone 18 pro case cute",
+        "append suggestion iphone 18 pro case cute",
+        "iphone 18 pro case with stand",
+        "append suggestion iphone 18 pro case with stand",
+        "iphone 18 pro case spigen",
+        "append suggestion iphone 18 pro case spigen",
+        "iphone 18 pro case burgundy",
+        "append suggestion iphone 18 pro case burgundy",
+        "iphone 18 pro case leather",
+        "append suggestion iphone 18 pro case leather",
+        "iphone 18 pro case silicone",
+        "append suggestion iphone 18 pro case silicone"
+      ]
+    },
+    {
+      "key": "kb5e5a218f7806488e73c6c4b62efaa0a",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",13],[\"Link\",1],[\"SearchField\",1],[\"StaticText\",1],[\"Switch\",5]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Product summary presents key product information 1",
+        "Heart to save an item to your list",
+        "Share",
+        "Hear the highlights, 1 minute, 37 seconds",
+        "Does it protect camera lens?",
+        "Selected Color is Clear. Tap to expand.",
+        "Selected Size is For Iphone 18 Pro/17 Pro (6.3 Inch). Tap to expand."
+      ]
+    },
+    {
+      "key": "kf9e04c26d365e7d9f8386d60e7674d30",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Image\",1],[\"Link\",8],[\"SearchField\",1],[\"StaticText\",2]],10]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "k3de4c93196dfbf2ef5dc6ec1dfce7129",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",9],[\"Link\",28],[\"SearchField\",1],[\"StaticText\",26]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Add",
+        "More details"
+      ]
+    },
+    {
+      "key": "ke8f4de6af0b9f3f97f1b2fa4b9d90933",
+      "app": "com.amazon.Amazon",
+      "title": "authorize payment method",
+      "layout": "[\"\",[[\"Button\",1],[\"StaticText\",3]],0]",
+      "controls": [
+        "Back"
+      ]
+    },
+    {
+      "key": "k54f7f7aee05ab0199ec5e87e03cb4899",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Image\",1],[\"Link\",12],[\"SearchField\",1],[\"StaticText\",2]],10]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Pause: Up to 40% off toys",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "k2ed079dbd04e3bf56cbc950f13406037",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Image\",1],[\"Link\",9],[\"SearchField\",1],[\"StaticText\",3]],10]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Pause: Up to 40% off toys",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "k52e741a2cac5d229c04bc72133376492",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Link\",10],[\"SearchField\",1],[\"StaticText\",3]],10]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Pause: Save up to 45% on stocking stuffers"
+      ]
+    },
+    {
+      "key": "kcd76305daa733595c4a55950ad384f70",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",2],[\"Link\",5],[\"StaticText\",6],[\"Switch\",1]],0]",
+      "controls": [
+        "ic back",
+        "Sign in"
+      ]
+    },
+    {
+      "key": "k47c6df131a5099e6167e04e14e5f4a13",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",5],[\"Link\",4],[\"SearchField\",1],[\"StaticText\",19]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Add to Cart from seller Video & Audio Center - Same Day Shipping and price $248…",
+        "Add to Cart from seller OlympicWireless and price $199.95",
+        "Add to Cart from seller ADV Sellers and price $199.99"
+      ]
+    },
+    {
+      "key": "k157d90ff137d906e57f67d7b8a30d4da",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Link\",8],[\"SearchField\",1],[\"StaticText\",3]],8]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Alexa"
+      ]
+    },
+    {
+      "key": "kc2f7b4728d17bdbbe8b9b8a00cd3afc6",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",17],[\"Image\",1],[\"Link\",1],[\"SearchField\",1],[\"StaticText\",7]],7]",
+      "controls": [
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Dual-Layer Follaroma for iPhone 18 Pro Case, Heavy Duty, Light Pink | Shockproo…",
+        "MagSafe Miracase Magnetic for iPhone 18 Pro Case 6.3\", Full Body Protection, Bl…",
+        "Waterproof AICase for iPhone 18 Pro Case Waterproof, Clear Water Proof Phone Ca…",
+        "+24 options/colors/patterns",
+        "+28",
+        "Sponsored",
+        "Go back",
+        "Dismiss disclosure"
+      ]
+    },
+    {
+      "key": "k2c92315812bf797d428205e01da42da2",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Image\",1],[\"Link\",13],[\"SearchField\",1],[\"StaticText\",1]],10]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Play: Up to 40% off toys",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "k9940e3116b37e15c0cf58e265910d3eb",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Link\",5],[\"SearchField\",1]],13]",
+      "controls": [
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Settings",
+        "Choose language and store for shopping on Amazon US"
+      ]
+    },
+    {
+      "key": "k844dd05f3a41e6889548b2329cdf9054",
+      "app": "com.amazon.Amazon",
+      "title": "search amazon",
+      "layout": "[\"\",[[\"Button\",1],[\"StaticText\",1]],2]",
+      "controls": [
+        "Back"
+      ]
+    },
+    {
+      "key": "k0144a1a8a00dbf83c72e516984ee8b48",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",9],[\"Image\",2],[\"Link\",4],[\"SearchField\",1],[\"StaticText\",9],[\"Switch\",2]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Quantity: 1",
+        "Add to cart"
+      ]
+    },
+    {
+      "key": "kf0da1813bd95a1b0c273bb0d92c269c5",
+      "app": "com.amazon.Amazon",
+      "title": "clear black 0",
+      "layout": "[\"\",[[\"Button\",7],[\"Link\",3],[\"SearchField\",1],[\"StaticText\",57]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "DONE",
+        "Prime",
+        "Add to cart"
+      ]
+    },
+    {
+      "key": "k2b3635012b7b2861fb88bd8786aa1982",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",15],[\"Image\",1],[\"Link\",7],[\"SearchField\",1],[\"StaticText\",16],[\"Switch\",1]],10]",
+      "controls": [
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Proceed to checkout (1 item)",
+        "Shop items",
+        "Share cart",
+        "Sustainability features"
+      ]
+    },
+    {
+      "key": "kca5984de6d4a98d140977b25492e84ea",
+      "app": "com.amazon.Amazon",
+      "title": "place your order - amazon.com checkout",
+      "layout": "[\"\",[[\"Button\",3],[\"Link\",10],[\"StaticText\",17]],0]",
+      "controls": [
+        "Back",
+        "Place your order",
+        "Free Pickup near this address"
+      ]
+    },
+    {
+      "key": "k2f2f1c1beedea1aecb339df744423727",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",10],[\"Image\",1],[\"Link\",1],[\"SearchField\",1],[\"StaticText\",7]],8]",
+      "controls": [
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Dual-Layer Follaroma for iPhone 18 Pro Case, Heavy Duty, Light Pink | Shockproo…",
+        "MagSafe Miracase Magnetic for iPhone 18 Pro Case 6.3\", Full Body Protection, Bl…",
+        "Waterproof AICase for iPhone 18 Pro Case Waterproof, Clear Water Proof Phone Ca…",
+        "Sponsored",
+        "Go back",
+        "Dismiss disclosure"
+      ]
+    },
+    {
+      "key": "ke8e26f51d3dd7a7f2d5233cce0bb158c",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Link\",20],[\"SearchField\",1]],10]",
+      "controls": [
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "kffa471a6ca5911a032b04212373be820",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",12],[\"Image\",2],[\"Link\",5],[\"SearchField\",1],[\"StaticText\",13]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Quantity: 1",
+        "Add to cart",
+        "Buy Now",
+        "Available at checkout",
+        "See more"
+      ]
+    },
+    {
+      "key": "k47a325953422b67b39ca0c7aaa793495",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",13],[\"Image\",9],[\"Link\",1],[\"SearchField\",1],[\"StaticText\",23],[\"Switch\",3]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "close",
+        "Add"
+      ]
+    },
+    {
+      "key": "kc3b7b0b1f6f0d803ec068adb4b296e8b",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",14],[\"Image\",1],[\"Link\",7],[\"SearchField\",1],[\"StaticText\",17],[\"Switch\",1]],10]",
+      "controls": [
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Proceed to checkout (1 item)",
+        "Shop items",
+        "Share cart"
+      ]
+    },
+    {
+      "key": "k63eb6528ac7075d462c5b0554a522e28",
+      "app": "com.amazon.Amazon",
+      "title": "place your order - amazon.com checkout",
+      "layout": "[\"\",[[\"Button\",4],[\"Image\",1],[\"Link\",7],[\"StaticText\",18]],0]",
+      "controls": [
+        "Back",
+        "Minimum quantity reached, Delete item",
+        "Increase item quantity",
+        "Place your order"
+      ]
+    },
+    {
+      "key": "k2401166b626abdf1406844f244531990",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Link\",12],[\"SearchField\",1],[\"StaticText\",3]],10]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Pause: Stocking stuffers under $20",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "k7cb508d78ac4527f93cf2899a2a7191d",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",9],[\"Link\",8],[\"SearchField\",1],[\"StaticText\",2]],10]",
+      "controls": [
+        "Scan Products",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Pause: $0 Delivery Fee with Prime",
+        "Play: Stocking stuffers under $20",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "k0fb46fa2f5eabb8b43d803820c80aaba",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Link\",4],[\"SearchField\",1],[\"StaticText\",2]],6]",
+      "controls": [
+        "Scan Products",
+        "Dismiss",
+        "Change Address",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…"
+      ]
+    },
+    {
+      "key": "kd0c2a295038cb6ddc111db15356640d7",
+      "app": "com.amazon.Amazon",
+      "title": "two-step verification",
+      "layout": "[\"\",[[\"Button\",3],[\"Link\",4],[\"StaticText\",6],[\"Switch\",1]],0]",
+      "controls": [
+        "ic back",
+        "Sign in",
+        "Send code to WhatsApp"
+      ]
+    },
+    {
+      "key": "k6ae2838a2f3a4f99da39f9a5c028a7ba",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Link\",8],[\"SearchField\",1],[\"StaticText\",2]],10]",
+      "controls": [
+        "Scan Products",
+        "Dismiss",
+        "Change Address",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…"
+      ]
+    },
+    {
+      "key": "ka37f729a02c87cd7ad8baaa564523c3b",
+      "app": "com.amazon.Amazon",
+      "title": "search amazon",
+      "layout": "[\"\",[[\"Button\",5],[\"StaticText\",1]],2]",
+      "controls": [
+        "Back",
+        "lte module",
+        "delete",
+        "usb-c cable"
+      ]
+    },
+    {
+      "key": "k818a0371929e45cd2aef9f87c8a33537",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",2],[\"Link\",2],[\"StaticText\",6],[\"Switch\",3]],0]",
+      "controls": [
+        "ic back",
+        "Send OTP"
+      ]
+    },
+    {
+      "key": "k85e67b05b2020cba0bc5095a16c86cab",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[],0]",
+      "controls": []
+    },
+    {
+      "key": "kaad8c173d33a0486a2c0c8ade728c970",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Link\",20],[\"SearchField\",1]],10]",
+      "controls": [
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Leave feedback on Sponsored ad"
+      ]
+    },
+    {
+      "key": "kca2172c8e1f0edf8357cae6913e0438c",
+      "app": "com.amazon.Amazon",
+      "title": "search amazon iphone 18 case",
+      "layout": "[\"\",[[\"Button\",27],[\"StaticText\",2]],2]",
+      "controls": [
+        "Back",
+        "Clear text",
+        "Clear",
+        "Wallet",
+        "Rugged",
+        "Slim",
+        "Otterbox",
+        "iphone 18 case",
+        "append suggestion iphone 18 case",
+        "iphone 18 case pro",
+        "append suggestion iphone 18 case pro",
+        "iphone 18 case pro max",
+        "append suggestion iphone 18 case pro max",
+        "iphone 18 case clear",
+        "append suggestion iphone 18 case clear",
+        "iphone 18 case cute",
+        "append suggestion iphone 18 case cute",
+        "iphone 18 case magsafe",
+        "append suggestion iphone 18 case magsafe",
+        "iphone 18 case with card holder",
+        "append suggestion iphone 18 case with card holder",
+        "iphone 18 case otterbox",
+        "append suggestion iphone 18 case otterbox",
+        "iphone 18 case with stand",
+        "append suggestion iphone 18 case with stand",
+        "iphone 18 case burgundy",
+        "append suggestion iphone 18 case burgundy"
+      ]
+    },
+    {
+      "key": "k4b9e1a0024d8383f2db40cd49343be0d",
+      "app": "com.amazon.Amazon",
+      "title": "for iphone 12/12 pro (6.1 inch) $7.99 in stock tue, dec 15 0",
+      "layout": "[\"\",[[\"Button\",6],[\"Link\",1],[\"SearchField\",1],[\"StaticText\",2],[\"Switch\",4]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…"
+      ]
+    },
+    {
+      "key": "k83918ece42e7b00dd06a7f7733b92997",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",6],[\"Link\",1],[\"SearchField\",1],[\"StaticText\",2],[\"Switch\",4]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…"
+      ]
+    },
+    {
+      "key": "kf45780c9273a9c7c0cd54bc17666872a",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",9],[\"Image\",2],[\"Link\",4],[\"SearchField\",1],[\"StaticText\",7],[\"Switch\",2]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Quantity: 1",
+        "Add to cart"
+      ]
+    },
+    {
+      "key": "k67f2fe544f6e2e88738fffb107631714",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",6],[\"SearchField\",1]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…"
+      ]
+    },
+    {
+      "key": "k71a68f4fd35fbafd2aa6175b6fbe4562",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",14],[\"Image\",1],[\"Link\",10],[\"SearchField\",1],[\"StaticText\",16],[\"Switch\",1]],10]",
+      "controls": [
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Proceed to checkout (1 item)",
+        "Share cart",
+        "Sustainability features"
+      ]
+    },
+    {
+      "key": "k5a8abe9670013784cfc2292f7eb655f5",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Image\",6],[\"Link\",12],[\"SearchField\",1],[\"StaticText\",28]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Add to cart"
+      ]
+    },
+    {
+      "key": "k917f2ac976e09882da0bd7087e5ca80f",
+      "app": "com.amazon.Amazon",
+      "title": "place your order - amazon.com checkout",
+      "layout": "[\"\",[[\"Button\",5],[\"Link\",5],[\"StaticText\",11]],0]",
+      "controls": [
+        "Back",
+        "Minimum quantity reached, Delete item",
+        "Increase item quantity",
+        "Item often ships in manufacturer’s container to reduce packaging and reveals wh…",
+        "Place your order"
+      ]
+    },
+    {
+      "key": "k3d93e05f57c5618e6e1869232d501adb",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",6],[\"Link\",4],[\"SearchField\",1],[\"StaticText\",10]],6]",
+      "controls": [
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…"
+      ]
+    },
+    {
+      "key": "k58d270f5a4ca05ddb6975e275b9e2fe1",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",9],[\"Link\",9],[\"SearchField\",1],[\"StaticText\",7]],7]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 0 items",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Search all orders",
+        "What should I reorder?",
+        "Ask something else"
+      ]
+    },
+    {
+      "key": "kb8390dbe8e1693676261a7dbac69dcfa",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",4],[\"Link\",5],[\"StaticText\",8],[\"Switch\",1]],0]",
+      "controls": [
+        "ic back",
+        "Clear password text field",
+        "Sign in",
+        "Sign in with a passkey"
+      ]
+    },
+    {
+      "key": "ke554e71eabfbf21d0c1c21e7cb870106",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Link\",7],[\"SearchField\",1],[\"StaticText\",2]],8]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Alexa"
+      ]
+    },
+    {
+      "key": "k177a7e095f6b3c0023259179e7709ec7",
+      "app": "com.amazon.Amazon",
+      "title": "free delivery thursday, december 17. order within 8 hrs 12 mins",
+      "layout": "[\"\",[[\"Button\",5],[\"Link\",14],[\"SearchField\",1],[\"StaticText\",30]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Add to Cart from seller Video & Audio Center - Same Day Shipping and price $248…",
+        "Add to Cart from seller Magno Universal LLC and price $209.00",
+        "Add to Cart from seller IMomsSpaghettiI and price $204.08"
+      ]
+    },
+    {
+      "key": "kfd3e8f412af70275c12a06edf7a32cdd",
+      "app": "com.amazon.Amazon",
+      "title": "free delivery thursday, december 17. order within 8 hrs 12 mins",
+      "layout": "[\"\",[[\"Button\",6],[\"Link\",12],[\"SearchField\",1],[\"StaticText\",22]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Add to Cart from seller Video & Audio Center - Same Day Shipping and price $248…",
+        "Add to Cart from seller Magno Universal LLC and price $209.00",
+        "Add to Cart from seller IMomsSpaghettiI and price $204.08"
+      ]
+    },
+    {
+      "key": "k84077c2b130f295b25cfa28b92ac1d78",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Link\",9],[\"SearchField\",1],[\"StaticText\",2]],8]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Alexa"
+      ]
+    },
+    {
+      "key": "k76a4f0a4cd2e67d38ca825d140bb492a",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",6],[\"Link\",9],[\"SearchField\",1],[\"StaticText\",25]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Add to Cart from seller Video & Audio Center - Same Day Shipping and price $248…",
+        "Add to Cart from seller Magno Universal LLC and price $209.00",
+        "Add to Cart from seller IMomsSpaghettiI and price $204.08"
+      ]
+    },
+    {
+      "key": "k549f7a41c7385c4cd30c86c9e38e5939",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Link\",10],[\"SearchField\",1],[\"StaticText\",23]],3]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Add to Cart from seller Video & Audio Center - Same Day Shipping and price $248…",
+        "Add to Cart from seller Magno Universal LLC and price $209.00",
+        "Add to Cart from seller IMomsSpaghettiI and price $204.08",
+        "Add to Cart from seller House-of-Electronics and price $209.00"
+      ]
+    },
+    {
+      "key": "k711e5ce4a770a445e8d3b46cc48eaa71",
+      "app": "com.amazon.Amazon",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Link\",7],[\"SearchField\",1],[\"StaticText\",3]],8]",
+      "controls": [
+        "Back",
+        "Voice Search, tap and say what you want to search for. Double tap anywhere to c…",
+        "Home",
+        "Your Amazon",
+        "Cart 1 item",
+        "Menu. Contains your orders, your account, shop by department, programs and feat…",
+        "Alexa"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "k0b1fed62031984726f57b32dd8a190c6",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "k9342ff9e3482b25076d78be202b94d67",
+      "count": 4
+    },
+    {
+      "from": "ke695c5b0139f051c813818920dedb243",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Enter mobile number or email"
+      },
+      "to": "k7157217b3eb46a67c198f6a823c1cde6",
+      "count": 4
+    },
+    {
+      "from": "kb7e142343d62ec84f07c6559b4d48459",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "k9342ff9e3482b25076d78be202b94d67",
+      "count": 3
+    },
+    {
+      "from": "k3de4c93196dfbf2ef5dc6ec1dfce7129",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Continue to checkout"
+      },
+      "to": "kb1e8e57791f62b284feb1621d3abdad4",
+      "count": 2
+    },
+    {
+      "from": "k0b1fed62031984726f57b32dd8a190c6",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "k35c864898e0a8c2a4ee689e493f4abf5",
+      "count": 2
+    },
+    {
+      "from": "k4b66b4e7781a57d52b20430ea596a731",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "OK"
+      },
+      "to": "k52e741a2cac5d229c04bc72133376492",
+      "count": 2
+    },
+    {
+      "from": "k7157217b3eb46a67c198f6a823c1cde6",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Continue"
+      },
+      "to": "kcd76305daa733595c4a55950ad384f70",
+      "count": 2
+    },
+    {
+      "from": "kf0da1813bd95a1b0c273bb0d92c269c5",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "DONE"
+      },
+      "to": "k0144a1a8a00dbf83c72e516984ee8b48",
+      "count": 1
+    },
+    {
+      "from": "k2b3635012b7b2861fb88bd8786aa1982",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Proceed to checkout (1 item)"
+      },
+      "to": "k3de4c93196dfbf2ef5dc6ec1dfce7129",
+      "count": 1
+    },
+    {
+      "from": "kc2f7b4728d17bdbbe8b9b8a00cd3afc6",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "All results"
+      },
+      "to": "k539f0889408627868246039b053cfadb",
+      "count": 1
+    },
+    {
+      "from": "kf9e04c26d365e7d9f8386d60e7674d30",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Your Amazon"
+      },
+      "to": "kbe044ecdbfb54e709fc6068028a1e67e",
+      "count": 1
+    },
+    {
+      "from": "k9940e3116b37e15c0cf58e265910d3eb",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search Amazon"
+      },
+      "to": "k844dd05f3a41e6889548b2329cdf9054",
+      "count": 1
+    },
+    {
+      "from": "k35c864898e0a8c2a4ee689e493f4abf5",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "k9940e3116b37e15c0cf58e265910d3eb",
+      "count": 1
+    },
+    {
+      "from": "kca5984de6d4a98d140977b25492e84ea",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Place your order"
+      },
+      "to": "ke8f4de6af0b9f3f97f1b2fa4b9d90933",
+      "count": 1
+    },
+    {
+      "from": "k0144a1a8a00dbf83c72e516984ee8b48",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Add to cart"
+      },
+      "to": "kf0da1813bd95a1b0c273bb0d92c269c5",
+      "count": 1
+    },
+    {
+      "from": "k0144a1a8a00dbf83c72e516984ee8b48",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Cart 1 item"
+      },
+      "to": "k2b3635012b7b2861fb88bd8786aa1982",
+      "count": 1
+    },
+    {
+      "from": "k2c92315812bf797d428205e01da42da2",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in securely"
+      },
+      "to": "k54f7f7aee05ab0199ec5e87e03cb4899",
+      "count": 1
+    },
+    {
+      "from": "ke8e26f51d3dd7a7f2d5233cce0bb158c",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Search Amazon"
+      },
+      "to": "kd7b97d537b650a29125521518a6cfebc",
+      "count": 1
+    },
+    {
+      "from": "k63eb6528ac7075d462c5b0554a522e28",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Place your order"
+      },
+      "to": "ke8f4de6af0b9f3f97f1b2fa4b9d90933",
+      "count": 1
+    },
+    {
+      "from": "kc3b7b0b1f6f0d803ec068adb4b296e8b",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Proceed to checkout (1 item)"
+      },
+      "to": "k3de4c93196dfbf2ef5dc6ec1dfce7129",
+      "count": 1
+    },
+    {
+      "from": "kffa471a6ca5911a032b04212373be820",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Add to cart"
+      },
+      "to": "k47a325953422b67b39ca0c7aaa793495",
+      "count": 1
+    },
+    {
+      "from": "kffa471a6ca5911a032b04212373be820",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Cart 1 item"
+      },
+      "to": "kc3b7b0b1f6f0d803ec068adb4b296e8b",
+      "count": 1
+    },
+    {
+      "from": "k47a325953422b67b39ca0c7aaa793495",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "close"
+      },
+      "to": "kffa471a6ca5911a032b04212373be820",
+      "count": 1
+    },
+    {
+      "from": "k2f2f1c1beedea1aecb339df744423727",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "All results"
+      },
+      "to": "k539f0889408627868246039b053cfadb",
+      "count": 1
+    },
+    {
+      "from": "k35c864898e0a8c2a4ee689e493f4abf5",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "ke8e26f51d3dd7a7f2d5233cce0bb158c",
+      "count": 1
+    },
+    {
+      "from": "k7cb508d78ac4527f93cf2899a2a7191d",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in securely"
+      },
+      "to": "k2401166b626abdf1406844f244531990",
+      "count": 1
+    },
+    {
+      "from": "k6ae2838a2f3a4f99da39f9a5c028a7ba",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in securely"
+      },
+      "to": "k0fb46fa2f5eabb8b43d803820c80aaba",
+      "count": 1
+    },
+    {
+      "from": "k0b1fed62031984726f57b32dd8a190c6",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "kd0c2a295038cb6ddc111db15356640d7",
+      "count": 1
+    },
+    {
+      "from": "ka37f729a02c87cd7ad8baaa564523c3b",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Search Amazon"
+      },
+      "to": "kca2172c8e1f0edf8357cae6913e0438c",
+      "count": 1
+    },
+    {
+      "from": "kb7e142343d62ec84f07c6559b4d48459",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "k818a0371929e45cd2aef9f87c8a33537",
+      "count": 1
+    },
+    {
+      "from": "k35c864898e0a8c2a4ee689e493f4abf5",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "k85e67b05b2020cba0bc5095a16c86cab",
+      "count": 1
+    },
+    {
+      "from": "k818a0371929e45cd2aef9f87c8a33537",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Send OTP"
+      },
+      "to": "k35c864898e0a8c2a4ee689e493f4abf5",
+      "count": 1
+    },
+    {
+      "from": "k71a68f4fd35fbafd2aa6175b6fbe4562",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Proceed to checkout (1 item)"
+      },
+      "to": "k5a8abe9670013784cfc2292f7eb655f5",
+      "count": 1
+    },
+    {
+      "from": "k5a8abe9670013784cfc2292f7eb655f5",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Continue to checkout"
+      },
+      "to": "kb1e8e57791f62b284feb1621d3abdad4",
+      "count": 1
+    },
+    {
+      "from": "kb5e5a218f7806488e73c6c4b62efaa0a",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "See all 26 options"
+      },
+      "to": "k4b9e1a0024d8383f2db40cd49343be0d",
+      "count": 1
+    },
+    {
+      "from": "k3d93e05f57c5618e6e1869232d501adb",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "See all orders"
+      },
+      "to": "k58d270f5a4ca05ddb6975e275b9e2fe1",
+      "count": 1
+    },
+    {
+      "from": "kf45780c9273a9c7c0cd54bc17666872a",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Cart 1 item"
+      },
+      "to": "k71a68f4fd35fbafd2aa6175b6fbe4562",
+      "count": 1
+    },
+    {
+      "from": "k83918ece42e7b00dd06a7f7733b92997",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "DONE"
+      },
+      "to": "kb5e5a218f7806488e73c6c4b62efaa0a",
+      "count": 1
+    },
+    {
+      "from": "k917f2ac976e09882da0bd7087e5ca80f",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Place your order"
+      },
+      "to": "k3d93e05f57c5618e6e1869232d501adb",
+      "count": 1
+    },
+    {
+      "from": "kf45780c9273a9c7c0cd54bc17666872a",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Add to cart"
+      },
+      "to": "k67f2fe544f6e2e88738fffb107631714",
+      "count": 1
+    },
+    {
+      "from": "kaad8c173d33a0486a2c0c8ade728c970",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search Amazon"
+      },
+      "to": "ka37f729a02c87cd7ad8baaa564523c3b",
+      "count": 1
+    },
+    {
+      "from": "ke695c5b0139f051c813818920dedb243",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Cancel"
+      },
+      "to": "k2ed079dbd04e3bf56cbc950f13406037",
+      "count": 1
+    },
+    {
+      "from": "k7157217b3eb46a67c198f6a823c1cde6",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Continue"
+      },
+      "to": "k4b66b4e7781a57d52b20430ea596a731",
+      "count": 1
+    },
+    {
+      "from": "k2ed079dbd04e3bf56cbc950f13406037",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Your Amazon"
+      },
+      "to": "k9adc34e30707446f90a77c2f12e018f6",
+      "count": 1
+    },
+    {
+      "from": "k0b1fed62031984726f57b32dd8a190c6",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Sign in"
+      },
+      "to": "kb8390dbe8e1693676261a7dbac69dcfa",
+      "count": 1
+    },
+    {
+      "from": "kcd76305daa733595c4a55950ad384f70",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Amazon password"
+      },
+      "to": "k7157217b3eb46a67c198f6a823c1cde6",
+      "count": 1
+    },
+    {
+      "from": "ke554e71eabfbf21d0c1c21e7cb870106",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Compare New & Used (30) from"
+      },
+      "to": "k47c6df131a5099e6167e04e14e5f4a13",
+      "count": 1
+    },
+    {
+      "from": "k177a7e095f6b3c0023259179e7709ec7",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "See less"
+      },
+      "to": "kfd3e8f412af70275c12a06edf7a32cdd",
+      "count": 1
+    },
+    {
+      "from": "k157d90ff137d906e57f67d7b8a30d4da",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Compare New & Used (30) from"
+      },
+      "to": "k6ecaa30bf9ba01aa2af0158e6a3099c2",
+      "count": 1
+    },
+    {
+      "from": "k84077c2b130f295b25cfa28b92ac1d78",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Compare New & Used (29) from"
+      },
+      "to": "k6ecaa30bf9ba01aa2af0158e6a3099c2",
+      "count": 1
+    },
+    {
+      "from": "k76a4f0a4cd2e67d38ca825d140bb492a",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "See less"
+      },
+      "to": "k549f7a41c7385c4cd30c86c9e38e5939",
+      "count": 1
+    },
+    {
+      "from": "k711e5ce4a770a445e8d3b46cc48eaa71",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Compare New & Used (28) from"
+      },
+      "to": "k6ecaa30bf9ba01aa2af0158e6a3099c2",
+      "count": 1
+    },
+    {
+      "from": "kd885289afadf80cb05a5f4c5ce0af273",
+      "app": "com.amazon.Amazon",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Search or ask a question"
+      },
+      "to": "kc637b8fe05f40aa8b99f5b4d75430bcd",
+      "count": 1
+    }
+  ]
+}

@@ -1,0 +1,1562 @@
+{
+  "schemaVersion": 1,
+  "app": "com.airbnb.app",
+  "platform": "ios",
+  "sanitized": true,
+  "screens": [
+    {
+      "key": "k5a9f926b357a2fd2c1f1c39c0c65c68a",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",11],[\"StaticText\",4]],1]",
+      "controls": [
+        "Close",
+        "Search all filters",
+        "Hotel, Unselected",
+        "Self check-in, Unselected",
+        "Any",
+        "Home",
+        "Room",
+        "Hotel",
+        "Total Tab",
+        "Nightly Tab"
+      ]
+    },
+    {
+      "key": "ke2e212320c1e2f3365037aeced77d37a",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",19]],6]",
+      "controls": [
+        "Start your search, Search",
+        "All",
+        "Homes",
+        "Hotels",
+        "Experiences",
+        "Give an Airbnb gift card. Buy now",
+        "Weekend getaways near you",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k891d5af3587ff9e274e138dfba08a3c2",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Slider\",1],[\"StaticText\",6]],2]",
+      "controls": [
+        "Back",
+        "Share",
+        "Save to wishlist",
+        "GestHomes By Alexandra & Pedro is a superhost. Learn more about GestHomes By Al…",
+        "Reserve"
+      ]
+    },
+    {
+      "key": "k815c6dedffcfa869cff10d9aacfc81c1",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",12],[\"StaticText\",2],[\"Switch\",2]],6]",
+      "controls": [
+        "Back",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 USD per night",
+        "Map",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k3cec4a459fe7a10e56c96e8751e08375",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",3],[\"StaticText\",2]],0]",
+      "controls": [
+        "Close",
+        "Exit",
+        "Finish now"
+      ]
+    },
+    {
+      "key": "k65da34cb21c826edaed2ecd7afca6c7d",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 3 of 4",
+      "layout": "[\"\",[[\"Button\",9],[\"SearchField\",1],[\"StaticText\",6]],1]",
+      "controls": [
+        "Close",
+        "Clear all",
+        "Search",
+        "Where?, 1 of 3 Expanded",
+        "Nearby, Find what’s around you",
+        "When, Add dates Collapsed",
+        "Who, Add guests Collapsed"
+      ]
+    },
+    {
+      "key": "k6a05b2755ccb0152719e1c1d95c13faa",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",30],[\"Slider\",1],[\"StaticText\",2],[\"Switch\",3]],7]",
+      "controls": [
+        "Back",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 per night",
+        "List Partially expanded",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k8a818cf894581c41fd4634428bdb2c53",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 3 of 4",
+      "layout": "[\"\",[[\"Button\",7],[\"Slider\",3],[\"StaticText\",4]],1]",
+      "controls": [
+        "Close",
+        "Clear all",
+        "Search",
+        "When, Jan 15 – 18 Collapsed",
+        "Who?, 3 of 3 Expanded",
+        "Pets, Bringing a service animal?, 0"
+      ]
+    },
+    {
+      "key": "kf5759c70fbfc5f6b2ad248182d19aab4",
+      "app": "com.airbnb.app",
+      "title": "filters",
+      "layout": "[\"\",[[\"Button\",8],[\"Image\",1],[\"Slider\",5],[\"StaticText\",6]],1]",
+      "controls": [
+        "Search all filters",
+        "Close",
+        "Total Tab",
+        "Nightly Tab",
+        "Washer, Unselected",
+        "Kitchen, Unselected",
+        "Wifi, Unselected",
+        "Free parking, Unselected"
+      ]
+    },
+    {
+      "key": "k72a1c1590be37584e4312bebf64120d4",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",13],[\"StaticText\",1],[\"Switch\",3]],6]",
+      "controls": [
+        "Back",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 per night",
+        "Map",
+        "List Partially expanded",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "kddfe46f20c1941a1a7da9b784504320b",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",13],[\"StaticText\",2],[\"Switch\",3]],6]",
+      "controls": [
+        "Back",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 per night",
+        "Map",
+        "List Partially expanded",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "kf9292095221628040067f742d024c5ad",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 3 of 4",
+      "layout": "[\"\",[[\"Button\",7],[\"SearchField\",1],[\"StaticText\",4]],1]",
+      "controls": [
+        "Clear text",
+        "Almada, Portugal",
+        "Close"
+      ]
+    },
+    {
+      "key": "k86282bc0477b3e0d0e66ba891cfcd70c",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 3 of 4",
+      "layout": "[\"\",[[\"Button\",10],[\"SearchField\",1],[\"StaticText\",6]],1]",
+      "controls": [
+        "Close",
+        "Clear all",
+        "Search",
+        "Where?, 1 of 3 Expanded",
+        "Clear text",
+        "Nearby, Find what’s around you",
+        "When, Jan 15 – 18 Collapsed",
+        "Who, 2 guests Collapsed"
+      ]
+    },
+    {
+      "key": "k3aef5f52dcec8f770dad6af934eb32b8",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",47],[\"StaticText\",4]],1]",
+      "controls": [
+        "Close",
+        "Reset",
+        "Next",
+        "When?, 2 of 3 Expanded",
+        "Dates Tab",
+        "Flexible Tab",
+        "Sunday, Jan 24, 2027, Available, Lower priced date",
+        "Monday, Jan 25, 2027, Available, Lower priced date",
+        "Tuesday, Jan 26, 2027, Available, Lower priced date",
+        "Wednesday, Jan 27, 2027, Available",
+        "Thursday, Jan 28, 2027, Available",
+        "Friday, Jan 29, 2027, Available",
+        "Saturday, Jan 30, 2027, Available",
+        "Sunday, Jan 31, 2027, Available",
+        "Monday, Feb 1, 2027, Available",
+        "Tuesday, Feb 2, 2027, Available",
+        "Wednesday, Feb 3, 2027, Available",
+        "Thursday, Feb 4, 2027, Available",
+        "Friday, Feb 5, 2027, Available",
+        "Saturday, Feb 6, 2027, Available, Higher priced date",
+        "Sunday, Feb 7, 2027, Available",
+        "Monday, Feb 8, 2027, Available",
+        "Tuesday, Feb 9, 2027, Available",
+        "Wednesday, Feb 10, 2027, Available, Lower priced date",
+        "Thursday, Feb 11, 2027, Available",
+        "Friday, Feb 12, 2027, Available",
+        "Saturday, Feb 13, 2027, Available",
+        "Sunday, Feb 14, 2027, Available",
+        "Monday, Feb 15, 2027, Available, Lower priced date",
+        "Tuesday, Feb 16, 2027, Available, Lower priced date",
+        "Wednesday, Feb 17, 2027, Available, Lower priced date",
+        "Thursday, Feb 18, 2027, Available, Lower priced date",
+        "Friday, Feb 19, 2027, Available",
+        "Saturday, Feb 20, 2027, Available",
+        "Sunday, Feb 21, 2027, Available",
+        "Monday, Feb 22, 2027, Available",
+        "Tuesday, Feb 23, 2027, Available, Lower priced date",
+        "Wednesday, Feb 24, 2027, Available, Lower priced date",
+        "Thursday, Feb 25, 2027, Available"
+      ]
+    },
+    {
+      "key": "k2d0aa96f08b1c71a6e4d878f66d76835",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",3],[\"StaticText\",12]],0]",
+      "controls": [
+        "Close",
+        "Change",
+        "Reserve"
+      ]
+    },
+    {
+      "key": "ke0e8f8085baedbcb38e6578d5d49c504",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",20]],6]",
+      "controls": [
+        "Start your search, Search",
+        "All",
+        "Homes",
+        "Experiences",
+        "Services",
+        "Up to 20% off featured homes. Browse homes",
+        "Stay in Osaka",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k230ef0fd163fc873b4be0d435e68cf2d",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",7],[\"Slider\",3],[\"StaticText\",3]],1]",
+      "controls": [
+        "Close",
+        "Clear all",
+        "Search",
+        "When, Jan 15 – 18 Collapsed",
+        "Who?, 3 of 3 Expanded",
+        "Pets, Bringing a service animal?, 0"
+      ]
+    },
+    {
+      "key": "kdefb985d0749c750a4af9bea16bdc9e9",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",9],[\"SearchField\",1],[\"StaticText\",5]],1]",
+      "controls": [
+        "Close",
+        "Clear all",
+        "Search",
+        "Where?, 1 of 3 Expanded",
+        "Nearby, Find what’s around you",
+        "When, Add dates Collapsed",
+        "Who, Add guests Collapsed"
+      ]
+    },
+    {
+      "key": "k98c1c7f5602cea09675ebcb89d753e16",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",8],[\"SearchField\",1],[\"StaticText\",3]],1]",
+      "controls": [
+        "Back",
+        "Clear text",
+        "Almada, Portugal",
+        "Close"
+      ]
+    },
+    {
+      "key": "k917fc02954ada68fe83552776219478f",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",2],[\"StaticText\",2]],0]",
+      "controls": [
+        "Close",
+        "How it works"
+      ]
+    },
+    {
+      "key": "kb96654d266676586c1b6a90776d1f474",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",6],[\"StaticText\",6]],2]",
+      "controls": [
+        "Back",
+        "Share",
+        "Save to wishlist",
+        "Show fullscreen map, Show fullscreen map",
+        "Reserve"
+      ]
+    },
+    {
+      "key": "k07a2dbfe4a6a395d11f96301d53ffec8",
+      "app": "com.airbnb.app",
+      "title": "filters",
+      "layout": "[\"\",[[\"Button\",6],[\"Image\",1],[\"Slider\",5],[\"StaticText\",6]],1]",
+      "controls": [
+        "Search all filters",
+        "Close",
+        "Total Tab",
+        "Nightly Tab",
+        "Washer, Unselected",
+        "Kitchen, Unselected"
+      ]
+    },
+    {
+      "key": "ka0b6cad2fcb82544ac964129bd1c392f",
+      "app": "com.airbnb.app",
+      "title": "filters",
+      "layout": "[\"\",[[\"Button\",5],[\"Image\",1],[\"Slider\",5],[\"StaticText\",6]],1]",
+      "controls": [
+        "Search all filters",
+        "Close",
+        "Total Tab",
+        "Nightly Tab",
+        "Done"
+      ]
+    },
+    {
+      "key": "kf67279f7d988db0bec347a48cd9e0a9e",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Slider\",1],[\"StaticText\",2],[\"Switch\",2]],1]",
+      "controls": [
+        "Back",
+        "Homes in map area, Jan 15 – 18, 2027, 2 guests",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 USD per night",
+        "List Collapsed",
+        "Explore places to stay nearby, Show homes",
+        "Google Maps"
+      ]
+    },
+    {
+      "key": "kcd0cae44efcbe168445d242c89f53c30",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",28],[\"StaticText\",5]],1]",
+      "controls": [
+        "Close",
+        "Reset",
+        "Next",
+        "When?, 2 of 3 Expanded",
+        "Dates Tab",
+        "Flexible Tab",
+        "Tuesday, Dec 15, 2026, Available, Lower priced date",
+        "Wednesday, Dec 16, 2026, Available, Lower priced date",
+        "Thursday, Dec 17, 2026, Available, Lower priced date",
+        "Friday, Dec 18, 2026, Available",
+        "Saturday, Dec 19, 2026, Available, Lower priced date",
+        "Sunday, Dec 20, 2026, Available, Lower priced date",
+        "Monday, Dec 21, 2026, Available, Lower priced date",
+        "Tuesday, Dec 22, 2026, Available, Lower priced date",
+        "Wednesday, Dec 23, 2026, Available",
+        "Thursday, Dec 24, 2026, Available",
+        "Friday, Dec 25, 2026, Available",
+        "Saturday, Dec 26, 2026, Available",
+        "Sunday, Dec 27, 2026, Available",
+        "Monday, Dec 28, 2026, Available",
+        "Tuesday, Dec 29, 2026, Available",
+        "Wednesday, Dec 30, 2026, Available, Higher priced date",
+        "Thursday, Dec 31, 2026, Available, Higher priced date",
+        "Exact dates",
+        "Plus or minus 1 day",
+        "Plus or minus 2 days",
+        "Plus or minus 3 days"
+      ]
+    },
+    {
+      "key": "k6406d0d7baa639dce5fd02470d4d102a",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 3 of 4",
+      "layout": "[\"\",[[\"Button\",9],[\"SearchField\",1],[\"StaticText\",4]],1]",
+      "controls": [
+        "Close",
+        "Clear all",
+        "Search",
+        "Where?, 1 of 3 Expanded",
+        "When, Add dates Collapsed",
+        "Who, Add guests Collapsed"
+      ]
+    },
+    {
+      "key": "k886c12c8e2535d9cd8ea0749054da63d",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",3],[\"StaticText\",6]],0]",
+      "controls": [
+        "Exit",
+        "Issuing country / region United States",
+        "Continue"
+      ]
+    },
+    {
+      "key": "k8c4991760aab028e5bb2f0fdd33e5ae5",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 3 of 4",
+      "layout": "[\"\",[[\"Button\",12],[\"StaticText\",4]],1]",
+      "controls": [
+        "Close",
+        "Reset",
+        "Next",
+        "When?, 2 of 3 Expanded",
+        "Dates Tab",
+        "Flexible Tab",
+        "Sunday, Jan 31, 2027, Available",
+        "Exact dates",
+        "Plus or minus 1 day",
+        "Plus or minus 2 days",
+        "Plus or minus 3 days"
+      ]
+    },
+    {
+      "key": "kd2a3791abc80c6916b7951ffdd46f16f",
+      "app": "com.airbnb.app",
+      "title": "filters",
+      "layout": "[\"\",[[\"Button\",11],[\"StaticText\",3]],1]",
+      "controls": [
+        "Search all filters",
+        "Close",
+        "Instant Book, Unselected",
+        "Self check-in, Unselected",
+        "Free cancellation, Unselected",
+        "Allows pets, Unselected",
+        "Luxe, Luxury homes with elevated design, Unselected",
+        "Property type",
+        "Accessibility features",
+        "Host language"
+      ]
+    },
+    {
+      "key": "k8009fcadd84fccf04f85ab9fc6207144",
+      "app": "com.airbnb.app",
+      "title": "filters",
+      "layout": "[\"\",[[\"Button\",5],[\"Image\",1],[\"Slider\",5],[\"StaticText\",5]],1]",
+      "controls": [
+        "Search all filters",
+        "Close",
+        "Trip price Tab",
+        "Nightly price Tab",
+        "Done"
+      ]
+    },
+    {
+      "key": "kbace366df3bded0a9acad478eb86f144",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",1],[\"StaticText\",4]],0]",
+      "controls": [
+        "Close"
+      ]
+    },
+    {
+      "key": "k7b7c6d0cae2d31aa623ad922c73986bc",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",29],[\"Slider\",1],[\"StaticText\",2],[\"Switch\",3]],7]",
+      "controls": [
+        "Back",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 per night",
+        "List Partially expanded",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k402633c07e5d2d23aa429abcb86068e5",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",9],[\"StaticText\",1]],5]",
+      "controls": [
+        "Notifications, 0 new",
+        "Your rewards, See all the discounts, credits, and savings available for your tr…",
+        "Introducing the travel map, Get inspired by trips from people you know.",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "kde025ba455bf254cacce3666ef8ec4c2",
+      "app": "com.airbnb.app",
+      "title": "filters",
+      "layout": "[\"\",[[\"Button\",8],[\"Image\",1],[\"Slider\",5],[\"StaticText\",5]],1]",
+      "controls": [
+        "Search all filters",
+        "Close",
+        "Washer, Unselected",
+        "Kitchen, Unselected",
+        "Wifi, Unselected",
+        "Free parking, Unselected",
+        "Air conditioning, Unselected",
+        "Show more amenities"
+      ]
+    },
+    {
+      "key": "k1783ffd461c93db637dccf7a3404344e",
+      "app": "com.airbnb.app",
+      "title": "filters",
+      "layout": "[\"\",[[\"Button\",7],[\"Image\",1],[\"Slider\",5],[\"StaticText\",5]],1]",
+      "controls": [
+        "Search all filters",
+        "Close",
+        "Washer, Unselected",
+        "Kitchen, Unselected",
+        "Wifi, Unselected",
+        "Free parking, Unselected",
+        "Done"
+      ]
+    },
+    {
+      "key": "k1b28f2af53647678b83cf390026717ec",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",42],[\"StaticText\",4]],1]",
+      "controls": [
+        "Close",
+        "Reset",
+        "Next",
+        "When?, 2 of 3 Expanded",
+        "Dates Tab",
+        "Flexible Tab",
+        "Friday, Jan 1, 2027, Available, Higher priced date",
+        "Saturday, Jan 2, 2027, Available, Higher priced date",
+        "Sunday, Jan 3, 2027, Available",
+        "Monday, Jan 4, 2027, Available",
+        "Tuesday, Jan 5, 2027, Available",
+        "Wednesday, Jan 6, 2027, Available",
+        "Thursday, Jan 7, 2027, Available",
+        "Friday, Jan 8, 2027, Available",
+        "Saturday, Jan 9, 2027, Available",
+        "Sunday, Jan 10, 2027, Available, Lower priced date",
+        "Monday, Jan 11, 2027, Available, Lower priced date",
+        "Tuesday, Jan 12, 2027, Available, Lower priced date",
+        "Wednesday, Jan 13, 2027, Available, Lower priced date",
+        "Thursday, Jan 14, 2027, Available, Lower priced date",
+        "Selected, Check in date, Friday, Jan 15, 2027, Available",
+        "Selected, Included date, Saturday, Jan 16, 2027, Available",
+        "Selected, Included date, Sunday, Jan 17, 2027, Available",
+        "Selected, Check out date, Monday, Jan 18, 2027, Available, Lower priced date",
+        "Tuesday, Jan 19, 2027, Available, Lower priced date",
+        "Wednesday, Jan 20, 2027, Available, Lower priced date",
+        "Thursday, Jan 21, 2027, Available, Lower priced date",
+        "Friday, Jan 22, 2027, Available",
+        "Saturday, Jan 23, 2027, Available",
+        "Sunday, Jan 24, 2027, Available, Lower priced date",
+        "Monday, Jan 25, 2027, Available, Lower priced date",
+        "Tuesday, Jan 26, 2027, Available, Lower priced date",
+        "Wednesday, Jan 27, 2027, Available",
+        "Thursday, Jan 28, 2027, Available",
+        "Friday, Jan 29, 2027, Available",
+        "Saturday, Jan 30, 2027, Available",
+        "Sunday, Jan 31, 2027, Available",
+        "Exact dates",
+        "Plus or minus 1 day"
+      ]
+    },
+    {
+      "key": "k20a03cbd4ee7d9f5d528c4f82e742b1d",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",42],[\"StaticText\",5]],1]",
+      "controls": [
+        "Close",
+        "Reset",
+        "Next",
+        "When?, 2 of 3 Expanded",
+        "Dates Tab",
+        "Flexible Tab",
+        "Friday, Jan 1, 2027, Available, Higher priced date",
+        "Saturday, Jan 2, 2027, Available, Higher priced date",
+        "Sunday, Jan 3, 2027, Available",
+        "Monday, Jan 4, 2027, Available",
+        "Tuesday, Jan 5, 2027, Available",
+        "Wednesday, Jan 6, 2027, Available",
+        "Thursday, Jan 7, 2027, Available",
+        "Friday, Jan 8, 2027, Available",
+        "Saturday, Jan 9, 2027, Available",
+        "Sunday, Jan 10, 2027, Available, Lower priced date",
+        "Monday, Jan 11, 2027, Available, Lower priced date",
+        "Tuesday, Jan 12, 2027, Available, Lower priced date",
+        "Wednesday, Jan 13, 2027, Available, Lower priced date",
+        "Thursday, Jan 14, 2027, Available, Lower priced date",
+        "Selected, Check in date, Friday, Jan 15, 2027, Available",
+        "Saturday, Jan 16, 2027, Available",
+        "Sunday, Jan 17, 2027, Available",
+        "Monday, Jan 18, 2027, Available, Lower priced date",
+        "Tuesday, Jan 19, 2027, Available, Lower priced date",
+        "Wednesday, Jan 20, 2027, Available, Lower priced date",
+        "Thursday, Jan 21, 2027, Available, Lower priced date",
+        "Friday, Jan 22, 2027, Available",
+        "Saturday, Jan 23, 2027, Available",
+        "Sunday, Jan 24, 2027, Available, Lower priced date",
+        "Monday, Jan 25, 2027, Available, Lower priced date",
+        "Tuesday, Jan 26, 2027, Available, Lower priced date",
+        "Wednesday, Jan 27, 2027, Available",
+        "Thursday, Jan 28, 2027, Available",
+        "Friday, Jan 29, 2027, Available",
+        "Saturday, Jan 30, 2027, Available",
+        "Sunday, Jan 31, 2027, Available",
+        "Exact dates",
+        "Plus or minus 1 day"
+      ]
+    },
+    {
+      "key": "k17bdd344a0fc21d7f345b0ded22fb075",
+      "app": "com.airbnb.app",
+      "title": "1",
+      "layout": "[\"\",[[\"Button\",31],[\"Slider\",1],[\"StaticText\",3],[\"Switch\",2]],7]",
+      "controls": [
+        "Back",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 USD per night",
+        "List Partially expanded",
+        "Restored Cottage on Patio in Historic Center A, $404 USD",
+        "Casa Teva Lisboa Hotel, $405 USD, Casa Teva Lisboa Hotel, $405 USD",
+        "The Flat with The View, $531 USD",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "ke9c178dbd1da9ab6b7c9ad265b5fd50d",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",9],[\"SearchField\",1],[\"StaticText\",4]],1]",
+      "controls": [
+        "Close",
+        "Clear all",
+        "Search",
+        "Where?, 1 of 3 Expanded",
+        "Nearby, Find what’s around you",
+        "Tokyo, Japan, For sights like Tokyo Tower",
+        "When, Add dates Collapsed",
+        "Who, Add guests Collapsed"
+      ]
+    },
+    {
+      "key": "kbc63367cdd935be47500f8d319b112e9",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 2 of 3",
+      "layout": "[\"\",[[\"Button\",13],[\"StaticText\",5]],1]",
+      "controls": [
+        "Close",
+        "Reset",
+        "Next",
+        "When?, 2 of 3 Expanded",
+        "Dates Tab",
+        "Flexible Tab",
+        "Weekend",
+        "Week",
+        "Month",
+        "December, 2026, Unselected",
+        "January, 2027, Unselected",
+        "February, 2027, Unselected"
+      ]
+    },
+    {
+      "key": "k2a9506b87c64e1985a8e44c7cf6220cf",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8]],6]",
+      "controls": [
+        "Back",
+        "List Partially expanded",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k402051f63c4d6be7d527980ef35cc431",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",33],[\"StaticText\",3],[\"Switch\",5]],7]",
+      "controls": [
+        "Show featured hotels",
+        "Close",
+        "Back",
+        "Filters",
+        "List Partially expanded",
+        "LUXURIOUS, PRIVATE GARDEN & HEATED SWIMMING POOL, $1,050 USD",
+        "Restored Cottage on Patio in Historic Center A, $404 USD",
+        "A Escada – Terrace Living Apartment, $377 USD",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k9caef400f932cd12acd3b112b493c1ec",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",31],[\"StaticText\",1],[\"Switch\",5]],7]",
+      "controls": [
+        "Back",
+        "Filters",
+        "List Partially expanded",
+        "LUXURIOUS, PRIVATE GARDEN & HEATED SWIMMING POOL, $1,050 USD",
+        "Restored Cottage on Patio in Historic Center A, $404 USD",
+        "A Escada – Terrace Living Apartment, $377 USD",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k9b5e2ad60ac7deac693bc05e712d7ce7",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",30],[\"StaticText\",2],[\"Switch\",2]],7]",
+      "controls": [
+        "Back",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 USD per night",
+        "List Partially expanded",
+        "Restored Cottage on Patio in Historic Center A, $404 USD",
+        "Casa Teva Lisboa Hotel, $405 USD, Casa Teva Lisboa Hotel, $405 USD",
+        "The Flat with The View, $531 USD",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "kf99097888c11144065c1c995717e279b",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",30],[\"Slider\",1],[\"StaticText\",1],[\"Switch\",5]],7]",
+      "controls": [
+        "Back",
+        "Filters",
+        "List Partially expanded",
+        "LUXURIOUS, PRIVATE GARDEN & HEATED SWIMMING POOL, $1,050 USD",
+        "Restored Cottage on Patio in Historic Center A, $404 USD",
+        "A Escada – Terrace Living Apartment, $377 USD",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "ke4ff05d58a2fb07030ea520201f1e9a6",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",12],[\"Slider\",1],[\"StaticText\",3],[\"Switch\",2]],6]",
+      "controls": [
+        "Back",
+        "Homes in map area, Jan 15 – 18, 2027, 2 guests",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 USD per night",
+        "List Partially expanded",
+        "Superhost, Apartment in Póvoa de Santa Iria e Forte da Casa, Lovely apartment f…",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k290c2ff68aaeba3c2f42c9f6820ecc95",
+      "app": "com.airbnb.app",
+      "title": "ask about this home",
+      "layout": "[\"\",[[\"Button\",6],[\"StaticText\",7]],2]",
+      "controls": [
+        "Back",
+        "Share",
+        "Save to wishlist",
+        "GestHomes By Alexandra & Pedro, Superhost, Identity verified, 2628 reviews, 4.8…",
+        "Reserve"
+      ]
+    },
+    {
+      "key": "k26a1ba9f0d4f4da24eb20ff2057f223c",
+      "app": "com.airbnb.app",
+      "title": "experiences, tab, 3 of 4",
+      "layout": "[\"\",[[\"Button\",12],[\"SearchField\",1],[\"StaticText\",4]],1]",
+      "controls": [
+        "Clear text",
+        "Close"
+      ]
+    },
+    {
+      "key": "kf720a930143041b615aa210ea81bc860",
+      "app": "com.airbnb.app",
+      "title": "confirm account",
+      "layout": "[\"\",[[\"Button\",2],[\"StaticText\",3]],0]",
+      "controls": [
+        "Close",
+        "Verify Identity"
+      ]
+    },
+    {
+      "key": "k5fee9970f4da9371936425d6174aad28",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",7],[\"Image\",1],[\"Slider\",1],[\"StaticText\",1]],0]",
+      "controls": [
+        "List Partially expanded",
+        "Beaches",
+        "Restaurants",
+        "Groceries",
+        "Close",
+        "Map type",
+        "Google Maps"
+      ]
+    },
+    {
+      "key": "k96ae1e36c52ed2fde0c0d66e0870680c",
+      "app": "com.airbnb.app",
+      "title": "prices include all fees",
+      "layout": "[\"\",[[\"Button\",13],[\"StaticText\",2],[\"Switch\",3]],6]",
+      "controls": [
+        "Back",
+        "Filters, 1 filter applied",
+        "Up to ‎$180 per night",
+        "Map",
+        "List Fully expanded",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k3730327c780ff09c78707ca3cdbbd27f",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",10],[\"StaticText\",4]],1]",
+      "controls": [
+        "Close",
+        "Search all filters",
+        "Up to ‎$180 per night, Selected",
+        "Hotel, Unselected",
+        "Free cancellation, Unselected",
+        "Self check-in, Unselected",
+        "Any",
+        "Home",
+        "Room",
+        "Hotel"
+      ]
+    },
+    {
+      "key": "k3e7962ec4623e1e5b1cc46b1ff26ce75",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",8],[\"Slider\",1],[\"StaticText\",10]],2]",
+      "controls": [
+        "Back",
+        "Share",
+        "Save to wishlist",
+        "Carlos is a superhost. Learn more about Carlos.",
+        "Learn more about summaries",
+        "Review"
+      ]
+    },
+    {
+      "key": "ke3a131e061c31f17358ad2de8219a3b8",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",25],[\"Slider\",1],[\"StaticText\",3],[\"Switch\",5]],7]",
+      "controls": [
+        "Show featured hotels",
+        "Close",
+        "Back",
+        "Filters",
+        "List Partially expanded",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k227821dbd124da9863fbc4fbc84b6da2",
+      "app": "com.airbnb.app",
+      "title": "",
+      "layout": "[\"\",[[\"Button\",27],[\"Slider\",1],[\"StaticText\",1],[\"Switch\",5]],7]",
+      "controls": [
+        "Back",
+        "Filters",
+        "List Partially expanded",
+        "Explore",
+        "Wishlists",
+        "Your Trips",
+        "Messages",
+        "Profile"
+      ]
+    },
+    {
+      "key": "k8de3f9ec8152ec47d15727d3fc1d8ba7",
+      "app": "com.airbnb.app",
+      "title": "filters",
+      "layout": "[\"\",[[\"Button\",6],[\"Image\",1],[\"Slider\",5],[\"StaticText\",5]],1]",
+      "controls": [
+        "Search all filters",
+        "Close",
+        "Trip price Tab",
+        "Nightly price Tab",
+        "Kitchen, Unselected",
+        "Heating, Unselected"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "kdefb985d0749c750a4af9bea16bdc9e9",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Search destinations"
+      },
+      "to": "k98c1c7f5602cea09675ebcb89d753e16",
+      "count": 2
+    },
+    {
+      "from": "ke0e8f8085baedbcb38e6578d5d49c504",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Start your search, Search"
+      },
+      "to": "kdefb985d0749c750a4af9bea16bdc9e9",
+      "count": 2
+    },
+    {
+      "from": "ka0b6cad2fcb82544ac964129bd1c392f",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Done"
+      },
+      "to": "k07a2dbfe4a6a395d11f96301d53ffec8",
+      "count": 2
+    },
+    {
+      "from": "k8c4991760aab028e5bb2f0fdd33e5ae5",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Next"
+      },
+      "to": "k8a818cf894581c41fd4634428bdb2c53",
+      "count": 2
+    },
+    {
+      "from": "k402633c07e5d2d23aa429abcb86068e5",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Start your search"
+      },
+      "to": "ke0e8f8085baedbcb38e6578d5d49c504",
+      "count": 1
+    },
+    {
+      "from": "k1783ffd461c93db637dccf7a3404344e",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "maximum price $330+"
+      },
+      "to": "kde025ba455bf254cacce3666ef8ec4c2",
+      "count": 1
+    },
+    {
+      "from": "k20a03cbd4ee7d9f5d528c4f82e742b1d",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Next"
+      },
+      "to": "k1b28f2af53647678b83cf390026717ec",
+      "count": 1
+    },
+    {
+      "from": "kf5759c70fbfc5f6b2ad248182d19aab4",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "maximum price $330+"
+      },
+      "to": "k1783ffd461c93db637dccf7a3404344e",
+      "count": 1
+    },
+    {
+      "from": "k3aef5f52dcec8f770dad6af934eb32b8",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Next"
+      },
+      "to": "k230ef0fd163fc873b4be0d435e68cf2d",
+      "count": 1
+    },
+    {
+      "from": "kf99097888c11144065c1c995717e279b",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Filters"
+      },
+      "to": "k5a9f926b357a2fd2c1f1c39c0c65c68a",
+      "count": 1
+    },
+    {
+      "from": "k917fc02954ada68fe83552776219478f",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "kbc63367cdd935be47500f8d319b112e9",
+      "count": 1
+    },
+    {
+      "from": "k917fc02954ada68fe83552776219478f",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k891d5af3587ff9e274e138dfba08a3c2",
+      "count": 1
+    },
+    {
+      "from": "ke4ff05d58a2fb07030ea520201f1e9a6",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Back"
+      },
+      "to": "ke0e8f8085baedbcb38e6578d5d49c504",
+      "count": 1
+    },
+    {
+      "from": "k9b5e2ad60ac7deac693bc05e712d7ce7",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "List Partially expanded"
+      },
+      "to": "k815c6dedffcfa869cff10d9aacfc81c1",
+      "count": 1
+    },
+    {
+      "from": "ke0e8f8085baedbcb38e6578d5d49c504",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Start your search, Search"
+      },
+      "to": "ke9c178dbd1da9ab6b7c9ad265b5fd50d",
+      "count": 1
+    },
+    {
+      "from": "k17bdd344a0fc21d7f345b0ded22fb075",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "List Partially expanded"
+      },
+      "to": "k815c6dedffcfa869cff10d9aacfc81c1",
+      "count": 1
+    },
+    {
+      "from": "k2d0aa96f08b1c71a6e4d878f66d76835",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k290c2ff68aaeba3c2f42c9f6820ecc95",
+      "count": 1
+    },
+    {
+      "from": "k07a2dbfe4a6a395d11f96301d53ffec8",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "maximum price $340+"
+      },
+      "to": "ka0b6cad2fcb82544ac964129bd1c392f",
+      "count": 1
+    },
+    {
+      "from": "k07a2dbfe4a6a395d11f96301d53ffec8",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "maximum price $330+"
+      },
+      "to": "ka0b6cad2fcb82544ac964129bd1c392f",
+      "count": 1
+    },
+    {
+      "from": "ke9c178dbd1da9ab6b7c9ad265b5fd50d",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Search destinations"
+      },
+      "to": "k98c1c7f5602cea09675ebcb89d753e16",
+      "count": 1
+    },
+    {
+      "from": "kf67279f7d988db0bec347a48cd9e0a9e",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "List Fully expanded"
+      },
+      "to": "ke4ff05d58a2fb07030ea520201f1e9a6",
+      "count": 1
+    },
+    {
+      "from": "k9caef400f932cd12acd3b112b493c1ec",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Filters"
+      },
+      "to": "k5a9f926b357a2fd2c1f1c39c0c65c68a",
+      "count": 1
+    },
+    {
+      "from": "k230ef0fd163fc873b4be0d435e68cf2d",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "k2a9506b87c64e1985a8e44c7cf6220cf",
+      "count": 1
+    },
+    {
+      "from": "kdefb985d0749c750a4af9bea16bdc9e9",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Alfama, Jan 15 – 18, 2027 · 2 guests"
+      },
+      "to": "kf99097888c11144065c1c995717e279b",
+      "count": 1
+    },
+    {
+      "from": "k98c1c7f5602cea09675ebcb89d753e16",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Alfama, Portugal"
+      },
+      "to": "k917fc02954ada68fe83552776219478f",
+      "count": 1
+    },
+    {
+      "from": "k402051f63c4d6be7d527980ef35cc431",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k9caef400f932cd12acd3b112b493c1ec",
+      "count": 1
+    },
+    {
+      "from": "kbc63367cdd935be47500f8d319b112e9",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Dates Tab"
+      },
+      "to": "kcd0cae44efcbe168445d242c89f53c30",
+      "count": 1
+    },
+    {
+      "from": "kf720a930143041b615aa210ea81bc860",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "ke2e212320c1e2f3365037aeced77d37a",
+      "count": 1
+    },
+    {
+      "from": "k6406d0d7baa639dce5fd02470d4d102a",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Search destinations"
+      },
+      "to": "k26a1ba9f0d4f4da24eb20ff2057f223c",
+      "count": 1
+    },
+    {
+      "from": "k3cec4a459fe7a10e56c96e8751e08375",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Exit"
+      },
+      "to": "kf720a930143041b615aa210ea81bc860",
+      "count": 1
+    },
+    {
+      "from": "ke2e212320c1e2f3365037aeced77d37a",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Start your search, Search"
+      },
+      "to": "k6406d0d7baa639dce5fd02470d4d102a",
+      "count": 1
+    },
+    {
+      "from": "k886c12c8e2535d9cd8ea0749054da63d",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Exit"
+      },
+      "to": "k3cec4a459fe7a10e56c96e8751e08375",
+      "count": 1
+    },
+    {
+      "from": "k5fee9970f4da9371936425d6174aad28",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "kb96654d266676586c1b6a90776d1f474",
+      "count": 1
+    },
+    {
+      "from": "k86282bc0477b3e0d0e66ba891cfcd70c",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Alfama"
+      },
+      "to": "kf9292095221628040067f742d024c5ad",
+      "count": 1
+    },
+    {
+      "from": "kd2a3791abc80c6916b7951ffdd46f16f",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Show 1,000+ places"
+      },
+      "to": "k6a05b2755ccb0152719e1c1d95c13faa",
+      "count": 1
+    },
+    {
+      "from": "k8a818cf894581c41fd4634428bdb2c53",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "k6a05b2755ccb0152719e1c1d95c13faa",
+      "count": 1
+    },
+    {
+      "from": "kb96654d266676586c1b6a90776d1f474",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Back"
+      },
+      "to": "k96ae1e36c52ed2fde0c0d66e0870680c",
+      "count": 1
+    },
+    {
+      "from": "k886c12c8e2535d9cd8ea0749054da63d",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k3e7962ec4623e1e5b1cc46b1ff26ce75",
+      "count": 1
+    },
+    {
+      "from": "k96ae1e36c52ed2fde0c0d66e0870680c",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Homes in Alfama, Jan 15 – 18, 2027, 2 guests"
+      },
+      "to": "k86282bc0477b3e0d0e66ba891cfcd70c",
+      "count": 1
+    },
+    {
+      "from": "k6a05b2755ccb0152719e1c1d95c13faa",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Filters, 1 filter applied"
+      },
+      "to": "k3730327c780ff09c78707ca3cdbbd27f",
+      "count": 1
+    },
+    {
+      "from": "kf9292095221628040067f742d024c5ad",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Alfama, Portugal"
+      },
+      "to": "k8c4991760aab028e5bb2f0fdd33e5ae5",
+      "count": 1
+    },
+    {
+      "from": "ke3a131e061c31f17358ad2de8219a3b8",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k227821dbd124da9863fbc4fbc84b6da2",
+      "count": 1
+    },
+    {
+      "from": "k7b7c6d0cae2d31aa623ad922c73986bc",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "List"
+      },
+      "to": "kddfe46f20c1941a1a7da9b784504320b",
+      "count": 1
+    },
+    {
+      "from": "k86282bc0477b3e0d0e66ba891cfcd70c",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "When, Jan 15 – 18"
+      },
+      "to": "k8c4991760aab028e5bb2f0fdd33e5ae5",
+      "count": 1
+    },
+    {
+      "from": "k8009fcadd84fccf04f85ab9fc6207144",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Done"
+      },
+      "to": "k8de3f9ec8152ec47d15727d3fc1d8ba7",
+      "count": 1
+    },
+    {
+      "from": "k65da34cb21c826edaed2ecd7afca6c7d",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "type",
+        "kind": "label",
+        "value": "Search destinations"
+      },
+      "to": "ke3a131e061c31f17358ad2de8219a3b8",
+      "count": 1
+    },
+    {
+      "from": "k227821dbd124da9863fbc4fbc84b6da2",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Homes in Alfama, Jan 15 – 18, 2027, 2 guests"
+      },
+      "to": "k86282bc0477b3e0d0e66ba891cfcd70c",
+      "count": 1
+    },
+    {
+      "from": "k227821dbd124da9863fbc4fbc84b6da2",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Filters"
+      },
+      "to": "k5a9f926b357a2fd2c1f1c39c0c65c68a",
+      "count": 1
+    },
+    {
+      "from": "k8a818cf894581c41fd4634428bdb2c53",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "k227821dbd124da9863fbc4fbc84b6da2",
+      "count": 1
+    },
+    {
+      "from": "ke2e212320c1e2f3365037aeced77d37a",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Start your search, Search"
+      },
+      "to": "k65da34cb21c826edaed2ecd7afca6c7d",
+      "count": 1
+    },
+    {
+      "from": "kbace366df3bded0a9acad478eb86f144",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k72a1c1590be37584e4312bebf64120d4",
+      "count": 1
+    },
+    {
+      "from": "k8de3f9ec8152ec47d15727d3fc1d8ba7",
+      "app": "com.airbnb.app",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "maximum price"
+      },
+      "to": "k8009fcadd84fccf04f85ab9fc6207144",
+      "count": 1
+    }
+  ]
+}

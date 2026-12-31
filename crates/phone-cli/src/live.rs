@@ -26,7 +26,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lusor_drivers::adb::{validate_open_url, validate_package_name, validate_text};
+use lusor_drivers::adb::{
+    validate_android_text, validate_open_url, validate_package_name, validate_text,
+};
 use lusor_drivers::interact::{
     parse_snapshot_ref, FillDispatch, InteractBackend, InteractElement, InteractEngine, Point,
     SnapshotScreen, Target,
@@ -1747,7 +1749,11 @@ fn execute_live_type<B: InteractBackend>(
     clear: bool,
     submit: bool,
 ) -> Result<LiveActionOutcome, CliError> {
-    validate_text(text).map_err(|err| CliError::bad_request("bad_request", err.to_string()))?;
+    let validation = match engine.platform() {
+        Platform::Android => validate_android_text(text),
+        Platform::Ios => validate_text(text),
+    };
+    validation.map_err(|err| CliError::bad_request("bad_request", err.to_string()))?;
     let screen = active_screen_size(engine);
     let mut ref_tok: Option<String> = None;
     let mut ref_seq: Option<u64> = None;
@@ -1998,7 +2004,10 @@ pub fn live_snapshot_to_json(screen: &SnapshotScreen) -> Value {
     let mut elements = Vec::with_capacity(screen.elements.len());
     let mut interactive_count = 0usize;
 
-    for (idx, el) in screen.elements.iter().enumerate() {
+    for (idx, element) in
+        crate::output::display_elements(screen, native_flags.is_some()).enumerate()
+    {
+        let el = element.as_ref();
         let interactive = is_snapshot_element_interactive(el, idx, native_flags.as_deref());
         if interactive {
             interactive_count += 1;
@@ -3674,7 +3683,8 @@ input[type="text"] {
 
   let info = null;
   let snapshot = null;
-  let selectedRef = null;
+  let selectedElement = null;
+  let snapshotEpoch = 0;
   let paused = false;
   let stopped = false;
   let stopInFlight = false;
@@ -3765,7 +3775,7 @@ input[type="text"] {
 
   function updateTapSelectedButton() {
     const readOnly = Boolean(info && info.readOnly);
-    btnTapSelected.disabled = stopped || readOnly || !selectedRef;
+    btnTapSelected.disabled = stopped || readOnly || !selectedElement;
   }
 
   function formatElementLabel(el) {
@@ -3829,9 +3839,13 @@ input[type="text"] {
   }
 
   function selectElement(el) {
-    selectedRef = el ? el.ref : null;
+    selectedElement = el;
+    renderSelection();
+  }
+
+  function renderSelection() {
     updateTapSelectedButton();
-    renderInspector(el);
+    renderInspector(findElementByRef(selectedElement?.ref));
     renderOverlays();
     renderElementList();
   }
@@ -3865,7 +3879,7 @@ input[type="text"] {
       }
 
       const box = document.createElement("div");
-      box.className = "el-box" + (readOnly ? " readonly" : "") + (selectedRef === el.ref ? " selected" : "");
+      box.className = "el-box" + (readOnly ? " readonly" : "") + (selectedElement?.ref === el.ref ? " selected" : "");
       box.style.left = left.toFixed(3) + "%";
       box.style.top = top.toFixed(3) + "%";
       box.style.width = width.toFixed(3) + "%";
@@ -3885,7 +3899,7 @@ input[type="text"] {
       });
       box.addEventListener("mouseleave", function () {
         hideTooltip();
-        const cur = findElementByRef(selectedRef);
+        const cur = findElementByRef(selectedElement?.ref);
         renderInspector(cur);
       });
       box.addEventListener("click", function (ev) {
@@ -3930,7 +3944,7 @@ input[type="text"] {
     const readOnly = Boolean(info && info.readOnly);
     items.forEach(function (el) {
       const row = document.createElement("div");
-      row.className = "el-row" + (selectedRef === el.ref ? " selected" : "");
+      row.className = "el-row" + (selectedElement?.ref === el.ref ? " selected" : "");
 
       const refSpan = document.createElement("span");
       refSpan.className = "el-row-ref";
@@ -4207,6 +4221,8 @@ input[type="text"] {
     if (snapshot) {
       seqText.textContent =
         "seq=" + snapshot.seq + " (" + snapshot.interactiveCount + "/" + snapshot.totalCount + ")";
+    } else {
+      seqText.textContent = "seq=-";
     }
   }
 
@@ -4248,17 +4264,37 @@ input[type="text"] {
     screenImg.src = nextUrl;
   }
 
+  function selectionMatches(previous) {
+    const current = findElementByRef(selectedElement.ref);
+    if (!previous || !current?.interactive || previous.app !== snapshot.app ||
+        !snapshot.screenWidth || !snapshot.screenHeight ||
+        previous.screenWidth !== snapshot.screenWidth || previous.screenHeight !== snapshot.screenHeight) {
+      return false;
+    }
+    // Compare with the original selection so successive one-pixel shifts cannot accumulate.
+    const fields = ["role", "class", "label", "text", "desc", "res", "value", "checked", "selected", "disabled"];
+    return selectedElement.frame?.length === 4 && current.frame?.length === 4 &&
+      fields.every(key => selectedElement[key] === current[key]) &&
+      selectedElement.frame.every((v, i) => Math.abs(v - current.frame[i]) <= 1);
+  }
+
   async function fetchSnapshot() {
+    const epoch = snapshotEpoch;
     const resp = await fetch("/snapshot.json", { headers: authHeaders(), cache: "no-store" });
     const data = await resp.json();
+    if (epoch !== snapshotEpoch) return;
     if (!resp.ok || !data.ok) {
       throw new Error(data.error || "failed to load /snapshot.json");
     }
+    if (snapshot && data.seq < snapshot.seq) return;
+    const previous = snapshot;
     snapshot = data;
+    if (selectedElement && !selectionMatches(previous)) {
+      selectedElement = null;
+      setStatus("Selection changed. Select the element again.", true);
+    }
     updateHeaderMeta();
-    renderOverlays();
-    renderElementList();
-    renderInspector(findElementByRef(selectedRef));
+    renderSelection();
   }
 
   async function pollOnce(isInitial) {
@@ -4312,18 +4348,26 @@ input[type="text"] {
       });
       const data = await resp.json();
       if (resp.status === 409 && data && data.code === "stale_ref") {
-        if (data.screen) {
+        if (!data.screen) {
+          // A poll already in flight must not restore the rejected rows.
+          snapshotEpoch++;
+          snapshot = null;
+        } else if (!snapshot || data.screen.seq >= snapshot.seq) {
           snapshot = data.screen;
-          updateHeaderMeta();
-          renderOverlays();
-          renderElementList();
         }
-        setStatus("Screen changed (stale_ref). Overlays refreshed; retry your action.", true);
+        updateHeaderMeta();
+        selectElement(null);
+        setStatus(snapshot ? "Screen changed (stale_ref). Select the element again."
+          : "Screen changed (stale_ref). Refresh before selecting again.", true);
+        if (!snapshot && !paused && !document.hidden) pollOnce(false);
         return;
       }
       if (!resp.ok || !data.ok) {
         setStatus((data && data.error) || "Action failed (" + resp.status + ")", true);
         return;
+      }
+      if (payload.action === "type" && typeInput.value === payload.text) {
+        typeInput.value = "";
       }
       if (data.event) {
         renderActionEvent(data.event);
@@ -4400,19 +4444,27 @@ input[type="text"] {
   btnScrollDown.addEventListener("click", function () {
     sendAction({ action: "scroll", direction: "down" });
   });
-  btnType.addEventListener("click", function () {
+  btnType.addEventListener("click", async function () {
     const text = typeInput.value;
     if (!text) {
       setStatus("Enter text to type.", true);
       return;
     }
     const payload = { action: "type", text: text, submit: Boolean(typeSubmit.checked) };
-    if (typeUseRef.checked && selectedRef) {
-      payload.ref = selectedRef;
-      if (snapshot) payload.seq = snapshot.seq;
+    if (typeUseRef.checked) {
+      if (!selectedElement || !snapshot) {
+        setStatus("Select an element before typing.", true);
+        return;
+      }
+      payload.ref = selectedElement.ref;
+      payload.seq = snapshot.seq;
     }
-    sendAction(payload);
-    typeInput.value = "";
+    btnType.disabled = true;
+    try {
+      await sendAction(payload);
+    } finally {
+      btnType.disabled = stopped || Boolean(info && info.readOnly);
+    }
   });
   typeInput.addEventListener("keydown", function (ev) {
     if (ev.key === "Enter") {
@@ -4435,8 +4487,8 @@ input[type="text"] {
     }
   });
   btnTapSelected.addEventListener("click", function () {
-    if (!selectedRef || !snapshot) return;
-    sendAction({ action: "tap", ref: selectedRef, seq: snapshot.seq });
+    if (!selectedElement || !snapshot) return;
+    sendAction({ action: "tap", ref: selectedElement.ref, seq: snapshot.seq });
   });
   btnCopyScript.addEventListener("click", function () {
     if (commandLog.length === 0) {
@@ -4479,3 +4531,131 @@ input[type="text"] {
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lusor_drivers::{Frame, RawScreen};
+
+    struct LiveTestBackend {
+        platform: Platform,
+        taps: Arc<AtomicUsize>,
+        types: Arc<AtomicUsize>,
+    }
+
+    impl InteractBackend for LiveTestBackend {
+        fn platform(&self) -> Platform {
+            self.platform
+        }
+
+        fn read_screen(&mut self) -> Result<RawScreen, String> {
+            Ok(RawScreen {
+                size: Some(ScreenSize {
+                    width: 1080,
+                    height: 2400,
+                }),
+                app: Some("com.example.app".to_string()),
+                elements: vec![InteractElement {
+                    r#ref: None,
+                    frame: [100, 200, 500, 80],
+                    text: Some("Message".to_string()),
+                    desc: None,
+                    id: None,
+                    class: "EditText".to_string(),
+                    value: None,
+                    range: None,
+                    checked: None,
+                    selected: None,
+                    disabled: Some(false),
+                    focused: Some(true),
+                    clickable: true,
+                }],
+                formatted: None,
+            })
+        }
+
+        fn tap(&mut self, _point: Point) -> Result<(), String> {
+            self.taps.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn type_text(&mut self, _text: &str, _clear: bool) -> Result<(), String> {
+            self.types.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn set_value(&mut self, _frame: Frame, _value: &str) -> Result<(), String> {
+            Err("unsupported".to_string())
+        }
+
+        fn swipe(&mut self, _start: Point, _end: Point, _duration_ms: u32) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn key(&mut self, _key: Option<&str>, _key_code: Option<u32>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn back(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn home(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn recent(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn open_app(&mut self, _app: &str, _activity: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn execute_live_type_refuses_tab_on_android_and_allows_on_apple() {
+        let android_taps = Arc::new(AtomicUsize::new(0));
+        let android_types = Arc::new(AtomicUsize::new(0));
+        let mut android_engine = InteractEngine::new(LiveTestBackend {
+            platform: Platform::Android,
+            taps: Arc::clone(&android_taps),
+            types: Arc::clone(&android_types),
+        });
+        android_engine.state_ref().expect("android snapshot");
+        let target = Target::Ref {
+            r#ref: "e0".to_string(),
+            seq: Some(1),
+        };
+        let err = execute_live_type(
+            &mut android_engine,
+            "hello\tworld",
+            Some(&target),
+            true,
+            false,
+        )
+        .expect_err("Android live type must refuse tab before tap/type");
+        assert!(err.message.contains("phone press tab"), "{}", err.message);
+        assert_eq!(android_taps.load(Ordering::SeqCst), 0);
+        assert_eq!(android_types.load(Ordering::SeqCst), 0);
+
+        let apple_taps = Arc::new(AtomicUsize::new(0));
+        let apple_types = Arc::new(AtomicUsize::new(0));
+        let mut apple_engine = InteractEngine::new(LiveTestBackend {
+            platform: Platform::Ios,
+            taps: Arc::clone(&apple_taps),
+            types: Arc::clone(&apple_types),
+        });
+        apple_engine.state_ref().expect("apple snapshot");
+        execute_live_type(
+            &mut apple_engine,
+            "hello\tworld",
+            Some(&target),
+            false,
+            false,
+        )
+        .expect("Apple live type must preserve tab acceptance");
+        assert_eq!(apple_taps.load(Ordering::SeqCst), 1);
+        assert_eq!(apple_types.load(Ordering::SeqCst), 1);
+    }
+}

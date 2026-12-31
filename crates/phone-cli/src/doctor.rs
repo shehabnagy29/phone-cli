@@ -453,23 +453,7 @@ fn run_android_checks(global: &GlobalOptions) -> (bool, Vec<DoctorCheck>, serde_
         ),
     };
     checks.append(&mut adb_checks);
-    checks.push(DoctorCheck {
-        id: "android.direct_adb".to_string(),
-        status: if direct_report.usb_available {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warn
-        },
-        detail: if direct_report.usb_available {
-            format!(
-                "built-in serverless Direct ADB available as fallback ({} USB interface(s) detected; Wireless TLS/SPAKE2 ready)",
-                direct_report.usb_devices.len()
-            )
-        } else {
-            "built-in serverless Direct ADB Wireless TLS/SPAKE2 available (USB enumeration unavailable)".to_string()
-        },
-        fix: None,
-    });
+    checks.extend(build_direct_adb_fallback_checks(&direct_report));
     (ready, checks, direct_meta)
 }
 
@@ -1155,8 +1139,87 @@ fn build_direct_adb_meta(
         "usbDetected": direct_report.usb_devices.len(),
         "authorizedDevices": 0,
         "keyPresent": direct_report.key_present,
+        "keyStorageOk": direct_report.key_storage_issues.is_empty(),
+        "keyStorageIssues": direct_report.key_storage_issues,
         "wirelessPairingSupported": true,
     })
+}
+
+fn build_direct_adb_key_permissions_check(
+    direct_report: &DirectAdbDoctorReport,
+) -> Option<DoctorCheck> {
+    if direct_report.key_storage_issues.is_empty() {
+        return None;
+    }
+    let details: Vec<&str> = direct_report
+        .key_storage_issues
+        .iter()
+        .map(|issue| issue.detail.as_str())
+        .collect();
+    let fix_commands: Vec<&str> = direct_report
+        .key_storage_issues
+        .iter()
+        .filter_map(|issue| issue.fix_command.as_deref())
+        .collect();
+    let fix_hints: Vec<&str> = direct_report
+        .key_storage_issues
+        .iter()
+        .filter_map(|issue| issue.fix_hint.as_deref())
+        .collect();
+
+    let fix = match (fix_commands.is_empty(), fix_hints.is_empty()) {
+        (false, true) => format!(
+            "Run `{}` before using built-in Direct ADB or Wireless Debugging pairing (`phone android pair`).",
+            fix_commands.join(" && ")
+        ),
+        (true, false) => format!(
+            "{} before using built-in Direct ADB or Wireless Debugging pairing (`phone android pair`).",
+            fix_hints.join("; ")
+        ),
+        (false, false) => format!(
+            "Run `{}` and {} before using built-in Direct ADB or Wireless Debugging pairing (`phone android pair`).",
+            fix_commands.join(" && "),
+            fix_hints.join("; ")
+        ),
+        (true, true) => {
+            "Ensure `~/.android` is mode 0700 and `~/.android/adbkey` is mode 0600 (no symlinks) before using built-in Direct ADB or Wireless Debugging pairing (`phone android pair`)."
+                .to_string()
+        }
+    };
+
+    Some(DoctorCheck {
+        id: "android.direct_adb_key_permissions".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "built-in Direct ADB / Wireless Debugging pairing (`phone android pair`) requires owner-only key storage: {}",
+            details.join("; ")
+        ),
+        fix: Some(fix),
+    })
+}
+
+fn build_direct_adb_fallback_checks(direct_report: &DirectAdbDoctorReport) -> Vec<DoctorCheck> {
+    let mut checks = vec![DoctorCheck {
+        id: "android.direct_adb".to_string(),
+        status: if direct_report.usb_available {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        detail: if direct_report.usb_available {
+            format!(
+                "built-in serverless Direct ADB available as fallback ({} USB interface(s) detected; Wireless TLS/SPAKE2 ready)",
+                direct_report.usb_devices.len()
+            )
+        } else {
+            "built-in serverless Direct ADB Wireless TLS/SPAKE2 available (USB enumeration unavailable)".to_string()
+        },
+        fix: None,
+    }];
+    if let Some(key_check) = build_direct_adb_key_permissions_check(direct_report) {
+        checks.push(key_check);
+    }
+    checks
 }
 
 fn build_direct_adb_active_checks(
@@ -1202,10 +1265,15 @@ fn build_direct_adb_active_checks(
                     .to_string(),
             ),
         });
+        if let Some(key_check) = build_direct_adb_key_permissions_check(direct_report) {
+            checks.push(key_check);
+        }
         return (false, checks);
     }
     if direct_report.usb_available {
-        let key_note = if direct_report.key_present {
+        let key_note = if !direct_report.key_storage_issues.is_empty() {
+            "adbkey storage permissions need attention"
+        } else if direct_report.key_present {
             "adbkey ready"
         } else {
             "adbkey auto-generates on first connect"
@@ -1238,13 +1306,16 @@ fn build_direct_adb_active_checks(
             ),
         });
     }
+    if let Some(key_check) = build_direct_adb_key_permissions_check(direct_report) {
+        checks.push(key_check);
+    }
     (false, checks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct_adb::DirectUsbAdbDevice;
+    use crate::direct_adb::{probe_adb_key_storage, DirectUsbAdbDevice};
 
     #[test]
     fn doctor_reports_detected_usb_interface_without_claiming_authorized_or_ready() {
@@ -1266,10 +1337,12 @@ mod tests {
             usb_error: None,
             key_present: true,
             key_path: None,
+            key_storage_issues: Vec::new(),
         };
         let meta = build_direct_adb_meta(true, false, &report);
         assert_eq!(meta["usbDetected"], 1);
         assert_eq!(meta["authorizedDevices"], 0);
+        assert_eq!(meta["keyStorageOk"], true);
 
         let (ready, checks) = build_direct_adb_active_checks(false, &report);
         assert!(
@@ -1287,5 +1360,141 @@ mod tests {
             "detail should honestly state unverified detection: {}",
             direct_check.detail
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_warns_on_permissive_android_dir_and_adbkey_in_system_adb_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let android_dir = tmp.path().join(".android");
+        std::fs::create_dir(&android_dir).unwrap();
+        std::fs::set_permissions(&android_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let key_path = android_dir.join("adbkey");
+        std::fs::write(&key_path, b"dummy").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let report = DirectAdbDoctorReport {
+            usb_available: true,
+            usb_devices: Vec::new(),
+            usb_error: None,
+            key_present: true,
+            key_path: Some(key_path.clone()),
+            key_storage_issues: probe_adb_key_storage(&key_path),
+        };
+
+        let meta = build_direct_adb_meta(false, true, &report);
+        assert_eq!(meta["keyStorageOk"], false);
+        assert_eq!(meta["keyStorageIssues"].as_array().unwrap().len(), 2);
+
+        let checks = build_direct_adb_fallback_checks(&report);
+        let perm_check = checks
+            .iter()
+            .find(|c| c.id == "android.direct_adb_key_permissions")
+            .expect("key permissions warning should surface even when system adb is on PATH");
+        assert_eq!(perm_check.status, CheckStatus::Warn);
+        assert!(perm_check.detail.contains("Direct ADB"));
+        assert!(perm_check.detail.contains("phone android pair"));
+        assert!(perm_check.detail.contains("0750"));
+        assert!(perm_check.detail.contains("0700"));
+        assert!(perm_check.detail.contains("0644"));
+        assert!(perm_check.detail.contains("0600"));
+        let fix = perm_check.fix.as_deref().expect("chmod fix hint present");
+        assert!(fix.contains("chmod 700"));
+        assert!(fix.contains("chmod 600"));
+        assert!(fix.contains("phone android pair"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_warns_on_permissive_android_dir_in_direct_adb_active_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let android_dir = tmp.path().join(".android");
+        std::fs::create_dir(&android_dir).unwrap();
+        std::fs::set_permissions(&android_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let key_path = android_dir.join("adbkey");
+
+        let report_no_usb = DirectAdbDoctorReport {
+            usb_available: true,
+            usb_devices: Vec::new(),
+            usb_error: None,
+            key_present: false,
+            key_path: Some(key_path.clone()),
+            key_storage_issues: probe_adb_key_storage(&key_path),
+        };
+        let (_, checks) = build_direct_adb_active_checks(false, &report_no_usb);
+        let perm_check = checks
+            .iter()
+            .find(|c| c.id == "android.direct_adb_key_permissions")
+            .expect("key permissions warning present when Direct ADB is active");
+        assert_eq!(perm_check.status, CheckStatus::Warn);
+        assert!(perm_check.detail.contains("0750"));
+        assert!(perm_check.detail.contains("0700"));
+        assert!(perm_check
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("chmod 700") && f.contains("phone android pair")));
+
+        let report_with_usb = DirectAdbDoctorReport {
+            usb_devices: vec![DirectUsbAdbDevice {
+                serial: "PIXEL9USB01".to_string(),
+                vendor_id: 0x18d1,
+                product_id: 0x4ee7,
+                manufacturer: Some("Google".to_string()),
+                product: Some("Pixel 9".to_string()),
+                bus_id: "1".to_string(),
+                device_address: 3,
+                interface_number: 1,
+                bulk_in: 0x81,
+                bulk_out: 0x01,
+                max_packet_size: 512,
+            }],
+            ..report_no_usb
+        };
+        let (_, usb_checks) = build_direct_adb_active_checks(false, &report_with_usb);
+        assert!(
+            usb_checks
+                .iter()
+                .any(|c| c.id == "android.direct_adb_key_permissions"),
+            "key permissions warning must also surface when USB interfaces are detected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_omits_key_permissions_warning_when_storage_is_clean() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let android_dir = tmp.path().join(".android");
+        std::fs::create_dir(&android_dir).unwrap();
+        std::fs::set_permissions(&android_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let key_path = android_dir.join("adbkey");
+        std::fs::write(&key_path, b"dummy").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = DirectAdbDoctorReport {
+            usb_available: true,
+            usb_devices: Vec::new(),
+            usb_error: None,
+            key_present: true,
+            key_path: Some(key_path.clone()),
+            key_storage_issues: probe_adb_key_storage(&key_path),
+        };
+        assert!(report.key_storage_issues.is_empty());
+        assert_eq!(
+            build_direct_adb_meta(false, true, &report)["keyStorageOk"],
+            true
+        );
+        assert!(build_direct_adb_fallback_checks(&report)
+            .iter()
+            .all(|c| c.id != "android.direct_adb_key_permissions"));
+        let (_, active_checks) = build_direct_adb_active_checks(false, &report);
+        assert!(active_checks
+            .iter()
+            .all(|c| c.id != "android.direct_adb_key_permissions"));
     }
 }

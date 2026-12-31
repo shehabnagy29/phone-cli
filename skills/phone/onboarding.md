@@ -48,7 +48,7 @@ phone doctor ios
 
 If `phone doctor ios` flags an issue (locked screen, Trust prompt, Developer Mode, DDI mount, or host service), check `https://github.com/lusor-ai/phone-cli/blob/main/skills/phone/install.md` for the exact fix.
 
-For an older iPhone (pre-iOS 27) or an iOS Simulator, `--wda-url <url>` works out of the box with WebDriverAgent over an isolated tunnel, `iproxy`, or iOS Simulator.
+For an older iPhone (pre-iOS 27) or an iOS Simulator, run `phone wda start` (or `phone wda start --simulator`) on macOS with Xcode, or point `--wda-url <url>` at Lusor's `apps/ios-wda` runner (which exposes `/state` and `/inputs/launch`, not stock Appium WebDriverAgent) over an isolated tunnel, USB `iproxy`, or iOS Simulator.
 
 ### Path B: Android (USB, Wireless Debugging over Wi-Fi, or Emulator)
 

@@ -26,7 +26,7 @@ Current distribution caveats:
 - **Homebrew tap:** `lusor-ai/tap/phone-cli` is private for now, so `brew install lusor-ai/tap/phone-cli` is not publicly available yet. Use `npx -y phone-cli`, `npm install -g phone-cli`, `install.sh`, or the GitHub Releases archives above.
 - **Linux `arm64` and Windows:** Prebuilt `v0.6.0` GitHub Release archives ship for macOS (`arm64`, `x64`) and Linux (`x64`). Build from source with Rust on Linux (`arm64`) and Windows until those release archives ship.
 
-Native zero-Xcode iOS 27+ control is built directly into the single `phone` binary with no separate driver install required (`PHONE_IOS_DRIVER_BIN` remains available as an optional override). On Apple Silicon Macs, `phone devices` also auto-discovers running `vphone-cli` 3.x VMs from `~/.vphone/machines/*/vphone.sock` (or connects via `--vphone-sock <path>` or loopback `--vphone-url http://127.0.0.1:<port>`) with Full SIP enabled and zero Xcode. On macOS, `phone wda setup` and `phone wda start` (or `--simulator`) automatically configure and launch WebDriverAgent for pre-iOS 27 iPhones and booted Simulators using built-in `usbmuxd` port forwarding; `--wda-url <url>` also works for any external WebDriverAgent runner over an isolated tunnel, `iproxy`, or Simulator. Over `adb`, `phone devices` and `phone doctor` also detect Android TV, Fire TV, and Wear OS form factors automatically.
+Native zero-Xcode iOS 27+ control is built directly into the single `phone` binary with no separate driver install required (`PHONE_IOS_DRIVER_BIN` remains available as an optional override). On Apple Silicon Macs, `phone devices` also auto-discovers running `vphone-cli` 3.x VMs from `~/.vphone/machines/*/vphone.sock` (or connects via `--vphone-sock <path>` or loopback `--vphone-url http://127.0.0.1:<port>`) with Full SIP enabled and zero Xcode. On macOS, `phone wda setup` and `phone wda start` (or `--simulator`) automatically configure and launch Lusor's `apps/ios-wda` runner for pre-iOS 27 iPhones and booted Simulators using built-in `usbmuxd` port forwarding; `--wda-url <url>` connects to Lusor's `apps/ios-wda` runner (which exposes `/state` and `/inputs/launch`, not stock Appium WebDriverAgent) over an isolated tunnel, USB `iproxy`, or Simulator. Over `adb`, `phone devices` and `phone doctor` also detect Android TV, Fire TV, and Wear OS form factors automatically.
 
 Register the bundled agent skill across all detected local agents after installing:
 
@@ -133,7 +133,7 @@ Run `phone doctor`, `phone doctor ios`, `phone doctor android`, or `phone doctor
 
 **Symptom:** The iPhone runs an iOS version older than iOS 27, or you are targeting an iOS Simulator.
 
-**Fix:** `--wda-url <url>` works out of the box with WebDriverAgent over an isolated tunnel, `iproxy`, or iOS Simulator:
+**Fix:** Run `phone wda start` (or `phone wda start --simulator`) on macOS with Xcode, or point `--wda-url <url>` at Lusor's `apps/ios-wda` runner (`https://github.com/lusor-ai/lusor/tree/main/apps/ios-wda`) over an isolated tunnel, USB `iproxy`, or iOS Simulator. `--wda-url` requires Lusor's `apps/ios-wda` runner, which exposes `/state` and `/inputs/launch`; stock Appium WebDriverAgent returns HTTP 404 on those endpoints:
 
 ```bash
 phone devices --wda-url http://127.0.0.1:8100

@@ -1,15 +1,15 @@
 ---
 title: "Command reference"
-description: "Complete CLI reference for phone-cli covering global options, all 27 flat commands in v0.7.2, output formats, local hybrid vision, device leases, warm daemon, selectors, and key names."
+description: "Complete CLI reference for phone-cli covering global options, all 28 flat commands in v0.7.5, output formats, local hybrid vision, device leases, warm daemon, selectors, and key names."
 ---
 
 Every command can be invoked as `phone` or `phone-cli`. Global options are accepted anywhere on the command line, before or after the command name.
 
-## Included in `v0.7.2`
+## Included in `v0.7.5`
 
-`phone-cli` `v0.7.2` on [github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli) ships all 27 flat CLI commands (including top-level `claim` and `release`), `--format <compact|markdown|json>` (alias `md`), 4 embedded skill files (`SKILL.md`, `onboarding.md`, `install.md`, and `setup-prompt.md`), and 15 MCP tools returned by `tools/list` (16 accepted tool names including the backward-compatible `phone_cdp` alias) over both stdio and loopback Streamable HTTP:
+`phone-cli` `v0.7.5` on [github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli) ships all 28 flat CLI commands (including `swipe-catch` and top-level `claim` and `release`), `--format <compact|markdown|json>` (alias `md`), 4 embedded skill files (`SKILL.md`, `onboarding.md`, `install.md`, and `setup-prompt.md`), and 16 MCP tools returned by `tools/list` (17 accepted tool names including the backward-compatible `phone_cdp` alias) over both stdio and loopback Streamable HTTP:
 
-- **Core control, screen reading, and opt-in local hybrid vision.** `devices` (`rename`, `unname`, `wifi`, preserved `simctl` `deviceTypeIdentifier`), `doctor`, `snapshot`/`tree` (`-i`, `--read tree|hybrid`, `--som`, `--som-out`, `--screenshot`, `--base64`), `read` (Markdown output by default), `tap`, `type`, `swipe`, `scroll`, `press`, `open`, `no-thanks`, `screenshot`, and `setup vision` (alias `vision <setup|status>`).
+- **Core control, screen reading, and opt-in local hybrid vision.** `devices` (`rename`, `unname`, `wifi`, preserved `simctl` `deviceTypeIdentifier`), `doctor`, `snapshot`/`tree` (`-i`, `--read tree|hybrid`, `--som`, `--som-out`, `--screenshot`, `--base64`), `read` (Markdown output by default), `tap`, `type`, `swipe`, `swipe-catch`, `scroll`, `press`, `open`, `no-thanks`, `screenshot`, and `setup vision` (alias `vision <setup|status>`).
 - **Tier 3 native macOS desktop control.** `--platform macos` (aliases `mac` and `desktop`, or `-d macos`) drives local macOS apps through Apple's `AXUIElement`, `CGEvent`, and `/usr/sbin/screencapture` APIs with generational `{ ref, seq }` refs, main-display `--som` overlays, and modifier key chords. Requires macOS Accessibility permission (and Screen Recording permission for screenshots or `--som`), is local-only (rejects `--cloud` and mobile transport flags), and requires Bearer auth over Streamable HTTP MCP.
 - **Serverless zero-daemon transports and macOS WDA.** `--direct-adb` (`PHONE_CLI_DIRECT_ADB=1`) pure-Rust Direct ADB over `nusb` USB and Wireless ADB TLS 1.3 (`STLS`), `android pair` (TLS 1.3 + Ed25519 SPAKE2 Wireless Debugging pairing), `--embedded-usbmuxd` (`PHONE_CLI_EMBEDDED_USBMUXD=1`, automatic on Linux when `/var/run/usbmuxd` is absent), optional resident MIT Android Helper DEX (`PHONE_CLI_ANDROID_DEX`), and `wda` (`setup`, `start`, `stop`, `status`) on macOS.
 - **Persistent warm daemon and multi-agent leases.** `daemon` (`start`, `stop`, `status`, `--daemon`, `--daemon-sock`, `--idle-secs`), top-level `claim` / `release`, and `lease` (`acquire`, `renew`, `release`, `status`, `--lease`, `--wait-secs`).
@@ -26,7 +26,7 @@ Every command can be invoked as `phone` or `phone-cli`. Global options are accep
 | `--platform <ios\|android\|macos>` | Restrict device selection to `ios` (also accepts `iphone`), `android`, or `macos` (aliases `mac`, `desktop` for local-only native macOS desktop control). |
 | `--direct-adb` | Use built-in serverless pure-Rust Direct ADB (`nusb` USB + Wireless ADB TLS 1.3; env `PHONE_CLI_DIRECT_ADB=1`). |
 | `--embedded-usbmuxd` | Use built-in embedded `usbmuxd` USB muxer on an owner-only Unix socket (env `PHONE_CLI_EMBEDDED_USBMUXD=1`; auto-enabled on Linux when `/var/run/usbmuxd` is absent, `0` disables). |
-| `--wda-url <url>` | Connect to a WebDriverAgent endpoint over an isolated tunnel, USB `iproxy`, or iOS Simulator. |
+| `--wda-url <url>` | Connect to Lusor's `apps/ios-wda` runner (which exposes `/state` and `/inputs/launch`, not stock Appium WebDriverAgent) over an isolated tunnel, USB `iproxy`, or iOS Simulator. |
 | `--vphone-sock <path>` | Connect directly to a local `vphone-cli` 3.x Unix socket (`vphone.sock`; env `VPHONE_SOCK`). |
 | `--vphone-url <url>` | Connect to a loopback-only `vphone-cli` 3.x HTTP API URL (`http://127.0.0.1:<port>`; env `VPHONE_API_URL` and optional `VPHONE_API_TOKEN`). Non-loopback hosts are rejected. |
 | `--x86sim-bin <path>` | Override the optional user-installed `x86sim` binary invoked strictly out-of-process on Linux (env `X86SIM_BIN`; defaults to `x86sim` on `PATH`). |
@@ -35,6 +35,8 @@ Every command can be invoked as `phone` or `phone-cli`. Global options are accep
 | `--cloud` | Run the command against Lusor Cloud Phones using `LUSOR_API_KEY`. |
 | `--daemon` | Route eligible local commands through the persistent warm local daemon (env `PHONE_CLI_DAEMON=1`). |
 | `--daemon-sock <path>` | Override the daemon Unix socket path (or Windows TCP state file path; env `PHONE_CLI_DAEMON_SOCK`). |
+| `--humanize` | Enable natural touch motion on `tap`, `type`, `swipe`, `scroll`, and `swipe-catch` (curved ease-in-out swipes, element-clamped tap jitter and natural holds, and paced typing cadence; env `PHONE_CLI_HUMANIZE=1`, default off). |
+| `--no-humanize` | Explicitly disable natural touch motion for this command, overriding `PHONE_CLI_HUMANIZE=1`. |
 | `--session <name>`, `--id <name>` | Override the default per-device session stored in `~/.phone-cli/sessions/`. |
 | `--lease <token>` | Active device lease token returned by `phone claim` or `phone lease acquire`. |
 | `--wait-secs <0..3600>` | Wait up to `N` seconds for a leased device to become available before failing. |
@@ -216,11 +218,28 @@ Pass at most one target (`--ref`, `--text`, `--desc`, or `--res`). `--seq` requi
 Swipes by cardinal direction (`up`, `down`, `left`, `right`) or explicit non-negative coordinates (`x1 y1 x2 y2`).
 
 - `--ms <n>`: Swipe duration in milliseconds (`1` to `60000`, default `300`).
+- `--humanize`: Use curved ease-in-out swipe motion (or set `PHONE_CLI_HUMANIZE=1`).
 
 ```bash
 phone swipe up --ms 300
-phone swipe left
+phone swipe left --humanize
 phone swipe 200 700 200 200 --ms 300
+```
+
+### `phone swipe-catch`
+
+Performs a guarded flick swipe followed by a catch stop to brake scroll momentum cleanly inside screen bounds (local-only; rejects `--cloud`). On Android with Helper DEX, dispatches on-device `swipe_catch`; on iOS, uses native stop-before-lift hold or WDA catch; otherwise runs a host-side flick and catch hold inside screen bounds.
+
+- `--ms <n>`: Flick duration in milliseconds (`1` to `5000`, default `300`).
+- `--catch-after-ms <n>`: Delay in milliseconds between flick lift and catch touchdown (`0` to `300`, default `150`).
+- `--catch-hold-ms <n>`: Catch hold duration in milliseconds (`100` to `300`, default `150`).
+- `--catch-back-px <n>`: Distance in pixels or points to step back along the swipe axis before catching (`0` to `5000`, default `0`).
+- `--humanize`: Apply natural touch motion alongside the flick.
+
+```bash
+phone swipe-catch up
+phone swipe-catch up --ms 260 --catch-after-ms 140 --catch-hold-ms 160 --catch-back-px 24
+phone swipe-catch 540 1800 540 500 --humanize
 ```
 
 ### `phone scroll`
@@ -505,11 +524,11 @@ phone skill install --dir ./custom-skills
 
 ### `phone mcp`
 
-Starts the stdio or loopback Streamable HTTP JSON-RPC 2.0 MCP server, or prints zero-network client configuration snippets. Exposes 15 tools returned by `tools/list` and accepts 16 tool names (including the backward-compatible `phone_cdp` alias for `phone_browser`): `phone_devices`, `phone_doctor`, `phone_snapshot`, `phone_read`, `phone_tap`, `phone_type`, `phone_swipe`, `phone_scroll`, `phone_press`, `phone_open`, `phone_screenshot`, `phone_browser` (plus `phone_cdp`), and inline-only `phone_map_show`, `phone_map_route`, and `phone_map_validate`.
+Starts the stdio or loopback Streamable HTTP JSON-RPC 2.0 MCP server, or prints zero-network client configuration snippets. Exposes 16 tools returned by `tools/list` and accepts 17 tool names (including the backward-compatible `phone_cdp` alias for `phone_browser`): `phone_devices`, `phone_doctor`, `phone_snapshot`, `phone_read`, `phone_tap`, `phone_type`, `phone_swipe`, `phone_swipe_catch`, `phone_scroll`, `phone_press`, `phone_open`, `phone_screenshot`, `phone_browser` (plus `phone_cdp`), and inline-only `phone_map_show`, `phone_map_route`, and `phone_map_validate`. Action tools (`phone_tap`, `phone_type`, `phone_swipe`, `phone_swipe_catch`, `phone_scroll`) also accept optional boolean `humanize` (default `false`).
 
 Modes:
 
-- `phone mcp`: Start the zero-config stdio JSON-RPC 2.0 MCP server (pass `--cloud` with `LUSOR_API_KEY` for Lusor Cloud phones).
+- `phone mcp [--screenshot-dir <dir>]`: Start the zero-config stdio JSON-RPC 2.0 MCP server locked to local mode (pass `--cloud` with `LUSOR_API_KEY` to lock every tool to Lusor Cloud phones). By default, MCP `phone_screenshot` returns inline PNG bytes only; pass `--screenshot-dir <dir>` (or set `PHONE_CLI_MCP_SCREENSHOT_DIR`) to opt into confined relative file writes inside an existing operator-chosen directory.
 - `phone mcp --http [<addr> | --bind <addr> | --port <n>] [--bearer-token-env <ENV_VAR>]`: Start the loopback-only Streamable HTTP MCP server (`POST`/`GET`/`DELETE /mcp`, default `127.0.0.1:8788`; pass at most one of an explicit `--http <addr>`, `--bind <addr>`, or `--port <n>`) with `Mcp-Session-Id` per-session isolation, `Host`/`Origin`/`Sec-Fetch-Site` DNS-rebinding guards, and optional constant-time Bearer token auth read from `<ENV_VAR>` (non-loopback binds and raw `--bearer-token` secrets on argv are rejected; macOS desktop control over HTTP MCP requires `--bearer-token-env`).
 - `phone mcp add [all|claude|cursor|codex|pi] [--client <name>] [--http [url]] [--url <url>] [--bearer-token-env <ENV_VAR>]` (aliases `phone add-mcp`, `phone mcp config`, `phone mcp --print-config`): Print copyable zero-network client snippets.
 

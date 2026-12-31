@@ -19,7 +19,7 @@ use crate::backend::{
     execute_engine_snapshot, execute_engine_snapshot_with_format, execute_engine_swipe,
     execute_engine_tap, execute_engine_type, is_url_target, map_interact_error, resolve_app_target,
     scroll_points_for_direction, single_quote_sh, snapshot_diff, swipe_points_for_direction,
-    wait_satisfied,
+    sync_session_after_turn, wait_satisfied,
 };
 use crate::browser_bridge::{
     decode_path_segment, encode_path_segment, is_allowed_ws_origin, is_valid_loopback_host,
@@ -98,6 +98,7 @@ impl MockBackend {
                     selected: None,
                     disabled: None,
                     focused: None,
+                    clickable: false,
                 },
                 InteractElement {
                     r#ref: None,
@@ -112,6 +113,7 @@ impl MockBackend {
                     selected: None,
                     disabled: None,
                     focused: None,
+                    clickable: false,
                 },
                 InteractElement {
                     r#ref: None,
@@ -126,6 +128,7 @@ impl MockBackend {
                     selected: None,
                     disabled: None,
                     focused: None,
+                    clickable: false,
                 },
             ],
             ..Self::default()
@@ -498,7 +501,9 @@ fn parses_all_thirteen_verbs_and_aliases() {
     );
     assert_eq!(
         parse_args(&s(&["mcp"])).expect("mcp").command,
-        Command::Mcp(McpAction::Stdio)
+        Command::Mcp(McpAction::Stdio {
+            screenshot_dir: None
+        })
     );
 }
 
@@ -752,6 +757,157 @@ fn targeted_type_ref_does_not_warn_when_snapshot_has_no_focused_element() {
 }
 
 #[test]
+fn cold_type_res_not_found_preserves_session_and_follow_up_bare_type_omits_false_warning() {
+    let mut initial_backend = MockBackend::sample_android();
+    initial_backend.app_name = "com.google.android.youtube".to_string();
+    initial_backend.screen_elements[2].id =
+        Some("com.google.android.youtube:id/search_edit_text".to_string());
+    initial_backend.screen_elements[2].focused = Some(true);
+
+    let mut turn1 = InteractEngine::new(initial_backend);
+    let _ = execute_engine_snapshot(&mut turn1, false).expect("initial snapshot");
+    let focused_snap = turn1.take_active_snapshot().expect("focused snapshot");
+
+    let mut session = PersistedSession {
+        key: "local:android:test".to_string(),
+        platform: TargetPlatform::Android,
+        device: "test".to_string(),
+        endpoint: None,
+        cloud: false,
+        cloud_task_id: None,
+        seq: focused_snap.seq,
+        snapshot: Some(focused_snap.clone()),
+    };
+
+    let mut settling_backend = MockBackend::sample_android();
+    settling_backend.app_name = "com.google.android.youtube".to_string();
+    settling_backend.screen_elements[2].id =
+        Some("com.google.android.youtube:id/other".to_string());
+    settling_backend.screen_elements[2].focused = None;
+
+    let mut turn2 = InteractEngine::new(settling_backend);
+    turn2.restore_persisted(session.seq, session.snapshot.clone());
+    let res2 = execute_engine_type(
+        &mut turn2,
+        &TypeSpec {
+            text: "rust async tutorial".to_string(),
+            target: Some(Target::Selector(Selector::res(
+                "com.google.android.youtube:id/search_edit_text",
+            ))),
+            clear: false,
+            submit: true,
+        },
+    );
+    let err2 = res2.as_ref().expect_err("missing --res must fail");
+    assert_eq!(err2.code, "not_found");
+    assert!(
+        !sync_session_after_turn(&mut session, &mut turn2, &res2),
+        "failed selector lookup without fresh screen must not overwrite persisted session"
+    );
+    assert_eq!(session.seq, focused_snap.seq);
+    assert_eq!(session.snapshot, Some(focused_snap));
+
+    let mut turn3 = InteractEngine::new(MockBackend::sample_android());
+    turn3.restore_persisted(session.seq, session.snapshot.clone());
+    let res3 = execute_engine_type(
+        &mut turn3,
+        &TypeSpec {
+            text: "rust async tutorial".to_string(),
+            target: None,
+            clear: false,
+            submit: true,
+        },
+    );
+    let out3 = res3.as_ref().expect("bare type should succeed");
+    assert_eq!(out3.text, "ok: typed text");
+    assert!(out3.json.get("warning").is_none());
+    assert!(sync_session_after_turn(&mut session, &mut turn3, &res3));
+    assert!(session.snapshot.is_none());
+}
+
+#[test]
+fn untargeted_type_omits_warning_on_chrome_only_ime_only_or_ime_present_snapshots() {
+    let mut chrome_backend = MockBackend::sample_android();
+    chrome_backend.screen_elements = vec![InteractElement {
+        r#ref: None,
+        frame: [0, 2274, 1080, 126],
+        text: None,
+        desc: None,
+        id: Some("android:id/navigationBarBackground".to_string()),
+        class: "android.view.View".to_string(),
+        value: None,
+        range: None,
+        checked: Some(false),
+        selected: Some(false),
+        disabled: None,
+        focused: None,
+        clickable: false,
+    }];
+    let mut chrome_engine = InteractEngine::new(chrome_backend);
+    let _ = execute_engine_snapshot(&mut chrome_engine, false).expect("chrome snapshot");
+    let chrome_out = execute_engine_type(
+        &mut chrome_engine,
+        &TypeSpec {
+            text: "hello".to_string(),
+            target: None,
+            clear: false,
+            submit: false,
+        },
+    )
+    .expect("bare type on chrome-only snapshot");
+    assert_eq!(chrome_out.text, "ok: typed text");
+    assert!(chrome_out.json.get("warning").is_none());
+
+    let mut ime_pkg_backend = MockBackend::sample_android();
+    ime_pkg_backend.app_name = "com.google.android.inputmethod.latin".to_string();
+    let mut ime_pkg_engine = InteractEngine::new(ime_pkg_backend);
+    let _ = execute_engine_snapshot(&mut ime_pkg_engine, false).expect("ime package snapshot");
+    let ime_pkg_out = execute_engine_type(
+        &mut ime_pkg_engine,
+        &TypeSpec {
+            text: "hello".to_string(),
+            target: None,
+            clear: false,
+            submit: false,
+        },
+    )
+    .expect("bare type on IME-only snapshot");
+    assert_eq!(ime_pkg_out.text, "ok: typed text");
+    assert!(ime_pkg_out.json.get("warning").is_none());
+
+    let mut ime_node_backend = MockBackend::sample_android();
+    ime_node_backend.screen_elements.push(InteractElement {
+        r#ref: None,
+        frame: [0, 1480, 1080, 920],
+        text: None,
+        desc: None,
+        id: None,
+        class: "android.inputmethodservice.SoftInputWindow".to_string(),
+        value: None,
+        range: None,
+        checked: None,
+        selected: None,
+        disabled: Some(true),
+        focused: None,
+        clickable: false,
+    });
+    let mut ime_node_engine = InteractEngine::new(ime_node_backend);
+    let _ = execute_engine_snapshot(&mut ime_node_engine, false).expect("ime node snapshot");
+    let ime_node_out = execute_engine_type(
+        &mut ime_node_engine,
+        &TypeSpec {
+            text: "hello".to_string(),
+            target: None,
+            clear: false,
+            submit: false,
+        },
+    )
+    .expect("bare type with soft keyboard window present");
+    assert_eq!(ime_node_out.text, "ok: typed text");
+    assert!(ime_node_out.json.get("warning").is_none());
+}
+
+#[test]
 fn engine_swipe_scroll_press_and_open_dispatch_correctly() {
     let mut engine = InteractEngine::new(MockBackend::sample_android());
     let _ = execute_engine_snapshot(&mut engine, false).expect("snap");
@@ -939,8 +1095,8 @@ fn mcp_jsonrpc_handles_initialize_list_ping_notifications_and_tool_calls() {
     )
     .expect("tools/list reply");
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 15);
-    assert_eq!(mcp_tool_definitions().len(), 15);
+    assert_eq!(tools.len(), 16);
+    assert_eq!(mcp_tool_definitions().len(), 16);
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
@@ -953,6 +1109,7 @@ fn mcp_jsonrpc_handles_initialize_list_ping_notifications_and_tool_calls() {
         "phone_tap",
         "phone_type",
         "phone_swipe",
+        "phone_swipe_catch",
         "phone_scroll",
         "phone_press",
         "phone_open",
@@ -1093,6 +1250,8 @@ fn cloud_request_payload_serialization_and_output_parsing() {
     );
     assert!(is_url_target("https://example.com"));
     assert!(!is_url_target("com.apple.Preferences"));
+    assert!(is_url_target("spotify:album:4m2880jivSbbyEGAKfITCa"));
+    assert!(!is_url_target("javascript:alert(1)"));
 
     let initial = build_cloud_interact_body(Some("dev-1"), false, json!({ "type": "state" }));
     assert_eq!(
@@ -1236,6 +1395,7 @@ fn interactive_filter_ignores_false_android_checked_selected_flags() {
         selected: Some(false),
         disabled: Some(false),
         focused: None,
+        clickable: false,
     };
     let button = InteractElement {
         r#ref: Some("e1".to_string()),
@@ -1250,6 +1410,7 @@ fn interactive_filter_ignores_false_android_checked_selected_flags() {
         selected: Some(false),
         disabled: Some(false),
         focused: None,
+        clickable: false,
     };
     let selected_text = InteractElement {
         r#ref: Some("e2".to_string()),
@@ -1264,6 +1425,7 @@ fn interactive_filter_ignores_false_android_checked_selected_flags() {
         selected: Some(true),
         disabled: Some(false),
         focused: None,
+        clickable: false,
     };
     assert!(!crate::output::is_element_interactive(&layout));
     assert!(crate::output::is_element_interactive(&button));
@@ -1772,6 +1934,455 @@ fn load_skill_markdown_prefers_env_dir_over_candidates_and_falls_back_to_builtin
     assert!(from_builtin.source_dir.is_none());
 }
 
+fn label_snapshot(xml: &str) -> SnapshotScreen {
+    let mut raw = lusor_drivers::uiautomator::parse_uiautomator_snapshot(
+        xml,
+        Some(ScreenSize::new(400, 800)),
+    );
+    for (i, el) in raw.elements.iter_mut().enumerate() {
+        el.r#ref = Some(format!("e{i}"));
+    }
+    SnapshotScreen {
+        seq: 1,
+        size: raw.size,
+        app: raw.app,
+        elements: raw.elements,
+        formatted: raw.formatted,
+    }
+}
+
+#[test]
+fn wrapped_label_uses_one_inert_child_and_preserves_the_control() {
+    let screen = label_snapshot(
+        r#"<hierarchy>
+        <node class="android.widget.FrameLayout" bounds="[0,0][400,800]">
+            <node class="android.view.View" clickable="true" enabled="true" bounds="[10,10][110,50]">
+                <node class="android.widget.TextView" text="東京 🍜" enabled="true" bounds="[10,10][110,50]" />
+            </node>
+            <node class="android.view.View" resource-id="id/chip" clickable="true" enabled="true" checked="true" selected="true" bounds="[110,10][210,50]">
+                <node class="android.widget.TextView" text="￼٥٫٥" checked="true" selected="true" enabled="true" bounds="[110,10][210,50]" />
+            </node>
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[210,10][310,50]">
+                <node class="android.widget.ImageView" content-desc="مقاس" enabled="true" bounds="[210,10][310,50]" />
+            </node>
+        </node>
+    </hierarchy>"#,
+    );
+    let output = crate::backend::format_snapshot_output(&screen, true, OutputFormat::Compact, true);
+    let compact = &output.text;
+    let markdown = output.json["markdown"].as_str().expect("Markdown");
+    assert!(compact.contains("[e1] view \"東京 🍜\""), "{compact}");
+    assert!(
+        compact.contains("[e3] view \"\u{fffc}٥٫٥\" checked selected"),
+        "{compact}"
+    );
+    assert!(compact.contains("[e5] button \"مقاس\""), "{compact}");
+    assert!(markdown.contains("[e1]** `view` 東京 🍜"), "{markdown}");
+    assert!(
+        markdown.contains("[e3]** `view` \u{fffc}٥٫٥ `[checked]` `[selected]`"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("[e5]** `button` مقاس"), "{markdown}");
+    let saved = serde_json::to_vec(&screen).expect("save snapshot");
+    let restored: SnapshotScreen = serde_json::from_slice(&saved).expect("restore snapshot");
+    let live = crate::live::live_snapshot_to_json(&restored);
+    let json = crate::output::snapshot_to_json(&restored, true);
+    let full = crate::output::snapshot_to_json(&restored, false);
+    for output in [&json, &full] {
+        assert!(output["elements"]
+            .as_array()
+            .expect("elements")
+            .iter()
+            .all(|el| el.get("label").is_none()));
+    }
+    for (i, label) in [(1, "東京 🍜"), (3, "\u{fffc}٥٫٥"), (5, "مقاس")] {
+        let el = json["elements"]
+            .as_array()
+            .expect("elements")
+            .iter()
+            .find(|el| el["ref"] == format!("e{i}"))
+            .expect("control");
+        assert_eq!(el["text"], label);
+        assert_eq!(live["elements"][i]["label"], label);
+        assert!(full["elements"][i].get("text").is_none());
+        assert!(full["elements"][i].get("desc").is_none());
+        if i == 3 {
+            assert_eq!(el["res"], "id/chip");
+            assert_eq!(el["selected"], true);
+            assert_eq!(el["checked"], true);
+            assert_eq!(el["frame"], json!([110, 10, 100, 40]));
+        }
+    }
+    let selector = lusor_drivers::Selector {
+        kind: lusor_drivers::SelectorKind::Text,
+        value: "東京 🍜".into(),
+        index: None,
+        exact: true,
+    };
+    let matches = lusor_drivers::match_elements(&restored.elements, &selector);
+    assert_eq!(matches, [&restored.elements[2]]);
+}
+
+fn assert_unnamed_control(screen: &SnapshotScreen) {
+    let el = &screen.elements[0];
+    assert_eq!(el.r#ref.as_deref(), Some("e0"));
+    assert_eq!(el.semantic_label(), None);
+    let output = crate::output::snapshot_to_json(screen, true);
+    assert!(output["elements"][0].get("text").is_none(), "{output}");
+    assert!(crate::live::live_snapshot_to_json(screen)["elements"][0]
+        .get("label")
+        .is_none());
+}
+
+#[test]
+fn wrapped_label_stays_with_its_own_snapshot() {
+    let mut screen = label_snapshot(
+        r#"<hierarchy>
+        <node class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[10,10][110,50]">
+            <node class="android.widget.TextView" text="&#xfffc;5.5 &quot;M&quot;&#10;東京" bounds="[10,10][110,50]" />
+        </node>
+    </hierarchy>"#,
+    );
+    let live = crate::live::live_snapshot_to_json(&screen);
+    assert_eq!(live["elements"][0]["label"], "\u{fffc}5.5 \"M\"\n東京");
+    let other = label_snapshot(
+        r#"<hierarchy>
+        <node class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[10,10][110,50]"/>
+        <node class="android.widget.TextView" text="Other" bounds="[10,60][110,100]"/>
+    </hierarchy>"#,
+    );
+    assert_unnamed_control(&other);
+    assert_eq!(crate::live::live_snapshot_to_json(&screen), live);
+    screen.formatted = None;
+    assert_unnamed_control(&screen);
+}
+
+#[test]
+fn wrapped_label_never_crosses_a_sensitive_or_interactive_control() {
+    for (class, parent, child) in [
+        ("android.widget.EditText", "", ""),
+        ("android.widget.EditText", r#"password="true""#, ""),
+        ("android.view.View", r#"password="true""#, ""),
+        ("android.view.View", "", r#"password="true""#),
+        (
+            "android.view.View",
+            "",
+            r#"clickable="true" enabled="false""#,
+        ),
+        (
+            "android.view.View",
+            "",
+            r#"clickable="true" enabled="true""#,
+        ),
+        ("android.view.View", "", r#"checked="true" enabled="true""#),
+        ("android.view.View", "", r#"selected="true" enabled="true""#),
+    ] {
+        let xml = format!(
+            r#"<hierarchy>
+            <node class="{class}" {parent} clickable="true" enabled="true" bounds="[10,10][110,50]">
+                <node class="android.widget.TextView" text="Other" {child} bounds="[10,10][110,50]" />
+            </node>
+        </hierarchy>"#
+        );
+        let screen = label_snapshot(&xml);
+        assert_eq!(screen.elements.len(), 2);
+        assert_unnamed_control(&screen);
+    }
+}
+
+#[test]
+fn wrapped_label_ignores_siblings_omitted_wrappers_and_other_controls() {
+    let button = r#"<node class="android.widget.Button" enabled="true" clickable="true" bounds="[10,10][110,50]">"#;
+    let text = r#"<node class="android.widget.TextView" text="Other" enabled="true" bounds="[10,10][110,50]" />"#;
+    for wrapper in [
+        "",
+        r#"bounds="[0,0][0,0]""#,
+        r#"clickable="true" enabled="true" bounds="[0,0][0,0]""#,
+    ] {
+        let group = format!(r#"<node class="android.view.View" {wrapper}>{text}</node>"#);
+        for body in [
+            format!("{button}</node>{group}"),
+            format!("{button}{group}</node>"),
+        ] {
+            let screen = label_snapshot(&format!("<hierarchy>{body}</hierarchy>"));
+            assert_eq!(screen.elements.len(), 2);
+            assert_eq!(screen.elements[1].text.as_deref(), Some("Other"));
+            assert_unnamed_control(&screen);
+        }
+    }
+    for body in [
+        format!("{button}</node>{}", text.replace("110,50", "120,50")),
+        format!("{button}{button}{text}</node></node>"),
+        format!("{button}{}</node>", text.replace("110,50", "120,50")),
+        format!("{button}{}</node>", text.replace("Other", "\u{fffc}")),
+        format!("{button}{}</node>", text.replace("TextView", "EditText")),
+        format!("{button}{}</node>", text.replace("TextView", "Button")),
+    ] {
+        let screen = label_snapshot(&format!("<hierarchy>{body}</hierarchy>"));
+        assert_unnamed_control(&screen);
+    }
+}
+
+#[test]
+fn sibling_overlay_labels_recover_across_adb_and_helper_dex() {
+    let xml = r#"<hierarchy>
+        <node class="android.widget.FrameLayout" bounds="[0,0][400,800]">
+            <node class="android.view.View" content-desc="Filter" enabled="true" bounds="[16,40][116,120]" />
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[16,40][116,120]" />
+            <node class="android.view.View" content-desc="Price" enabled="true" bounds="[128,40][248,120]">
+                <node class="android.widget.TextView" text="Price" enabled="true" bounds="[148,60][228,100]" />
+            </node>
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[128,40][248,120]" />
+            <node class="android.view.View" enabled="true" bounds="[260,40][380,120]">
+                <node class="android.widget.TextView" text="Size" enabled="true" bounds="[280,60][360,100]" />
+            </node>
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[260,40][380,120]" />
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[16,140][160,200]" />
+            <node class="android.widget.TextView" text="Sort" enabled="true" bounds="[16,140][160,200]" />
+            <node class="android.widget.ImageView" content-desc="Favorite" enabled="true" bounds="[176,140][240,200]" />
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[176,140][240,200]" />
+            <node class="android.widget.TextView" content-desc="Clear all" enabled="true" bounds="[256,140][380,200]" />
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[256,140][380,200]" />
+        </node>
+    </hierarchy>"#;
+
+    for screen in label_snapshots(xml) {
+        let compact = interactive_text(&screen);
+        assert!(compact.contains("[e2] button \"Filter\""), "{compact}");
+        assert!(compact.contains("[e5] button \"Price\""), "{compact}");
+        assert!(compact.contains("[e8] button \"Size\""), "{compact}");
+        assert!(compact.contains("[e9] button \"Sort\""), "{compact}");
+        assert!(compact.contains("[e12] button \"Favorite\""), "{compact}");
+        assert!(compact.contains("[e14] button \"Clear all\""), "{compact}");
+
+        // Raw elements, full snapshot, JSON schema, and selectors stay unchanged.
+        for idx in [2, 5, 8, 9, 12, 14] {
+            assert!(screen.elements[idx].text.is_none());
+            assert!(screen.elements[idx].desc.is_none());
+        }
+        let full = crate::output::format_snapshot_compact(&screen, false);
+        assert!(full.contains("[e2] button\n"), "{full}");
+        let interactive_json = crate::output::snapshot_to_json(&screen, true);
+        let full_json = crate::output::snapshot_to_json(&screen, false);
+        for output in [&interactive_json, &full_json] {
+            assert!(output["elements"]
+                .as_array()
+                .expect("elements")
+                .iter()
+                .all(|el| el.get("label").is_none()));
+        }
+        let selector = lusor_drivers::Selector {
+            kind: lusor_drivers::SelectorKind::Text,
+            value: "Sort".into(),
+            index: None,
+            exact: true,
+        };
+        assert_eq!(
+            lusor_drivers::match_elements(&screen.elements, &selector),
+            [&screen.elements[10]]
+        );
+    }
+}
+
+#[test]
+fn sibling_overlay_labels_skip_sensitive_nested_actionable_and_page_containers() {
+    let text_sib = r#"<node class="android.widget.TextView" text="Secret" enabled="true" bounds="[10,10][110,50]" />"#;
+    let cases = [
+        // Editable or password control.
+        format!(
+            r#"<node class="android.widget.EditText" clickable="true" enabled="true" bounds="[10,10][110,50]" />{text_sib}"#
+        ),
+        format!(
+            r#"<node class="android.widget.Button" clickable="true" enabled="true" password="true" bounds="[10,10][110,50]" />{text_sib}"#
+        ),
+        // Password or actionable sibling.
+        format!(
+            r#"<node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][110,50]" />{}"#,
+            text_sib.replace("/>", r#"password="true" />"#)
+        ),
+        format!(
+            r#"<node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][110,50]" />{}"#,
+            text_sib.replace("/>", r#"clickable="true" />"#)
+        ),
+        format!(
+            r#"<node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][110,50]" />{}"#,
+            text_sib.replace("/>", r#"focusable="true" />"#)
+        ),
+        // Sibling View containing an actionable or password child.
+        r#"<node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][110,50]" /><node class="android.view.View" content-desc="Group" enabled="true" bounds="[10,10][110,50]"><node class="android.widget.TextView" text="Inner" clickable="true" enabled="true" bounds="[10,10][110,50]" /></node>"#.to_string(),
+        r#"<node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][110,50]" /><node class="android.view.View" enabled="true" bounds="[10,10][110,50]"><node class="android.widget.TextView" text="PIN" password="true" enabled="true" bounds="[10,10][110,50]" /></node>"#.to_string(),
+        // Control with nested interactive child.
+        format!(
+            r#"<node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][110,50]"><node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][60,50]" /></node>{text_sib}"#
+        ),
+        // Page container (>= 55% of 800px height = 440px).
+        r#"<node class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[0,0][400,440]" /><node class="android.view.View" content-desc="Page" enabled="true" bounds="[0,0][400,440]" />"#.to_string(),
+        // Non-identical bounds sibling.
+        format!(
+            r#"<node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][110,50]" />{}"#,
+            text_sib.replace("110,50", "111,50")
+        ),
+        // State conflict on sibling.
+        format!(
+            r#"<node class="android.widget.Button" clickable="true" enabled="true" bounds="[10,10][110,50]" />{}"#,
+            text_sib.replace("/>", r#"selected="true" />"#)
+        ),
+    ];
+
+    for body in cases {
+        let xml = format!("<hierarchy>{body}</hierarchy>");
+        for screen in label_snapshots(&xml) {
+            assert_unnamed_control(&screen);
+        }
+    }
+}
+
+/// The same tree as an `adb` XML dump and as a capture of the on-device helper.
+fn label_snapshots(xml: &str) -> [SnapshotScreen; 2] {
+    let size = ScreenSize::new(400, 800);
+    let nodes = lusor_drivers::uiautomator::parse_uiautomator_xml(xml, size);
+    let capture = json!({ "screen_dimensions": size, "nodes": nodes });
+    let raw = crate::android_dex::parse_dex_capture_to_raw_screen(&capture).expect("capture");
+    let adb = label_snapshot(xml);
+    let mut helper = adb.clone();
+    helper.elements = raw.elements;
+    for (i, el) in helper.elements.iter_mut().enumerate() {
+        el.r#ref = Some(format!("e{i}"));
+    }
+    helper.formatted = raw.formatted;
+    [adb, helper]
+}
+
+fn interactive_text(screen: &SnapshotScreen) -> String {
+    crate::output::format_snapshot_compact(screen, true)
+}
+
+#[test]
+fn row_names_are_the_same_with_adb_and_the_on_device_helper() {
+    let row = r#"class="android.widget.LinearLayout" clickable="true" enabled="true""#;
+    let text = r#"class="android.widget.TextView" enabled="true""#;
+    let xml = format!(
+        r#"<hierarchy>
+        <node class="android.widget.FrameLayout" bounds="[0,0][400,800]">
+            <node class="android.widget.Button" clickable="true" enabled="true" bounds="[0,0][90,40]">
+                <node {text} text="Live" bounds="[0,0][90,40]" />
+            </node>
+            <node {row} bounds="[0,100][400,200]">
+                <node class="android.widget.RelativeLayout" enabled="true" bounds="[10,110][300,190]">
+                    <node {text} text="On, may use more battery" resource-id="android:id/summary" bounds="[10,150][300,190]" />
+                    <node {text} text="Adaptive brightness" resource-id="android:id/title" bounds="[10,110][300,150]" />
+                </node>
+                <node class="android.widget.Switch" clickable="true" checkable="true" checked="true" enabled="true" bounds="[320,110][390,190]" />
+            </node>
+            <node {row} bounds="[0,200][400,300]">
+                <node class="android.widget.ImageView" content-desc="Icon" enabled="true" bounds="[0,200][90,300]" />
+                <node {text} text="Lunch for two" bounds="[100,200][300,240]" />
+                <node {text} text="$12" bounds="[100,240][300,280]" />
+            </node>
+            <node {row} bounds="[0,300][400,400]">
+                <node class="android.widget.ImageView" content-desc="Shuffle" enabled="true" bounds="[10,310][90,390]" />
+            </node>
+        </node>
+    </hierarchy>"#
+    );
+    for screen in label_snapshots(&xml) {
+        let compact = interactive_text(&screen);
+        assert!(compact.contains("[e1] button \"Live\""), "{compact}");
+        assert!(
+            compact.contains("[e3] view \"Adaptive brightness\""),
+            "{compact}"
+        );
+        assert!(!compact.contains("battery"), "{compact}");
+        assert!(compact.contains("[e7] switch checked"), "{compact}");
+        assert!(compact.contains("[e8] view \"Lunch for two\""), "{compact}");
+        assert!(compact.contains("[e12] view \"Shuffle\""), "{compact}");
+        // Refs, selectors and the full snapshot keep the original elements.
+        assert_eq!(screen.elements.len(), 14);
+        assert!(screen.elements[3].text.is_none());
+        let full = crate::output::format_snapshot_compact(&screen, false);
+        assert!(full.contains("[e3] view\n"), "{full}");
+        let selector = lusor_drivers::Selector {
+            kind: lusor_drivers::SelectorKind::Text,
+            value: "Adaptive brightness".into(),
+            index: None,
+            exact: true,
+        };
+        assert_eq!(
+            lusor_drivers::match_elements(&screen.elements, &selector),
+            [&screen.elements[6]]
+        );
+    }
+}
+
+#[test]
+fn row_names_never_use_text_of_other_controls_or_private_fields() {
+    let text = r#"<node class="android.widget.TextView" text="Other" enabled="true" bounds="[10,10][90,50]" />"#;
+    let wrap = |attrs: &str| {
+        format!(
+            r#"<node class="android.view.View" enabled="true" bounds="[10,10][100,50]" {attrs}>{text}</node>"#
+        )
+    };
+    for body in [
+        // Text inside another control.
+        wrap(r#"clickable="true""#),
+        wrap(r#"focusable="true""#),
+        wrap(r#"long-clickable="true""#),
+        wrap(r#"password="true""#),
+        // The control holds a list, so its text is content and not a name.
+        format!("{text}{}", wrap(r#"scrollable="true""#)),
+        text.replace("TextView", "EditText"),
+        text.replace("/>", r#"password="true" />"#),
+        text.replace("/>", r#"selected="true" />"#),
+        text.replace("/>", r#"focused="true" />"#),
+    ] {
+        let xml = format!(
+            r#"<hierarchy><node class="android.widget.LinearLayout" clickable="true" enabled="true" bounds="[10,10][110,50]">{body}</node></hierarchy>"#
+        );
+        for screen in label_snapshots(&xml) {
+            assert_unnamed_control(&screen);
+        }
+    }
+}
+
+#[test]
+fn row_names_skip_lists_and_pages() {
+    let page = r#"<hierarchy><node class="android.widget.FrameLayout" clickable="true" enabled="true" bounds="[0,0][400,440]">
+        <node class="android.widget.TextView" text="Page text" enabled="true" bounds="[0,0][400,50]" />
+    </node></hierarchy>"#;
+    for screen in label_snapshots(page) {
+        assert_unnamed_control(&screen);
+    }
+    for screen in label_snapshots(&page.replace("[400,440]", "[400,439]")) {
+        assert!(interactive_text(&screen).contains("[e0] view \"Page text\""));
+    }
+    for class in ["android.widget.ListView", "android.webkit.WebView"] {
+        let list = page
+            .replace("[400,440]", "[400,200]")
+            .replace("android.widget.FrameLayout", class);
+        for screen in label_snapshots(&list) {
+            assert_unnamed_control(&screen);
+        }
+    }
+}
+
+#[test]
+fn wrapped_label_preserves_existing_text_and_descriptions() {
+    for attr in ["text", "content-desc"] {
+        let screen = label_snapshot(&format!(
+            r#"<hierarchy>
+            <node class="android.view.View" {attr}="Own name" clickable="true" enabled="true" bounds="[10,10][110,50]">
+                <node class="android.widget.TextView" text="Other" enabled="true" bounds="[10,10][110,50]" />
+            </node>
+        </hierarchy>"#
+        ));
+        assert_eq!(
+            screen.elements[0].semantic_label().as_deref(),
+            Some("Own name")
+        );
+        assert_eq!(screen.elements[1].text.as_deref(), Some("Other"));
+    }
+}
+
 #[test]
 fn snapshot_interactive_filter_keeps_clickable_textviews_and_drops_inert_wrappers() {
     use lusor_drivers::interact::SnapshotScreen;
@@ -1861,6 +2472,7 @@ fn snapshot_interactive_filter_keeps_clickable_textviews_and_drops_inert_wrapper
         selected: Some(false),
         disabled: Some(false),
         focused: None,
+        clickable: false,
     };
     let inert_text_view = InteractElement {
         r#ref: Some("e1".to_string()),
@@ -1875,6 +2487,7 @@ fn snapshot_interactive_filter_keeps_clickable_textviews_and_drops_inert_wrapper
         selected: Some(false),
         disabled: Some(false),
         focused: None,
+        clickable: false,
     };
     assert!(crate::output::is_element_interactive(&ios_text_view));
     assert!(!crate::output::is_element_interactive(&inert_text_view));
@@ -2936,6 +3549,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             },
             InteractElement {
                 r#ref: Some("e1".to_string()),
@@ -2950,6 +3564,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             },
             InteractElement {
                 r#ref: Some("e2".to_string()),
@@ -2964,6 +3579,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             },
             InteractElement {
                 r#ref: Some("e3".to_string()),
@@ -2978,6 +3594,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             },
             InteractElement {
                 r#ref: Some("e4".to_string()),
@@ -2992,6 +3609,7 @@ fn formats_snapshot_markdown_cleanly_with_dedup_badges_and_read_parity() {
                 selected: Some(true),
                 disabled: Some(true),
                 focused: None,
+                clickable: false,
             },
         ],
         formatted: None,
@@ -3634,6 +4252,203 @@ fn map_route_resolution_matches_local_app_map_ts_semantics() {
 }
 
 #[test]
+fn redacts_phone_numbers_as_people_write_them_in_other_countries() {
+    use crate::map::redact_pii_and_secrets;
+
+    // Reserved or made-up numbers.
+    for number in [
+        "07700 900123",
+        "06 39 98 00 01",
+        "06\u{A0}39\u{A0}98\u{A0}00\u{A0}01",
+        "0152 28817386",
+        "01700-000000",
+        "01700000000",
+        "98765 43210",
+        "612 34 56 78",
+        "601 234 567",
+        "0532 123 45 67",
+        "01.23.45.67.89",
+        "8 (912) 345-67-89",
+        "81012345678",
+        "81212345678",
+        "88121234567",
+        "89123456789",
+        "84951234567",
+        "8123 4567",
+        "2025550123",
+        "12025550123",
+        "13800138000",
+        "+44 (0)20 7946 0958",
+        "+44.20.7946.0958",
+        "+4532123456",
+        "\u{09E6}\u{09E7}\u{09ED}\u{09E6}\u{09E6}-\u{09E6}\u{09E6}\u{09E6}\u{09E6}\u{09E6}\u{09E6}",
+    ] {
+        assert_eq!(
+            redact_pii_and_secrets(&format!("Call {number}, home")).0,
+            "Call [redacted-phone], home",
+            "{number}"
+        );
+        assert_eq!(
+            redact_pii_and_secrets(&format!("Call \u{202A}{number}\u{202C}")).0,
+            "Call \u{202A}[redacted-phone]\u{202C}",
+            "{number} inside direction marks"
+        );
+    }
+}
+
+#[test]
+fn redacts_numbers_at_the_end_of_a_sentence() {
+    use crate::map::redact_pii_and_secrets;
+
+    for (raw, clean) in [
+        ("Call 555-123-4567.", "Call [redacted-phone]."),
+        ("Card 4111 1111 1111 1111.", "Card [redacted-number]."),
+        (
+            "Card 4111\u{A0}1111\u{A0}1111\u{A0}1111",
+            "Card [redacted-number]",
+        ),
+    ] {
+        assert_eq!(redact_pii_and_secrets(raw).0, clean);
+    }
+}
+
+#[test]
+fn keeps_numbers_that_are_not_private() {
+    use crate::map::redact_pii_and_secrets;
+
+    for text in [
+        "2026-12-30 10:15:32",
+        "30.12.2026 10.15",
+        "30/12/2026 22:15",
+        "2025-2026",
+        "1,234,567 views",
+        "1.234.567",
+        "$1,299.00",
+        "0.123456789",
+        "01.23456789",
+        "+0.12345678",
+        "+00.12345678",
+        "+01.23456789",
+        "+12.345678",
+        "16.0.0.1234",
+        "v0.7.2",
+        "1080 x 2400",
+        "448 MB used since Dec 1",
+        "Build 20261230",
+        "1767096000",
+        "Order #12345678",
+        "5 000 000 downloads",
+        "5551234567.pdf",
+        "37.7749, -122.4194",
+        "com.android.settings:id/button3",
+    ] {
+        assert_eq!(redact_pii_and_secrets(text), (text.to_string(), 0));
+    }
+}
+
+#[test]
+fn strict_validation_rejects_unredacted_compact_russian_number_and_accepts_sanitized() {
+    use crate::map::{app_map_key, sanitize_app_map, validate_app_map, AppMap, AppMapScreen};
+
+    for number in ["81012345678", "81212345678", "88121234567", "89123456789"] {
+        let title = format!("Call {number}");
+        let mut dirty = AppMap {
+            schema_version: 1,
+            app: Some("com.example.phone".to_string()),
+            platform: "android".to_string(),
+            sanitized: true,
+            session_id: None,
+            screens: vec![AppMapScreen {
+                key: app_map_key("com.example.phone", &title, "detail"),
+                app: "com.example.phone".to_string(),
+                title,
+                layout: "detail".to_string(),
+                controls: vec![],
+            }],
+            edges: vec![],
+        };
+
+        let before = validate_app_map(&dirty, true);
+        assert!(
+            !before.valid,
+            "strict validation should reject unredacted {number}"
+        );
+        assert_eq!(
+            before.errors.len(),
+            1,
+            "expected only the title PII error for {number}, got: {:?}",
+            before.errors
+        );
+        assert_eq!(before.errors[0].code, "pii_phone");
+        assert_eq!(before.errors[0].path, "screens[0].title");
+
+        let report = sanitize_app_map(&mut dirty, true);
+        assert_eq!(report.redactions, 1);
+        assert_eq!(dirty.screens[0].title, "Call [redacted-phone]");
+
+        let after = validate_app_map(&dirty, true);
+        assert!(
+            after.valid,
+            "strict validation should pass after sanitizing {number}: {:?}",
+            after.errors
+        );
+    }
+}
+
+#[test]
+fn redacts_attached_plus_phone_number_and_rejects_in_strict_validation() {
+    use crate::map::{
+        app_map_key, redact_pii_and_secrets, sanitize_app_map, validate_app_map, AppMap,
+        AppMapScreen,
+    };
+
+    assert_eq!(
+        redact_pii_and_secrets("Call+12025550123"),
+        ("Call+[redacted-phone]".to_string(), 1)
+    );
+    for signed_decimal in ["+01.23456789", "+00.12345678", "01.23456789"] {
+        assert_eq!(
+            redact_pii_and_secrets(signed_decimal),
+            (signed_decimal.to_string(), 0)
+        );
+    }
+
+    let title = "Call+12025550123".to_string();
+    let mut dirty = AppMap {
+        schema_version: 1,
+        app: Some("com.example.phone".to_string()),
+        platform: "android".to_string(),
+        sanitized: true,
+        session_id: None,
+        screens: vec![AppMapScreen {
+            key: app_map_key("com.example.phone", &title, "detail"),
+            app: "com.example.phone".to_string(),
+            title,
+            layout: "detail".to_string(),
+            controls: vec![],
+        }],
+        edges: vec![],
+    };
+
+    let before = validate_app_map(&dirty, true);
+    assert!(!before.valid);
+    assert_eq!(before.errors.len(), 1);
+    assert_eq!(before.errors[0].code, "pii_phone");
+    assert_eq!(before.errors[0].path, "screens[0].title");
+
+    let report = sanitize_app_map(&mut dirty, true);
+    assert_eq!(report.redactions, 1);
+    assert_eq!(dirty.screens[0].title, "Call+[redacted-phone]");
+
+    let after = validate_app_map(&dirty, true);
+    assert!(
+        after.valid,
+        "strict validation should pass after sanitizing attached +phone: {:?}",
+        after.errors
+    );
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn map_validate_and_sanitize_scrub_pii_secrets_points_and_remap_keys() {
     use crate::map::{
@@ -3828,6 +4643,52 @@ fn map_validate_and_sanitize_scrub_pii_secrets_points_and_remap_keys() {
 }
 
 #[test]
+fn redacts_github_gitlab_aws_payment_provider_npm_and_hugging_face_keys() {
+    use crate::map::redact_pii_and_secrets;
+
+    // Built at run time, so secret scanners do not flag this file.
+    for (prefix, tail) in [
+        ("github_pat_", 82),
+        ("glpat-", 20),
+        ("AKIA", 16),
+        ("ASIA", 16),
+        ("sk_live_", 24),
+        ("sk_test_", 24),
+        ("rk_live_", 24),
+        ("rk_test_", 24),
+        ("npm_", 36),
+        ("hf_", 34),
+    ] {
+        let key = format!("{prefix}{}", "X7".repeat(tail / 2));
+        for (raw, clean) in [
+            (format!("Key {key}, copy"), "Key [redacted-secret], copy"),
+            (format!("Key {key}."), "Key [redacted-secret]."),
+        ] {
+            assert_eq!(redact_pii_and_secrets(&raw).0, clean, "{prefix}");
+        }
+    }
+}
+
+#[test]
+fn keeps_names_that_only_start_like_a_key() {
+    use crate::map::redact_pii_and_secrets;
+
+    for text in [
+        "github_pat_help",
+        "npm_config_registry",
+        "hf_home",
+        "sk_live_mode",
+        "AKIA",
+        "AKIAH",
+        "ASIAPACIFICREGIONSETTINGS",
+        "ASIA PACIFIC",
+        "task_live_view_container_id",
+    ] {
+        assert_eq!(redact_pii_and_secrets(text), (text.to_string(), 0));
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn map_record_live_polling_infers_transitions_and_flushes_atomically() {
     use crate::map::{load_map_from_path, record_live_map, validate_app_map};
@@ -3895,6 +4756,7 @@ fn map_record_live_polling_infers_transitions_and_flushes_atomically() {
         selected: None,
         disabled: None,
         focused: None,
+        clickable: false,
     };
 
     let backend = SequenceBackend {
@@ -4014,6 +4876,7 @@ fn walk_bfs_denylist_dry_run_and_checkpoint_resume() {
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             };
             match screen {
                 ScreenId::Home => vec![
@@ -4797,6 +5660,7 @@ fn walk_replay_aborts_on_wrong_screen_wrong_app_denylist_or_switch_control() {
         selected: None,
         disabled: None,
         focused: None,
+        clickable: false,
     };
 
     let root_app = "com.android.settings";
@@ -5673,6 +6537,7 @@ impl MockLiveDevice {
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             }],
             actions_log: Arc::clone(&log),
         };
@@ -6543,6 +7408,7 @@ fn make_record_screen(
         selected: None,
         disabled: None,
         focused: None,
+        clickable: false,
     }];
     elements.extend(extra);
     SnapshotScreen {
@@ -6714,6 +7580,7 @@ fn record_mock_device_writes_steps_pngs_hashes_change_detection_and_unix_modes()
         selected: None,
         disabled: None,
         focused: None,
+        clickable: false,
     };
     let btn_shop = InteractElement {
         r#ref: Some("e1".to_string()),
@@ -6728,6 +7595,7 @@ fn record_mock_device_writes_steps_pngs_hashes_change_detection_and_unix_modes()
         selected: None,
         disabled: None,
         focused: None,
+        clickable: false,
     };
 
     let png_a = sample_png_bytes(1);
@@ -7119,6 +7987,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             },
             InteractElement {
                 r#ref: Some("e2".to_string()),
@@ -7133,6 +8002,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             },
             InteractElement {
                 r#ref: Some("e3".to_string()),
@@ -7147,6 +8017,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             },
             InteractElement {
                 r#ref: Some("e4".to_string()),
@@ -7161,6 +8032,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             },
         ],
     );
@@ -7795,6 +8667,7 @@ fn record_sanitize_redacts_quoted_password_values_and_json_keys() {
             selected: None,
             disabled: None,
             focused: None,
+            clickable: false,
         }],
     );
     let mut device = MockRecordDevice::new(
@@ -8006,6 +8879,7 @@ fn record_sanitize_redacts_multiline_json_quoted_passwords() {
             selected: None,
             disabled: None,
             focused: None,
+            clickable: false,
         }],
     );
     let mut device = MockRecordDevice::new(
@@ -11497,6 +12371,7 @@ fn snapshot_screenshot_attachment_png_dimensions_and_mcp_image_content() {
             selected: None,
             disabled: None,
             focused: None,
+            clickable: false,
         }],
         formatted: None,
     };
@@ -14261,8 +15136,7 @@ impl Drop for EnvRestoreGuard {
     }
 }
 
-#[test]
-fn live_html_hides_readonly_badge_and_renders_overlay_and_stop_controls() {
+fn live_view_html() -> String {
     use crate::live::{LiveServer, LiveServerConfig};
 
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -14279,8 +15153,15 @@ fn live_html_hides_readonly_badge_and_renders_overlay_and_stop_controls() {
         port,
         &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     );
+    shutdown.stop();
+    handle.join().expect("join live server");
     assert_eq!(status, 200);
-    let html = String::from_utf8(html_bytes).expect("utf8 html");
+    String::from_utf8(html_bytes).expect("utf8 html")
+}
+
+#[test]
+fn live_html_hides_readonly_badge_and_renders_overlay_and_stop_controls() {
+    let html = live_view_html();
     assert!(
         html.contains("[hidden] { display: none !important; }"),
         "embedded CSS must force [hidden] elements to display: none !important"
@@ -14305,9 +15186,33 @@ fn live_html_hides_readonly_badge_and_renders_overlay_and_stop_controls() {
         html.contains("seenEventIds.has(ev.id)"),
         "renderActionEvent must deduplicate browser events via seenEventIds"
     );
+}
 
-    shutdown.stop();
-    handle.join().expect("join live server");
+#[test]
+fn live_selection_tracks_the_selected_target_across_refreshes() {
+    use std::path::Path;
+    use std::process::Stdio;
+
+    let html = live_view_html();
+    let mut node = std::process::Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_selection.cjs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run Live View tests with Node.js 18 or newer");
+    node.stdin
+        .take()
+        .expect("node stdin")
+        .write_all(html.as_bytes())
+        .expect("send Live View HTML");
+    let output = node.wait_with_output().expect("wait for Node");
+    assert!(
+        output.status.success(),
+        "Live View selection tests failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -15220,6 +16125,7 @@ fn parses_mcp_http_and_add_and_lease_cli_arguments() {
         Command::Mcp(McpAction::Http {
             bind: "127.0.0.1:8788".to_string(),
             bearer_token_env: None,
+            screenshot_dir: None,
         })
     );
     assert_eq!(
@@ -15235,6 +16141,7 @@ fn parses_mcp_http_and_add_and_lease_cli_arguments() {
         Command::Mcp(McpAction::Http {
             bind: "127.0.0.1:0".to_string(),
             bearer_token_env: Some("PHONE_MCP_TOKEN".to_string()),
+            screenshot_dir: None,
         })
     );
     assert_eq!(
@@ -15244,6 +16151,7 @@ fn parses_mcp_http_and_add_and_lease_cli_arguments() {
         Command::Mcp(McpAction::Http {
             bind: "127.0.0.1:9123".to_string(),
             bearer_token_env: None,
+            screenshot_dir: None,
         })
     );
     assert_eq!(
@@ -15253,6 +16161,7 @@ fn parses_mcp_http_and_add_and_lease_cli_arguments() {
         Command::Mcp(McpAction::Http {
             bind: "[::1]:0".to_string(),
             bearer_token_env: None,
+            screenshot_dir: None,
         })
     );
 
@@ -15356,7 +16265,7 @@ fn parses_mcp_http_and_add_and_lease_cli_arguments() {
     assert_eq!(snap.global.lease.as_deref(), Some("lease_abc"));
     assert_eq!(snap.global.wait_secs, Some(5));
 
-    assert_eq!(mcp_tool_definitions().len(), 15);
+    assert_eq!(mcp_tool_definitions().len(), 16);
     let (mcp_global, _) = parse_mcp_tool_call(
         "phone_snapshot",
         &json!({ "device": "dev-1", "lease": "lease_tok", "waitSecs": 7 }),
@@ -15410,6 +16319,7 @@ fn mcp_http_server_enforces_sessions_isolation_origin_host_bearer_and_delete() {
             defaults: GlobalOptions::default(),
             bearer_token: Some(bearer.clone()),
             bearer_token_env: Some("TEST_MCP_TOKEN".to_string()),
+            screenshot_dir: None,
         },
         move |global, _cmd| {
             recorded_clone.lock().unwrap().push(global.session.clone());
@@ -16835,6 +17745,7 @@ mod daemon_and_android_dex_tests {
                         selected: None,
                         disabled: None,
                         focused: None,
+                        clickable: false,
                     },
                     InteractElement {
                         r#ref: None,
@@ -16849,6 +17760,7 @@ mod daemon_and_android_dex_tests {
                         selected: None,
                         disabled: None,
                         focused: Some(true),
+                        clickable: false,
                     },
                 ],
                 formatted: None,
@@ -17387,6 +18299,7 @@ mod daemon_and_android_dex_tests {
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             };
             self.inner.screen_reads.fetch_add(1, Ordering::SeqCst);
             Ok(RawScreen {
@@ -17866,6 +18779,7 @@ mod daemon_and_android_dex_tests {
                     selected: None,
                     disabled: None,
                     focused: None,
+                    clickable: false,
                 }],
                 formatted: None,
             })
@@ -18990,6 +19904,142 @@ mod daemon_and_android_dex_tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_adb_backend_media_keys_bypass_dex_and_keep_non_media_on_dex() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("tempdir");
+        let log = dir.path().join("adb-media.log");
+        let stub = dir.path().join("stub-adb.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nprintf 'Dispatching media key KeyEvent {{ action=ACTION_DOWN }}\\n'\nexit 0\n",
+            log.display()
+        );
+        std::fs::write(&stub, script).expect("write stub adb");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub adb");
+
+        let dex_replies = vec![
+            Ok(r#"{"id":1,"ok":true,"data":{}}"#.to_string()),
+            Ok(r#"{"id":2,"ok":true,"data":{}}"#.to_string()),
+            Ok(r#"{"id":3,"ok":true,"data":{}}"#.to_string()),
+        ];
+        let (transport, sent_dex) = ScriptedDexTransport::new(dex_replies);
+        let dex = AndroidDexClient::from_transport("emulator-5554".into(), Box::new(transport));
+        let client = AdbClient::new("emulator-5554").with_adb_path(stub.display().to_string());
+        let mut backend = LocalAdbBackend::with_dex(client, dex);
+
+        let media_cases = [
+            ("play_pause", "play-pause"),
+            ("media_play", "play"),
+            ("media_pause", "pause"),
+            ("media_next", "next"),
+            ("media_prev", "previous"),
+            ("rewind", "rewind"),
+            ("fast_forward", "fast-forward"),
+        ];
+        for (key_name, _) in media_cases {
+            backend
+                .key(Some(key_name), None)
+                .expect("media key succeeds via media_session");
+        }
+        assert!(
+            sent_dex.lock().expect("dex lock").is_empty(),
+            "media keys must bypass Helper DEX so cmd media_session dispatch runs"
+        );
+
+        for non_media in ["home", "back", "enter"] {
+            backend
+                .key(Some(non_media), None)
+                .expect("non-media key succeeds via Helper DEX");
+        }
+        let dex_codes: Vec<u64> = sent_dex
+            .lock()
+            .expect("dex lock")
+            .iter()
+            .filter(|req| req.get("op").and_then(Value::as_str) == Some("key"))
+            .filter_map(|req| {
+                req.get("args")
+                    .and_then(|args| args.get("key_code"))
+                    .and_then(Value::as_u64)
+            })
+            .collect();
+        assert_eq!(dex_codes, vec![3, 4, 66]);
+
+        let logged = std::fs::read_to_string(&log).expect("read adb log");
+        let lines: Vec<&str> = logged.lines().collect();
+        let expected_lines: Vec<String> = media_cases
+            .iter()
+            .map(|(_, cmd)| format!("-s emulator-5554 shell cmd media_session dispatch {cmd}"))
+            .collect();
+        assert_eq!(lines, expected_lines);
+        assert!(
+            !logged.contains("input keyevent"),
+            "must not call input keyevent on media_session success or non-media DEX keys: {logged}"
+        );
+    }
+
+    #[test]
+    fn local_adb_backend_direct_adb_media_dispatch_and_fallback() {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (session, server) =
+            crate::direct_adb::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                if dest == "shell:cmd media_session dispatch pause; echo __RC=$?" {
+                    Some(
+                        b"Dispatching media key KeyEvent { action=ACTION_DOWN }\n__RC=0\n".to_vec(),
+                    )
+                } else if dest == "shell:cmd media_session dispatch play-pause; echo __RC=$?" {
+                    Some(
+                        b"cmd: Failure calling service media_session: Broken pipe (-32)\n__RC=0\n"
+                            .to_vec(),
+                    )
+                } else if dest == "shell:cmd media_session dispatch next; echo __RC=$?" {
+                    Some(b"Unknown command: dispatch\n__RC=0\n".to_vec())
+                } else {
+                    Some(Vec::new())
+                }
+            });
+
+        let mut backend = LocalAdbBackend::new_direct_for_test("DIRECT".to_string(), session);
+        backend
+            .key(Some("media_pause"), None)
+            .expect("media_pause succeeds via cmd media_session dispatch");
+        backend
+            .key(Some("play_pause"), None)
+            .expect("play_pause falls back on Failure calling service");
+        backend
+            .key(Some("media_next"), None)
+            .expect("media_next falls back on Unknown command");
+        backend
+            .key(Some("home"), None)
+            .expect("home goes straight to input keyevent");
+        backend
+            .key(Some("back"), None)
+            .expect("back goes straight to input keyevent");
+        backend
+            .key(Some("enter"), None)
+            .expect("enter goes straight to input keyevent");
+        drop(backend);
+        server.join().expect("mock phone");
+
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![
+                "shell:cmd media_session dispatch pause; echo __RC=$?".to_string(),
+                "shell:cmd media_session dispatch play-pause; echo __RC=$?".to_string(),
+                "shell:input keyevent 85".to_string(),
+                "shell:cmd media_session dispatch next; echo __RC=$?".to_string(),
+                "shell:input keyevent 87".to_string(),
+                "shell:input keyevent 3".to_string(),
+                "shell:input keyevent 4".to_string(),
+                "shell:input keyevent 66".to_string(),
+            ]
+        );
+    }
 }
 
 mod vision_hybrid_tests {
@@ -19571,6 +20621,7 @@ mod vision_hybrid_tests {
             selected: None,
             disabled: None,
             focused: None,
+            clickable: false,
         };
         let raw_ax = RawScreen {
             size: Some(ScreenSize::new(390, 844)),
@@ -19770,6 +20821,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     selected: None,
                     disabled: None,
                     focused: None,
+                    clickable: false,
                 },
                 InteractElement {
                     r#ref: Some("e1".to_string()),
@@ -19784,6 +20836,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                     selected: None,
                     disabled: None,
                     focused: None,
+                    clickable: false,
                 },
             ],
             formatted: None,
@@ -19882,7 +20935,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     #[allow(clippy::too_many_lines)]
     fn vision_mcp_snapshot_som_and_rejects_caller_overrides() {
         let defs = mcp_tool_definitions();
-        assert_eq!(defs.len(), 15);
+        assert_eq!(defs.len(), 16);
         let snap_def = defs
             .iter()
             .find(|t| t["name"] == "phone_snapshot")
@@ -19949,6 +21002,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             }],
             formatted: None,
         };
@@ -20471,6 +21525,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
                 selected: None,
                 disabled: None,
                 focused: None,
+                clickable: false,
             }],
             formatted: None,
         };
@@ -20818,6 +21873,7 @@ fn mcp_http_isolates_named_sessions_rejects_malformed_jsonrpc_and_skips_expired_
             },
             bearer_token: None,
             bearer_token_env: None,
+            screenshot_dir: None,
         },
         std::time::Duration::from_millis(180),
         move |global, cmd| {
@@ -21109,6 +22165,7 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
                     selected: None,
                     disabled: None,
                     focused: None,
+                    clickable: false,
                 }],
                 formatted: None,
             })
@@ -21731,6 +22788,7 @@ fn daemon_discovered_wda_endpoint_change_invalidates_refs_and_reopens_actor() {
                     selected: None,
                     disabled: None,
                     focused: None,
+                    clickable: false,
                 }],
                 formatted: None,
             })
@@ -21884,6 +22942,7 @@ fn mcp_http_rejects_duplicate_protocol_header_on_initialize_missing_method_and_n
             defaults: GlobalOptions::default(),
             bearer_token: None,
             bearer_token_env: None,
+            screenshot_dir: None,
         },
         std::time::Duration::from_secs(2),
         |_global, _cmd| Ok(CommandOutput::ok("ok", json!({}))),
@@ -22092,7 +23151,7 @@ fn parses_macos_platform_aliases_doctor_long_tap_and_mcp_validation() {
     assert!(parse_args(&s(&["--platform", "macos", "--direct-adb", "devices"])).is_err());
 
     let defs = mcp_tool_definitions();
-    assert_eq!(defs.len(), 15);
+    assert_eq!(defs.len(), 16);
     let snap_def = defs
         .iter()
         .find(|d| d["name"] == "phone_snapshot")
@@ -22719,6 +23778,7 @@ fn mcp_http_tokenless_refuses_macos_desktop_but_auth_http_and_stdio_allow_it() {
             defaults: GlobalOptions::default(),
             bearer_token: None,
             bearer_token_env: None,
+            screenshot_dir: None,
         },
         move |_global, _cmd| {
             tokenless_calls_cb.fetch_add(1, Ordering::SeqCst);
@@ -22809,6 +23869,7 @@ fn mcp_http_tokenless_refuses_macos_desktop_but_auth_http_and_stdio_allow_it() {
                 defaults,
                 bearer_token: None,
                 bearer_token_env: None,
+                screenshot_dir: None,
             },
             move |_global, _cmd| {
                 default_calls_cb.fetch_add(1, Ordering::SeqCst);
@@ -22854,6 +23915,7 @@ fn mcp_http_tokenless_refuses_macos_desktop_but_auth_http_and_stdio_allow_it() {
             defaults: GlobalOptions::default(),
             bearer_token: Some(bearer.clone()),
             bearer_token_env: Some("TEST_MACOS_TOKEN".to_string()),
+            screenshot_dir: None,
         },
         move |_global, _cmd| {
             auth_calls_cb.fetch_add(1, Ordering::SeqCst);
@@ -23332,6 +24394,7 @@ fn macos_post_resolution_guard_blocks_display_name_on_tokenless_http_and_mobile_
             defaults: GlobalOptions::default(),
             bearer_token: None,
             bearer_token_env: None,
+            screenshot_dir: None,
         },
         move |global, _cmd| {
             assert!(
@@ -23445,6 +24508,7 @@ fn tokenless_http_generic_doctor_skips_macos_desktop_probe() {
             defaults: GlobalOptions::default(),
             bearer_token: None,
             bearer_token_env: None,
+            screenshot_dir: None,
         },
         move |global, cmd| {
             assert!(global.disallow_macos_desktop);
@@ -24250,7 +25314,7 @@ fn map_ios_driver_error_preserves_call_in_progress_and_remote_pairing_codes() {
 #[test]
 fn mcp_schema_and_routing_expose_ios_host_on_device_tools_only() {
     let defs = mcp_tool_definitions();
-    assert_eq!(defs.len(), 15);
+    assert_eq!(defs.len(), 16);
 
     for def in &defs {
         let name = def["name"].as_str().expect("tool name");
@@ -24299,8 +25363,27 @@ fn mcp_schema_and_routing_expose_ios_host_on_device_tools_only() {
     .expect_err("invalid scheme");
     assert_eq!(err_bad.code, "bad_request");
 
+    let cloud_override_err = parse_mcp_tool_call(
+        "phone_snapshot",
+        &json!({ "ios_host": "100.64.0.12", "cloud": true }),
+        &defaults,
+    )
+    .expect_err("local MCP must reject per-call cloud: true");
+    assert_eq!(cloud_override_err.code, "mode_locked");
+
+    let cloud_defaults = GlobalOptions {
+        cloud: true,
+        ..GlobalOptions::default()
+    };
+    let cloud_ios_host_err = parse_mcp_tool_call(
+        "phone_snapshot",
+        &json!({ "ios_host": "100.64.0.12" }),
+        &cloud_defaults,
+    )
+    .expect_err("cloud MCP must reject ios_host");
+    assert_eq!(cloud_ios_host_err.code, "bad_request");
+
     for args in [
-        json!({ "ios_host": "100.64.0.12", "cloud": true }),
         json!({ "ios_host": "100.64.0.12", "platform": "android" }),
         json!({ "ios_host": "100.64.0.12", "wdaUrl": "http://127.0.0.1:8100" }),
         json!({ "ios_host": "100.64.0.12", "vphoneSock": "/tmp/vphone.sock" }),
@@ -24700,4 +25783,2671 @@ fn interactive_notice_predicate_blocks_non_tty_ci_json_mcp_and_env_overrides() {
     assert!(args_request_mcp(&s(&["-d", "dev1", "mcp", "--http"])));
     assert!(!args_request_mcp(&s(&["tap", "--text", "mcp"])));
     assert!(!args_request_mcp(&s(&["type", "--", "mcp"])));
+}
+
+struct MockCloudServer {
+    port: u16,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockCloudServer {
+    fn start<F>(mut handler: F) -> Self
+    where
+        F: FnMut(&str, &str, &Value) -> (&'static str, String) + Send + 'static,
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cloud server");
+        let port = listener.local_addr().expect("local addr").port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nonblocking");
+            while !shutdown_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let head_end = header_end.unwrap_or(raw.len());
+                let head_str = String::from_utf8_lossy(&raw[..head_end]);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let body_bytes = &raw[head_end..raw.len().min(head_end + content_len)];
+                let body_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+
+                let (status_line, resp_body) = handler(method, path, &body_json);
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        Self {
+            port,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for MockCloudServer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cloud_map_record_android_records_screens_edges_reuses_task_id_and_validates_strict() {
+    use crate::cli::MapAction;
+    use crate::map::{load_map_from_path, run_map, validate_app_map, validate_app_map_json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    let _env_guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let posts: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let posts_srv = Arc::clone(&posts);
+    let state_step = Arc::new(AtomicUsize::new(0));
+    let state_step_srv = Arc::clone(&state_step);
+    let task_counter = Arc::new(AtomicUsize::new(0));
+    let task_counter_srv = Arc::clone(&task_counter);
+
+    let snapshots = [
+        json!({
+            "type": "state",
+            "ok": true,
+            "seq": 1,
+            "screenWidth": 1080,
+            "screenHeight": 2400,
+            "elements": [
+                { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "Shop Home", "id": "com.example.shop:id/toolbar_title", "class": "android.widget.TextView" },
+                { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Orders", "id": "com.example.shop:id/btn_orders", "class": "android.widget.Button" },
+                { "ref": "e2", "frame": [40, 420, 1000, 120], "text": "alice@example.com", "id": "com.example.shop:id/btn_account", "class": "android.widget.Button" }
+            ]
+        }),
+        json!({
+            "type": "state",
+            "ok": true,
+            "seq": 2,
+            "app": "com.example.shop",
+            "screenWidth": 1080,
+            "screenHeight": 2400,
+            "elements": [
+                { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "Orders", "id": "com.example.shop:id/toolbar_title", "class": "android.widget.TextView" },
+                { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Profile", "id": "com.example.shop:id/btn_profile", "class": "android.widget.Button" }
+            ]
+        }),
+        json!({
+            "type": "state",
+            "ok": true,
+            "seq": 3,
+            "app": "com.example.shop",
+            "screenWidth": 1080,
+            "screenHeight": 2400,
+            "elements": [
+                { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "Profile", "id": "com.example.shop:id/toolbar_title", "class": "android.widget.TextView" },
+                { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Saved Addresses", "id": "com.example.shop:id/btn_addresses", "class": "android.widget.Button" }
+            ]
+        }),
+    ];
+
+    let server = MockCloudServer::start(move |method, path, body| {
+        if method == "GET" && path == "/v1/devices" {
+            return (
+                "200 OK",
+                json!({
+                    "data": [
+                        { "id": "cloud-android-1", "name": "Cloud Pixel", "connected": true, "platform": "android" }
+                    ]
+                })
+                .to_string(),
+            );
+        }
+        if method == "POST" && path == "/v1/interact" {
+            posts_srv
+                .lock()
+                .unwrap()
+                .push((path.to_string(), body.clone()));
+            let id_num = task_counter_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            return (
+                "200 OK",
+                json!({ "id": format!("task-{id_num}"), "deviceId": "cloud-android-1" })
+                    .to_string(),
+            );
+        }
+        if method == "POST" && path.starts_with("/v1/interact/") {
+            posts_srv
+                .lock()
+                .unwrap()
+                .push((path.to_string(), body.clone()));
+            let task_id = path.trim_start_matches("/v1/interact/");
+            return (
+                "200 OK",
+                json!({ "id": task_id, "deviceId": "cloud-android-1" }).to_string(),
+            );
+        }
+        if method == "GET" && path.starts_with("/v1/interact/") {
+            let idx = state_step_srv.fetch_add(1, Ordering::SeqCst);
+            let snap = snapshots
+                .get(idx)
+                .unwrap_or_else(|| snapshots.last().expect("non-empty snapshots"));
+            return (
+                "200 OK",
+                json!({
+                    "status": "completed",
+                    "success": true,
+                    "deviceId": "cloud-android-1",
+                    "output": snap.to_string(),
+                })
+                .to_string(),
+            );
+        }
+        ("404 Not Found", json!({ "error": "not_found" }).to_string())
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_dir = dir.path().join("sessions");
+    let leases_file = dir.path().join("leases.json");
+    let out_path = dir.path().join("shop-map.json");
+    let api_key = "lusor_secret_cloud_test_key_12345";
+
+    let _url = ScopedEnvVar::set("LUSOR_API_URL", &server.base_url());
+    let _key = ScopedEnvVar::set("LUSOR_API_KEY", api_key);
+    let _sess = ScopedEnvVar::set(
+        "PHONE_CLI_SESSIONS_DIR",
+        sessions_dir.to_str().expect("sessions utf8"),
+    );
+    let _leases = ScopedEnvVar::set(
+        "PHONE_CLI_LEASES_FILE",
+        leases_file.to_str().expect("leases utf8"),
+    );
+
+    let global = GlobalOptions {
+        cloud: true,
+        ..Default::default()
+    };
+    let output = run_map(
+        &global,
+        &MapAction::Record {
+            out_path: Some(out_path.to_str().expect("out utf8").to_string()),
+            steps: 3,
+            interval_ms: 0,
+            sanitize: true,
+        },
+    )
+    .expect("cloud map record should succeed");
+
+    assert_eq!(output.json["mode"], json!("cloud"));
+    assert_eq!(output.json["sanitized"], json!(true));
+    assert_eq!(output.json["screenCount"], json!(3));
+    assert_eq!(output.json["edgeCount"], json!(2));
+
+    let raw_text = std::fs::read_to_string(&out_path).expect("read recorded map");
+    assert!(
+        !raw_text.contains(api_key),
+        "cloud API key must never be written into app-map.json"
+    );
+    assert!(
+        !raw_text.contains("alice@example.com"),
+        "sanitized cloud map must redact PII"
+    );
+
+    let raw_json: Value = serde_json::from_str(&raw_text).expect("parse map json");
+    let strict_json_report = validate_app_map_json(&raw_json, true);
+    assert!(
+        strict_json_report.valid,
+        "strict validation failed: {:?}",
+        strict_json_report.errors
+    );
+
+    let map = load_map_from_path(&out_path, true).expect("load map");
+    assert_eq!(map.platform, "android");
+    assert_eq!(map.app.as_deref(), Some("com.example.shop"));
+    assert!(map.sanitized);
+    assert!(validate_app_map(&map, true).valid);
+    assert_eq!(map.edges.len(), 2);
+    assert_eq!(map.edges[0].action.kind, "label");
+    assert_eq!(map.edges[0].action.value, "Orders");
+    assert_eq!(map.edges[1].action.kind, "label");
+    assert_eq!(map.edges[1].action.value, "Profile");
+    for edge in &map.edges {
+        assert!(
+            !edge.action.value.starts_with('e')
+                || !edge.action.value[1..].bytes().all(|b| b.is_ascii_digit()),
+            "edge value must be a semantic label, never a raw snapshot ref: {}",
+            edge.action.value
+        );
+    }
+
+    let recorded_posts = posts.lock().unwrap();
+    assert_eq!(recorded_posts.len(), 3);
+    assert_eq!(recorded_posts[0].0, "/v1/interact");
+    assert_eq!(recorded_posts[0].1["device"], json!("cloud-android-1"));
+    assert_eq!(recorded_posts[1].0, "/v1/interact/task-1");
+    assert!(recorded_posts[1].1.get("device").is_none());
+    assert_eq!(recorded_posts[2].0, "/v1/interact/task-1");
+    assert!(recorded_posts[2].1.get("device").is_none());
+
+    let persisted = load_session_optional(&sessions_dir, "cloud-cloud-android-1")
+        .expect("load session")
+        .expect("session persisted");
+    assert_eq!(persisted.cloud_task_id.as_deref(), Some("task-1"));
+    let sess_raw = std::fs::read_to_string(sessions_dir.join("cloud-cloud-android-1.json"))
+        .expect("read session file");
+    assert!(!sess_raw.contains(api_key));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cloud_walk_android_explores_respects_denylist_navigates_back_checkpoints_and_validates_strict() {
+    use crate::cloud::{with_cloud_engine_at, CloudConfig};
+    use crate::map::{load_map_from_path, validate_app_map, validate_app_map_json};
+    use crate::walk::{execute_walk, load_walk_checkpoint, WalkRunConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ScreenId {
+        Home,
+        Network,
+        Wifi,
+        About,
+    }
+
+    let screen_state = Arc::new(Mutex::new(ScreenId::Home));
+    let screen_srv = Arc::clone(&screen_state);
+    let posts: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let posts_srv = Arc::clone(&posts);
+    let seq_counter = Arc::new(AtomicUsize::new(40));
+    let seq_srv = Arc::clone(&seq_counter);
+    let last_output: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let last_out_srv = Arc::clone(&last_output);
+    let task_counter = Arc::new(AtomicUsize::new(0));
+    let task_srv = Arc::clone(&task_counter);
+
+    let render_screen = |screen: ScreenId, seq: usize| -> Value {
+        match screen {
+            ScreenId::Home => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "app": "com.android.settings",
+                "screenWidth": 1080,
+                "screenHeight": 2400,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "Settings", "id": "com.android.settings:id/title", "class": "android.widget.TextView" },
+                    { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Network", "id": "com.android.settings:id/net", "class": "android.widget.Button" },
+                    { "ref": "e2", "frame": [40, 420, 1000, 120], "text": "About", "id": "com.android.settings:id/about", "class": "android.widget.Button" },
+                    { "ref": "e3", "frame": [40, 580, 1000, 120], "text": "Delete account", "id": "com.android.settings:id/delete_btn", "class": "android.widget.Button" },
+                    { "ref": "e4", "frame": [40, 740, 1000, 120], "text": "Borrar datos", "id": "com.android.settings:id/erase_es", "class": "android.widget.Button" },
+                    { "ref": "e5", "frame": [40, 900, 1000, 120], "text": "Airplane mode", "id": "com.android.settings:id/airplane", "class": "android.widget.Switch" }
+                ]
+            }),
+            ScreenId::Network => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "app": "com.android.settings",
+                "screenWidth": 1080,
+                "screenHeight": 2400,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "Network", "id": "com.android.settings:id/title", "class": "android.widget.TextView" },
+                    { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Wi-Fi", "id": "com.android.settings:id/wifi", "class": "android.widget.Button" }
+                ]
+            }),
+            ScreenId::Wifi => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "app": "com.android.settings",
+                "screenWidth": 1080,
+                "screenHeight": 2400,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "Wi-Fi", "id": "com.android.settings:id/title", "class": "android.widget.TextView" },
+                    { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Saved networks", "id": "com.android.settings:id/saved", "class": "android.widget.TextView" }
+                ]
+            }),
+            ScreenId::About => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "app": "com.android.settings",
+                "screenWidth": 1080,
+                "screenHeight": 2400,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "About", "id": "com.android.settings:id/title", "class": "android.widget.TextView" },
+                    { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "support@example.com", "id": "com.android.settings:id/contact", "class": "android.widget.TextView" }
+                ]
+            }),
+        }
+    };
+
+    let server = MockCloudServer::start(move |method, path, body| {
+        if method == "GET" && path == "/v1/devices" {
+            return (
+                "200 OK",
+                json!({
+                    "data": [
+                        { "id": "cloud-and-walk", "name": "Cloud Android", "connected": true, "platform": "android" }
+                    ]
+                })
+                .to_string(),
+            );
+        }
+        if method == "POST" && (path == "/v1/interact" || path.starts_with("/v1/interact/")) {
+            posts_srv
+                .lock()
+                .unwrap()
+                .push((path.to_string(), body.clone()));
+            let direct = &body["direct"];
+            let action_type = direct.get("type").and_then(Value::as_str).unwrap_or("");
+            let mut cur = screen_srv.lock().unwrap();
+            let out_val = match action_type {
+                "openApp" => {
+                    *cur = ScreenId::Home;
+                    json!({ "type": "openApp", "ok": true })
+                }
+                "state" => {
+                    let seq = seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    render_screen(*cur, seq)
+                }
+                "tap" => {
+                    assert!(
+                        direct.get("x").is_none() && direct.get("y").is_none(),
+                        "cloud walk tap must not send raw coordinates: {direct}"
+                    );
+                    let ref_id = direct
+                        .get("ref")
+                        .and_then(Value::as_str)
+                        .expect("cloud walk tap must include ref");
+                    let seq = direct
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .expect("cloud walk tap must include server seq");
+                    let latest_seq = seq_srv.load(Ordering::SeqCst) as u64;
+                    assert_eq!(
+                        seq, latest_seq,
+                        "cloud walk tap must send exact server-issued seq"
+                    );
+                    match (*cur, ref_id) {
+                        (ScreenId::Home, "e1") => *cur = ScreenId::Network,
+                        (ScreenId::Home, "e2") => *cur = ScreenId::About,
+                        (ScreenId::Network, "e1") => *cur = ScreenId::Wifi,
+                        (ScreenId::Home, "e3" | "e4" | "e5") => {
+                            panic!("denylist or mutating control was tapped: {ref_id}");
+                        }
+                        _ => {}
+                    }
+                    json!({ "type": "tap", "ok": true })
+                }
+                "back" => {
+                    *cur = match *cur {
+                        ScreenId::Wifi => ScreenId::Network,
+                        ScreenId::Network | ScreenId::About | ScreenId::Home => ScreenId::Home,
+                    };
+                    json!({ "type": "back", "ok": true })
+                }
+                other => json!({ "type": other, "ok": true }),
+            };
+            *last_out_srv.lock().unwrap() = out_val.to_string();
+            let task_id = if path == "/v1/interact" {
+                let id_num = task_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                format!("walk-task-{id_num}")
+            } else {
+                path.trim_start_matches("/v1/interact/").to_string()
+            };
+            return (
+                "200 OK",
+                json!({ "id": task_id, "deviceId": "cloud-and-walk" }).to_string(),
+            );
+        }
+        if method == "GET" && path.starts_with("/v1/interact/") {
+            let out = last_out_srv.lock().unwrap().clone();
+            return (
+                "200 OK",
+                json!({
+                    "status": "completed",
+                    "success": true,
+                    "deviceId": "cloud-and-walk",
+                    "output": out,
+                })
+                .to_string(),
+            );
+        }
+        ("404 Not Found", json!({ "error": "not_found" }).to_string())
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_dir = dir.path().join("sessions");
+    let leases_file = dir.path().join("leases.json");
+    let cp_path = dir.path().join("walk-checkpoint.json");
+    let out_path = dir.path().join("walk-map.json");
+    let api_key = "lusor_walk_secret_key_98765";
+
+    let cfg = CloudConfig {
+        api_url: server.base_url(),
+        api_key: api_key.to_string(),
+    };
+    let global = GlobalOptions {
+        cloud: true,
+        ..Default::default()
+    };
+
+    // 1. Dry-run reports safe candidates and skipped danger/mutating controls with zero taps.
+    let dry_cfg = WalkRunConfig {
+        app: None,
+        max_steps: 10,
+        max_depth: 2,
+        out_path: None,
+        checkpoint_path: None,
+        resume_path: None,
+        sanitize: true,
+        dry_run: true,
+        settle_delay: std::time::Duration::ZERO,
+    };
+    let mut dry_candidates = Vec::new();
+    let mut dry_skipped = Vec::new();
+    with_cloud_engine_at(
+        &cfg,
+        &global,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |engine, _| {
+            let outcome = execute_walk(engine, &dry_cfg)?;
+            dry_candidates = outcome.candidates;
+            dry_skipped = outcome.skipped;
+            Ok(CommandOutput::ok("ok", json!({})))
+        },
+    )
+    .expect("cloud walk dry-run");
+    assert_eq!(dry_candidates.len(), 2);
+    assert!(dry_candidates.iter().any(|c| c.label == "Network"));
+    assert!(dry_candidates.iter().any(|c| c.label == "About"));
+    assert!(dry_skipped
+        .iter()
+        .any(|s| s.label == "Delete account" && s.reason.starts_with("denylist:")));
+    assert!(dry_skipped
+        .iter()
+        .any(|s| s.label == "Borrar datos" && s.reason.starts_with("denylist:")));
+    assert!(dry_skipped
+        .iter()
+        .any(|s| s.label == "Airplane mode" && s.reason == "role:switch"));
+
+    // 2. Full walk explores safe screens, navigates back, writes checkpoint, and outputs valid map.
+    let walk_cfg = WalkRunConfig {
+        app: Some("settings".to_string()),
+        max_steps: 10,
+        max_depth: 2,
+        out_path: Some(out_path.clone()),
+        checkpoint_path: Some(cp_path.clone()),
+        resume_path: None,
+        sanitize: true,
+        dry_run: false,
+        settle_delay: std::time::Duration::ZERO,
+    };
+    let mut walk_outcome = None;
+    with_cloud_engine_at(
+        &cfg,
+        &global,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |engine, _| {
+            let outcome = execute_walk(engine, &walk_cfg)?;
+            walk_outcome = Some(outcome);
+            Ok(CommandOutput::ok("ok", json!({})))
+        },
+    )
+    .expect("cloud walk should succeed");
+
+    let outcome = walk_outcome.expect("outcome");
+    assert_eq!(outcome.steps_this_run, 3);
+    assert_eq!(outcome.map.platform, "android");
+    assert_eq!(outcome.map.app.as_deref(), Some("com.android.settings"));
+    assert!(outcome.map.sanitized);
+    assert_eq!(outcome.map.screens.len(), 4);
+    assert_eq!(outcome.map.edges.len(), 3);
+    assert!(validate_app_map(&outcome.map, true).valid);
+
+    let map_text = std::fs::read_to_string(&out_path).expect("read walk map");
+    assert!(!map_text.contains(api_key));
+    let map_val: Value = serde_json::from_str(&map_text).expect("parse walk map");
+    let report = validate_app_map_json(&map_val, true);
+    assert!(
+        report.valid,
+        "strict validation errors: {:?}",
+        report.errors
+    );
+    let reloaded = load_map_from_path(&out_path, true).expect("reload walk map");
+    assert_eq!(reloaded.screens.len(), 4);
+
+    let cp_text = std::fs::read_to_string(&cp_path).expect("read checkpoint");
+    assert!(!cp_text.contains(api_key));
+    let cp = load_walk_checkpoint(&cp_path).expect("load checkpoint");
+    assert_eq!(cp.platform, "android");
+    assert_eq!(cp.steps_taken, 3);
+    assert_eq!(cp.screens.len(), 4);
+
+    let recorded_posts = posts.lock().unwrap();
+    assert!(recorded_posts.len() >= 6);
+    assert_eq!(recorded_posts[0].0, "/v1/interact");
+    for (p, body) in recorded_posts.iter().skip(1) {
+        assert_eq!(p, "/v1/interact/walk-task-1");
+        assert!(body.get("device").is_none());
+    }
+    assert!(
+        recorded_posts
+            .iter()
+            .any(|(_, b)| b["direct"]["type"] == "openApp"
+                && b["direct"]["app"] == "com.android.settings"),
+        "walk must launch resolved Android package ID"
+    );
+    assert!(
+        recorded_posts
+            .iter()
+            .any(|(_, b)| b["direct"]["type"] == "back"),
+        "walk must navigate back over /v1/interact"
+    );
+    let tap_posts: Vec<&Value> = recorded_posts
+        .iter()
+        .filter(|(_, b)| b["direct"]["type"] == "tap")
+        .map(|(_, b)| &b["direct"])
+        .collect();
+    assert!(!tap_posts.is_empty(), "walk must dispatch tap turns");
+    for tap in tap_posts {
+        assert!(
+            tap.get("x").is_none() && tap.get("y").is_none(),
+            "cloud walk tap must never send raw coordinates: {tap}"
+        );
+        assert!(tap.get("ref").and_then(Value::as_str).is_some());
+        assert!(tap.get("seq").and_then(Value::as_u64).unwrap_or(0) >= 41);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cloud_walk_ios_resolves_ios_platform_uses_ios_back_button_and_validates_strict() {
+    use crate::cloud::{with_cloud_engine_at, CloudConfig};
+    use crate::map::validate_app_map;
+    use crate::walk::{execute_walk, WalkRunConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum IosScreen {
+        Root,
+        General,
+        About,
+    }
+
+    let screen_state = Arc::new(Mutex::new(IosScreen::Root));
+    let screen_srv = Arc::clone(&screen_state);
+    let posts: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let posts_srv = Arc::clone(&posts);
+    let seq_counter = Arc::new(AtomicUsize::new(100));
+    let seq_srv = Arc::clone(&seq_counter);
+    let last_output: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let last_out_srv = Arc::clone(&last_output);
+
+    let render_ios = |screen: IosScreen, seq: usize| -> Value {
+        // Real Cloud iOS direct state omits top-level `app` and reports `screenWidth`/`screenHeight`.
+        match screen {
+            IosScreen::Root => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 54, 390, 44], "text": "Settings", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e1", "frame": [16, 120, 358, 44], "text": "General", "class": "XCUIElementTypeCell" }
+                ]
+            }),
+            IosScreen::General => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [8, 54, 70, 36], "text": "Back", "class": "XCUIElementTypeButton" },
+                    { "ref": "e1", "frame": [120, 54, 150, 36], "text": "General", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e2", "frame": [16, 120, 358, 44], "text": "About", "class": "XCUIElementTypeCell" }
+                ]
+            }),
+            IosScreen::About => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [8, 54, 70, 36], "text": "Back", "class": "XCUIElementTypeButton" },
+                    { "ref": "e1", "frame": [120, 54, 150, 36], "text": "About", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e2", "frame": [16, 120, 358, 44], "text": "iOS 27.0", "class": "XCUIElementTypeStaticText" }
+                ]
+            }),
+        }
+    };
+
+    let server = MockCloudServer::start(move |method, path, body| {
+        if method == "GET" && path == "/v1/devices" {
+            return (
+                "200 OK",
+                json!({
+                    "data": [
+                        { "id": "cloud-and-1", "name": "Cloud Pixel", "connected": true, "platform": "android" },
+                        { "id": "cloud-ios-1", "name": "Cloud iPhone", "connected": true, "platform": "ios" }
+                    ]
+                })
+                .to_string(),
+            );
+        }
+        if method == "POST" && (path == "/v1/interact" || path.starts_with("/v1/interact/")) {
+            posts_srv
+                .lock()
+                .unwrap()
+                .push((path.to_string(), body.clone()));
+            let direct = &body["direct"];
+            let action_type = direct.get("type").and_then(Value::as_str).unwrap_or("");
+            let mut cur = screen_srv.lock().unwrap();
+            let out_val = match action_type {
+                "openApp" => {
+                    *cur = IosScreen::Root;
+                    json!({ "type": "openApp", "ok": true })
+                }
+                "state" => {
+                    let seq = seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    render_ios(*cur, seq)
+                }
+                "tap" => {
+                    assert!(
+                        direct.get("x").is_none() && direct.get("y").is_none(),
+                        "cloud iOS walk tap must not send raw coordinates: {direct}"
+                    );
+                    let ref_id = direct
+                        .get("ref")
+                        .and_then(Value::as_str)
+                        .expect("cloud iOS walk tap must include ref");
+                    let seq = direct
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .expect("cloud iOS walk tap must include server seq");
+                    let latest_seq = seq_srv.load(Ordering::SeqCst) as u64;
+                    assert_eq!(seq, latest_seq);
+                    match (*cur, ref_id) {
+                        (IosScreen::Root, "e1") | (IosScreen::About, "e0") => {
+                            *cur = IosScreen::General;
+                        }
+                        (IosScreen::General, "e2") => *cur = IosScreen::About,
+                        (IosScreen::General, "e0") => *cur = IosScreen::Root,
+                        _ => {}
+                    }
+                    json!({ "type": "tap", "ok": true })
+                }
+                other => json!({ "type": other, "ok": true }),
+            };
+            *last_out_srv.lock().unwrap() = out_val.to_string();
+            return (
+                "200 OK",
+                json!({ "id": "ios-task-1", "deviceId": "cloud-ios-1" }).to_string(),
+            );
+        }
+        if method == "GET" && path.starts_with("/v1/interact/") {
+            let out = last_out_srv.lock().unwrap().clone();
+            return (
+                "200 OK",
+                json!({
+                    "status": "completed",
+                    "success": true,
+                    "deviceId": "cloud-ios-1",
+                    "output": out,
+                })
+                .to_string(),
+            );
+        }
+        ("404 Not Found", json!({ "error": "not_found" }).to_string())
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_dir = dir.path().join("sessions");
+    let leases_file = dir.path().join("leases.json");
+    let cfg = CloudConfig {
+        api_url: server.base_url(),
+        api_key: "test-ios-key".to_string(),
+    };
+    let global = GlobalOptions {
+        cloud: true,
+        device: Some("cloud-ios-1".to_string()),
+        ..Default::default()
+    };
+
+    let walk_cfg = WalkRunConfig {
+        app: Some("settings".to_string()),
+        max_steps: 6,
+        max_depth: 3,
+        out_path: None,
+        checkpoint_path: None,
+        resume_path: None,
+        sanitize: true,
+        dry_run: false,
+        settle_delay: std::time::Duration::ZERO,
+    };
+
+    let mut outcome_opt = None;
+    with_cloud_engine_at(
+        &cfg,
+        &global,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |engine, _| {
+            assert_eq!(engine.platform(), Platform::Ios);
+            outcome_opt = Some(execute_walk(engine, &walk_cfg)?);
+            Ok(CommandOutput::ok("ok", json!({})))
+        },
+    )
+    .expect("cloud iOS walk should succeed");
+
+    let outcome = outcome_opt.expect("outcome");
+    assert_eq!(outcome.map.platform, "ios");
+    assert_eq!(outcome.map.app.as_deref(), Some("com.apple.Preferences"));
+    assert_eq!(outcome.map.screens.len(), 3);
+    assert_eq!(outcome.map.edges.len(), 2);
+    assert!(validate_app_map(&outcome.map, true).valid);
+
+    let recorded_posts = posts.lock().unwrap();
+    assert_eq!(recorded_posts[0].0, "/v1/interact");
+    assert_eq!(recorded_posts[0].1["device"], json!("cloud-ios-1"));
+    assert_eq!(
+        recorded_posts[0].1["direct"],
+        json!({ "type": "openApp", "app": "com.apple.Preferences" })
+    );
+    assert!(
+        !recorded_posts
+            .iter()
+            .any(|(_, b)| b["direct"]["type"] == "back"),
+        "iOS walk should tap the visible Back button instead of dispatching Android back"
+    );
+    let ios_taps: Vec<&Value> = recorded_posts
+        .iter()
+        .filter(|(_, b)| b["direct"]["type"] == "tap")
+        .map(|(_, b)| &b["direct"])
+        .collect();
+    assert!(
+        ios_taps.iter().any(|t| t["ref"] == json!("e0")),
+        "iOS walk should tap Back via snapshot ref e0"
+    );
+    for tap in ios_taps {
+        assert!(
+            tap.get("x").is_none() && tap.get("y").is_none(),
+            "cloud iOS walk tap must never send raw coordinates: {tap}"
+        );
+        assert!(tap.get("seq").and_then(Value::as_u64).unwrap_or(0) >= 101);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cloud_map_and_walk_platform_resolution_and_error_paths() {
+    use crate::cli::{MapAction, WalkSpec};
+    use crate::cloud::{with_cloud_engine_at, CloudConfig};
+    use crate::map::run_map;
+    use crate::walk::run_walk;
+    use tempfile::TempDir;
+
+    // 1. parse_cloud_snapshot_output supports screenWidth/screenHeight, missing class, float frames.
+    let raw_direct = r#"{"type":"state","ok":true,"seq":4,"screenWidth":390,"screenHeight":844,"elements":[{"ref":"e0","frame":[10.2,20.8,100.4,44.6],"text":"Continue"}]}"#;
+    let parsed = parse_cloud_snapshot_output(raw_direct).expect("parse direct state");
+    assert_eq!(parsed.seq, 4);
+    assert_eq!(parsed.size, Some(ScreenSize::new(390, 844)));
+    assert_eq!(parsed.elements.len(), 1);
+    assert_eq!(parsed.elements[0].frame, [10, 21, 100, 45]);
+    assert_eq!(parsed.elements[0].class, "");
+
+    // 2. Missing API key produces clear unauthorized error on both `phone --cloud map record` and `phone --cloud walk`.
+    {
+        let _env_guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let empty_home = TempDir::new().expect("empty home");
+        let _home = ScopedEnvVar::set("HOME", empty_home.path().to_str().expect("home utf8"));
+        let _key = ScopedEnvVar::unset("LUSOR_API_KEY");
+        let g = GlobalOptions {
+            cloud: true,
+            ..Default::default()
+        };
+        let map_err = run_map(
+            &g,
+            &MapAction::Record {
+                out_path: None,
+                steps: 1,
+                interval_ms: 0,
+                sanitize: false,
+            },
+        )
+        .expect_err("missing API key must fail map record");
+        assert_eq!(map_err.code, "unauthorized");
+        assert!(map_err.message.contains("LUSOR_API_KEY"));
+
+        let walk_spec = WalkSpec {
+            app: None,
+            max_steps: 5,
+            max_depth: 2,
+            out_path: None,
+            checkpoint_path: None,
+            resume_path: None,
+            sanitize: false,
+            dry_run: true,
+        };
+        let walk_err = run_walk(&g, &walk_spec).expect_err("missing API key must fail walk");
+        assert_eq!(walk_err.code, "unauthorized");
+        assert!(walk_err.message.contains("LUSOR_API_KEY"));
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_dir = dir.path().join("sessions");
+    let leases_file = dir.path().join("leases.json");
+
+    // 3. Unreachable API fails cleanly with cloud_error.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let closed_port = closed_listener.local_addr().expect("addr").port();
+    drop(closed_listener);
+    let unreachable_cfg = CloudConfig {
+        api_url: format!("http://127.0.0.1:{closed_port}"),
+        api_key: "test-key".to_string(),
+    };
+    let g_cloud = GlobalOptions {
+        cloud: true,
+        ..Default::default()
+    };
+    let unreachable_err = with_cloud_engine_at(
+        &unreachable_cfg,
+        &g_cloud,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |_, _| Ok(CommandOutput::ok("ok", json!({}))),
+    )
+    .expect_err("unreachable API must fail");
+    assert_eq!(unreachable_err.code, "cloud_error");
+
+    // 4. Multi-device resolution, platform mismatch, macOS rejection, and HTTP 502 / 401 errors.
+    let server = MockCloudServer::start(|method, path, body| {
+        if method == "GET" && path == "/v1/devices" {
+            return (
+                "200 OK",
+                json!({
+                    "data": [
+                        { "id": "and-1", "name": "Android 1", "connected": true, "platform": "android" },
+                        { "id": "ios-1", "name": "iPhone 1", "connected": true, "platform": "ios" },
+                        { "id": "ios-paused", "name": "Paused iPhone", "connected": true, "paused": true, "platform": "ios" }
+                    ]
+                })
+                .to_string(),
+            );
+        }
+        if method == "POST" && path == "/v1/interact" {
+            if body.get("device").and_then(Value::as_str) == Some("ios-1") {
+                return (
+                    "401 Unauthorized",
+                    json!({ "error": "invalid_key" }).to_string(),
+                );
+            }
+            return (
+                "502 Bad Gateway",
+                json!({ "error": "upstream_unavailable" }).to_string(),
+            );
+        }
+        (
+            "500 Internal Server Error",
+            json!({ "error": "boom" }).to_string(),
+        )
+    });
+
+    let cfg = CloudConfig {
+        api_url: server.base_url(),
+        api_key: "test-key".to_string(),
+    };
+
+    // Ambiguous ready devices without --device or --platform.
+    let ambig = with_cloud_engine_at(&cfg, &g_cloud, &sessions_dir, &leases_file, None, |_, _| {
+        Ok(CommandOutput::ok("ok", json!({})))
+    })
+    .expect_err("multiple ready devices must fail with ambiguous_device");
+    assert_eq!(ambig.code, "ambiguous_device");
+
+    // --platform ios selects the sole ready iOS device (ignoring paused ios-paused), and 401 propagates as unauthorized.
+    let g_ios = GlobalOptions {
+        cloud: true,
+        platform: Some(TargetPlatform::Ios),
+        ..Default::default()
+    };
+    let unauth = with_cloud_engine_at(
+        &cfg,
+        &g_ios,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |engine, _| {
+            assert_eq!(engine.platform(), Platform::Ios);
+            let _ = engine.state().map_err(map_interact_error)?;
+            Ok(CommandOutput::ok("ok", json!({})))
+        },
+    )
+    .expect_err("401 from /v1/interact must propagate as unauthorized");
+    assert_eq!(unauth.code, "unauthorized");
+
+    // --platform android selects sole ready Android device, and 502 propagates as cloud_error.
+    let g_and = GlobalOptions {
+        cloud: true,
+        platform: Some(TargetPlatform::Android),
+        ..Default::default()
+    };
+    let http_err = with_cloud_engine_at(
+        &cfg,
+        &g_and,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |engine, _| {
+            assert_eq!(engine.platform(), Platform::Android);
+            let _ = engine.state().map_err(map_interact_error)?;
+            Ok(CommandOutput::ok("ok", json!({})))
+        },
+    )
+    .expect_err("502 from /v1/interact must propagate as cloud_error");
+    assert_eq!(http_err.code, "cloud_error");
+    assert!(http_err.message.contains("502"));
+
+    // Explicit --platform ios with Android --device fails with platform_mismatch.
+    let g_mismatch = GlobalOptions {
+        cloud: true,
+        device: Some("and-1".to_string()),
+        platform: Some(TargetPlatform::Ios),
+        ..Default::default()
+    };
+    let mismatch = with_cloud_engine_at(
+        &cfg,
+        &g_mismatch,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |_, _| Ok(CommandOutput::ok("ok", json!({}))),
+    )
+    .expect_err("mismatched --platform must fail");
+    assert_eq!(mismatch.code, "platform_mismatch");
+
+    // --platform macos with --cloud is rejected.
+    let g_mac = GlobalOptions {
+        cloud: true,
+        platform: Some(TargetPlatform::MacOs),
+        ..Default::default()
+    };
+    let mac_err = with_cloud_engine_at(&cfg, &g_mac, &sessions_dir, &leases_file, None, |_, _| {
+        Ok(CommandOutput::ok("ok", json!({})))
+    })
+    .expect_err("macos with --cloud must fail");
+    assert_eq!(mac_err.code, "unsupported_cloud_platform");
+
+    // 5. Zero ready cloud devices produces actionable no_device error.
+    let empty_server = MockCloudServer::start(|method, path, _| {
+        if method == "GET" && path == "/v1/devices" {
+            return (
+                "200 OK",
+                json!({
+                    "data": [
+                        { "id": "and-offline", "name": "Offline", "connected": false, "platform": "android" }
+                    ]
+                })
+                .to_string(),
+            );
+        }
+        (
+            "500 Internal Server Error",
+            json!({ "error": "err" }).to_string(),
+        )
+    });
+    let empty_cfg = CloudConfig {
+        api_url: empty_server.base_url(),
+        api_key: "test-key".to_string(),
+    };
+    let no_dev = with_cloud_engine_at(
+        &empty_cfg,
+        &g_cloud,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |_, _| Ok(CommandOutput::ok("ok", json!({}))),
+    )
+    .expect_err("no ready cloud devices must fail");
+    assert_eq!(no_dev.code, "no_device");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cloud_walk_dispatches_server_ref_and_seq_for_candidate_replay_and_ios_back_taps() {
+    use crate::cloud::{with_cloud_engine_at, CloudConfig};
+    use crate::walk::{execute_walk, WalkRunConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum NavScreen {
+        Home,
+        BranchA,
+        BranchB,
+        LeafA,
+    }
+
+    let screen_state = Arc::new(Mutex::new(NavScreen::Home));
+    let screen_srv = Arc::clone(&screen_state);
+    let posts: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let posts_srv = Arc::clone(&posts);
+    // Start server seq far ahead of InteractEngine's local seq (1, 2, ...).
+    let seq_counter = Arc::new(AtomicUsize::new(70));
+    let seq_srv = Arc::clone(&seq_counter);
+    let last_output: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let last_out_srv = Arc::clone(&last_output);
+
+    let render_screen = |screen: NavScreen, seq: usize| -> Value {
+        match screen {
+            NavScreen::Home => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 54, 390, 44], "text": "Home", "class": "XCUIElementTypeStaticText" },
+                    // Include a malformed element that parse_cloud_element drops so local e1 maps to server ref e2.
+                    { "ref": "e1", "frame": "invalid", "text": "Corrupt" },
+                    { "ref": "e2", "frame": [16, 120, 358, 44], "text": "Branch A", "class": "XCUIElementTypeCell" },
+                    { "ref": "e3", "frame": [16, 180, 358, 44], "text": "Branch B", "class": "XCUIElementTypeCell" }
+                ]
+            }),
+            NavScreen::BranchA => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [8, 54, 70, 36], "text": "Back", "class": "XCUIElementTypeButton" },
+                    { "ref": "e1", "frame": [120, 54, 150, 36], "text": "Branch A", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e2", "frame": [16, 120, 358, 44], "text": "Leaf A", "class": "XCUIElementTypeCell" }
+                ]
+            }),
+            NavScreen::BranchB => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [8, 54, 70, 36], "text": "Back", "class": "XCUIElementTypeButton" },
+                    { "ref": "e1", "frame": [120, 54, 150, 36], "text": "Branch B", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e2", "frame": [16, 120, 358, 44], "text": "Static Info", "class": "XCUIElementTypeStaticText" }
+                ]
+            }),
+            NavScreen::LeafA => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [8, 54, 70, 36], "text": "Back", "class": "XCUIElementTypeButton" },
+                    { "ref": "e1", "frame": [120, 54, 150, 36], "text": "Leaf A", "class": "XCUIElementTypeStaticText" }
+                ]
+            }),
+        }
+    };
+
+    let server = MockCloudServer::start(move |method, path, body| {
+        if method == "GET" && path == "/v1/devices" {
+            return (
+                "200 OK",
+                json!({
+                    "data": [
+                        { "id": "cloud-ios-replay", "name": "Cloud iPhone", "connected": true, "platform": "ios" }
+                    ]
+                })
+                .to_string(),
+            );
+        }
+        if method == "POST" && (path == "/v1/interact" || path.starts_with("/v1/interact/")) {
+            posts_srv
+                .lock()
+                .unwrap()
+                .push((path.to_string(), body.clone()));
+            let direct = &body["direct"];
+            let action_type = direct.get("type").and_then(Value::as_str).unwrap_or("");
+            let mut cur = screen_srv.lock().unwrap();
+            let out_val = match action_type {
+                "openApp" => {
+                    *cur = NavScreen::Home;
+                    json!({ "type": "openApp", "ok": true })
+                }
+                "state" => {
+                    let seq = seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    render_screen(*cur, seq)
+                }
+                "tap" => {
+                    assert!(
+                        direct.get("x").is_none() && direct.get("y").is_none(),
+                        "screened cloud walk tap must never post x/y coordinates: {direct}"
+                    );
+                    let ref_id = direct
+                        .get("ref")
+                        .and_then(Value::as_str)
+                        .expect("tap must carry server ref");
+                    let seq = direct
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .expect("tap must carry server seq");
+                    assert_eq!(seq, seq_srv.load(Ordering::SeqCst) as u64);
+                    match (*cur, ref_id) {
+                        (NavScreen::Home, "e2") | (NavScreen::LeafA, "e0") => {
+                            *cur = NavScreen::BranchA;
+                        }
+                        (NavScreen::Home, "e3") => *cur = NavScreen::BranchB,
+                        (NavScreen::BranchA | NavScreen::BranchB, "e0") => {
+                            *cur = NavScreen::Home;
+                        }
+                        (NavScreen::BranchA, "e2") => *cur = NavScreen::LeafA,
+                        (s, r) => panic!("unexpected tap ref {r} on screen {s:?}"),
+                    }
+                    json!({ "type": "tap", "ok": true })
+                }
+                other => json!({ "type": other, "ok": true }),
+            };
+            *last_out_srv.lock().unwrap() = out_val.to_string();
+            return (
+                "200 OK",
+                json!({ "id": "replay-task-1", "deviceId": "cloud-ios-replay" }).to_string(),
+            );
+        }
+        if method == "GET" && path.starts_with("/v1/interact/") {
+            let out = last_out_srv.lock().unwrap().clone();
+            return (
+                "200 OK",
+                json!({
+                    "status": "completed",
+                    "success": true,
+                    "deviceId": "cloud-ios-replay",
+                    "output": out,
+                })
+                .to_string(),
+            );
+        }
+        ("404 Not Found", json!({ "error": "not_found" }).to_string())
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_dir = dir.path().join("sessions");
+    let leases_file = dir.path().join("leases.json");
+    let cfg = CloudConfig {
+        api_url: server.base_url(),
+        api_key: "test-replay-key".to_string(),
+    };
+    let global = GlobalOptions {
+        cloud: true,
+        device: Some("cloud-ios-replay".to_string()),
+        ..Default::default()
+    };
+    let walk_cfg = WalkRunConfig {
+        app: Some("settings".to_string()),
+        max_steps: 10,
+        max_depth: 3,
+        out_path: None,
+        checkpoint_path: None,
+        resume_path: None,
+        sanitize: true,
+        dry_run: false,
+        settle_delay: std::time::Duration::ZERO,
+    };
+
+    let mut outcome_opt = None;
+    with_cloud_engine_at(
+        &cfg,
+        &global,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |engine, _| {
+            outcome_opt = Some(execute_walk(engine, &walk_cfg)?);
+            Ok(CommandOutput::ok("ok", json!({})))
+        },
+    )
+    .expect("cloud walk with candidate, iOS Back, and BFS replay taps must succeed");
+
+    let outcome = outcome_opt.expect("outcome");
+    assert_eq!(outcome.map.screens.len(), 4);
+    assert_eq!(outcome.map.edges.len(), 3);
+
+    let recorded = posts.lock().unwrap();
+    let tap_actions: Vec<&Value> = recorded
+        .iter()
+        .filter(|(_, b)| b["direct"]["type"] == "tap")
+        .map(|(_, b)| &b["direct"])
+        .collect();
+    // Expect: Home->BranchA (e2), BranchA Back (e0), Home->BranchB (e3), BranchB Back (e0),
+    // BFS replay Home->BranchA (e2), BranchA->LeafA (e2), LeafA Back (e0).
+    let e2_taps = tap_actions
+        .iter()
+        .filter(|t| t["ref"] == json!("e2"))
+        .count();
+    let back_taps = tap_actions
+        .iter()
+        .filter(|t| t["ref"] == json!("e0"))
+        .count();
+    assert!(
+        e2_taps >= 3,
+        "expected candidate, replay, and child taps on server ref e2; got {tap_actions:?}"
+    );
+    assert!(
+        back_taps >= 2,
+        "expected iOS Back taps via snapshot ref e0; got {tap_actions:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .filter(|(_, b)| b["direct"]["type"] == "openApp")
+            .count()
+            >= 2,
+        "expected BFS replay to reopen app before replaying route"
+    );
+    for tap in &tap_actions {
+        assert!(
+            tap.get("x").is_none() && tap.get("y").is_none(),
+            "zero raw coordinate taps allowed for screened refs: {tap}"
+        );
+        assert!(tap.get("seq").and_then(Value::as_u64).unwrap_or(0) >= 71);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cloud_walk_stale_ref_refreshes_without_coord_fallback_and_skips_new_denylist_control() {
+    use crate::cloud::{with_cloud_engine_at, CloudConfig};
+    use crate::walk::{execute_walk, WalkRunConfig};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    #[derive(Clone, Copy, Debug)]
+    enum StaleWire {
+        PolledObject,
+        PolledArray,
+        Http409,
+    }
+
+    for wire in [
+        StaleWire::PolledObject,
+        StaleWire::PolledArray,
+        StaleWire::Http409,
+    ] {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum StaleScreen {
+            Initial,
+            MutatedWithDanger,
+            About,
+        }
+
+        let screen_state = Arc::new(Mutex::new(StaleScreen::Initial));
+        let screen_srv = Arc::clone(&screen_state);
+        let posts: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let posts_srv = Arc::clone(&posts);
+        let seq_counter = Arc::new(AtomicUsize::new(10));
+        let seq_srv = Arc::clone(&seq_counter);
+        let triggered_stale = Arc::new(AtomicBool::new(false));
+        let triggered_srv = Arc::clone(&triggered_stale);
+        let last_poll: Arc<Mutex<Value>> = Arc::new(Mutex::new(Value::Null));
+        let last_poll_srv = Arc::clone(&last_poll);
+
+        let render_screen = |screen: StaleScreen, seq: usize| -> Value {
+            match screen {
+                StaleScreen::Initial => json!({
+                    "type": "state",
+                    "ok": true,
+                    "seq": seq,
+                    "app": "com.android.settings",
+                    "screenWidth": 1080,
+                    "screenHeight": 2400,
+                    "elements": [
+                        { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "Settings", "id": "com.android.settings:id/title", "class": "android.widget.TextView" },
+                        { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Network", "id": "com.android.settings:id/net", "class": "android.widget.Button" },
+                        { "ref": "e2", "frame": [40, 420, 1000, 120], "text": "About", "id": "com.android.settings:id/about", "class": "android.widget.Button" }
+                    ]
+                }),
+                // UI shifted before tap landed: destructive "Delete account" occupies the exact
+                // same frame [40, 260, 1000, 120] and ref e1 where "Network" used to sit.
+                StaleScreen::MutatedWithDanger => json!({
+                    "type": "state",
+                    "ok": true,
+                    "seq": seq,
+                    "app": "com.android.settings",
+                    "screenWidth": 1080,
+                    "screenHeight": 2400,
+                    "elements": [
+                        { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "Settings", "id": "com.android.settings:id/title", "class": "android.widget.TextView" },
+                        { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Delete account", "id": "com.android.settings:id/delete_account", "class": "android.widget.Button" },
+                        { "ref": "e2", "frame": [40, 420, 1000, 120], "text": "About", "id": "com.android.settings:id/about", "class": "android.widget.Button" }
+                    ]
+                }),
+                StaleScreen::About => json!({
+                    "type": "state",
+                    "ok": true,
+                    "seq": seq,
+                    "app": "com.android.settings",
+                    "screenWidth": 1080,
+                    "screenHeight": 2400,
+                    "elements": [
+                        { "ref": "e0", "frame": [0, 80, 1080, 120], "text": "About", "id": "com.android.settings:id/title", "class": "android.widget.TextView" },
+                        { "ref": "e1", "frame": [40, 260, 1000, 120], "text": "Version 1.0", "id": "com.android.settings:id/version", "class": "android.widget.TextView" }
+                    ]
+                }),
+            }
+        };
+
+        let server = MockCloudServer::start(move |method, path, body| {
+            if method == "GET" && path == "/v1/devices" {
+                return (
+                    "200 OK",
+                    json!({
+                        "data": [
+                            { "id": "cloud-stale-dev", "name": "Cloud Pixel", "connected": true, "platform": "android" }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && (path == "/v1/interact" || path.starts_with("/v1/interact/")) {
+                posts_srv
+                    .lock()
+                    .unwrap()
+                    .push((path.to_string(), body.clone()));
+                let direct = &body["direct"];
+                let action_type = direct.get("type").and_then(Value::as_str).unwrap_or("");
+                let mut cur = screen_srv.lock().unwrap();
+                match action_type {
+                    "state" => {
+                        let seq = seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let snap = render_screen(*cur, seq);
+                        *last_poll_srv.lock().unwrap() = json!({
+                            "status": "completed",
+                            "success": true,
+                            "deviceId": "cloud-stale-dev",
+                            "output": snap.to_string(),
+                        });
+                    }
+                    "tap" => {
+                        assert!(
+                            direct.get("x").is_none() && direct.get("y").is_none(),
+                            "stale_ref must never trigger raw x/y fallback: {direct}"
+                        );
+                        let ref_id = direct
+                            .get("ref")
+                            .and_then(Value::as_str)
+                            .expect("tap must carry ref");
+                        let seq = direct
+                            .get("seq")
+                            .and_then(Value::as_u64)
+                            .expect("tap must carry seq");
+                        if *cur == StaleScreen::Initial && ref_id == "e1" {
+                            // UI changed before tap landed; refuse with stale_ref.
+                            *cur = StaleScreen::MutatedWithDanger;
+                            triggered_srv.store(true, Ordering::SeqCst);
+                            let fresh_seq = seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                            let fresh_screen = render_screen(*cur, fresh_seq);
+                            let stale_body = json!({
+                                "ok": false,
+                                "code": "stale_ref",
+                                "message": "stale_ref: phone screen changed between state and tap",
+                                "ref": ref_id,
+                                "expectedSeq": seq,
+                                "currentSeq": fresh_seq,
+                                "screen": fresh_screen,
+                            });
+                            match wire {
+                                StaleWire::Http409 => {
+                                    return ("409 Conflict", stale_body.to_string());
+                                }
+                                StaleWire::PolledObject => {
+                                    *last_poll_srv.lock().unwrap() = json!({
+                                        "status": "failed",
+                                        "success": false,
+                                        "deviceId": "cloud-stale-dev",
+                                        "error": "stale_ref: phone screen changed between state and tap",
+                                        "output": stale_body.to_string(),
+                                    });
+                                }
+                                StaleWire::PolledArray => {
+                                    *last_poll_srv.lock().unwrap() = json!({
+                                        "status": "failed",
+                                        "success": false,
+                                        "deviceId": "cloud-stale-dev",
+                                        "error": "stale_ref: phone screen changed between state and tap",
+                                        "output": json!([stale_body]).to_string(),
+                                    });
+                                }
+                            }
+                        } else if *cur == StaleScreen::MutatedWithDanger && ref_id == "e1" {
+                            panic!("newly appeared denylisted Delete account control was tapped");
+                        } else if *cur == StaleScreen::MutatedWithDanger && ref_id == "e2" {
+                            assert_eq!(seq, seq_srv.load(Ordering::SeqCst) as u64);
+                            *cur = StaleScreen::About;
+                            *last_poll_srv.lock().unwrap() = json!({
+                                "status": "completed",
+                                "success": true,
+                                "deviceId": "cloud-stale-dev",
+                                "output": json!({ "type": "tap", "ok": true }).to_string(),
+                            });
+                        } else {
+                            panic!("unexpected tap ref={ref_id} seq={seq} on screen");
+                        }
+                    }
+                    "back" => {
+                        if *cur == StaleScreen::About {
+                            *cur = StaleScreen::MutatedWithDanger;
+                        }
+                        *last_poll_srv.lock().unwrap() = json!({
+                            "status": "completed",
+                            "success": true,
+                            "deviceId": "cloud-stale-dev",
+                            "output": json!({ "type": "back", "ok": true }).to_string(),
+                        });
+                    }
+                    other => {
+                        *last_poll_srv.lock().unwrap() = json!({
+                            "status": "completed",
+                            "success": true,
+                            "deviceId": "cloud-stale-dev",
+                            "output": json!({ "type": other, "ok": true }).to_string(),
+                        });
+                    }
+                }
+                return (
+                    "200 OK",
+                    json!({ "id": "stale-task-1", "deviceId": "cloud-stale-dev" }).to_string(),
+                );
+            }
+            if method == "GET" && path.starts_with("/v1/interact/") {
+                return ("200 OK", last_poll_srv.lock().unwrap().to_string());
+            }
+            ("404 Not Found", json!({ "error": "not_found" }).to_string())
+        });
+
+        let dir = TempDir::new().expect("tempdir");
+        let sessions_dir = dir.path().join("sessions");
+        let leases_file = dir.path().join("leases.json");
+        let cfg = CloudConfig {
+            api_url: server.base_url(),
+            api_key: "test-stale-key".to_string(),
+        };
+        let global = GlobalOptions {
+            cloud: true,
+            device: Some("cloud-stale-dev".to_string()),
+            ..Default::default()
+        };
+        let walk_cfg = WalkRunConfig {
+            app: None,
+            max_steps: 5,
+            max_depth: 2,
+            out_path: None,
+            checkpoint_path: None,
+            resume_path: None,
+            sanitize: true,
+            dry_run: false,
+            settle_delay: std::time::Duration::ZERO,
+        };
+
+        let mut outcome_opt = None;
+        with_cloud_engine_at(
+            &cfg,
+            &global,
+            &sessions_dir,
+            &leases_file,
+            None,
+            |engine, _| {
+                outcome_opt = Some(execute_walk(engine, &walk_cfg)?);
+                Ok(CommandOutput::ok("ok", json!({})))
+            },
+        )
+        .expect("cloud walk must recover cleanly from stale_ref");
+
+        assert!(
+            triggered_stale.load(Ordering::SeqCst),
+            "stale_ref path must have been exercised (wire={wire:?})"
+        );
+        let outcome = outcome_opt.expect("outcome");
+        assert_eq!(
+            outcome.steps_this_run, 1,
+            "stale_ref tap must not increment walk steps; only safe About tap should succeed"
+        );
+        assert_eq!(outcome.map.edges.len(), 1);
+        assert_eq!(outcome.map.edges[0].action.value, "About");
+
+        let recorded = posts.lock().unwrap();
+        let tap_posts: Vec<&Value> = recorded
+            .iter()
+            .filter(|(_, b)| b["direct"]["type"] == "tap")
+            .map(|(_, b)| &b["direct"])
+            .collect();
+        assert!(
+            tap_posts.len() >= 2,
+            "expected refused e1 tap followed by safe e2 tap (wire={wire:?}): {tap_posts:?}"
+        );
+        assert_eq!(tap_posts[0]["ref"], json!("e1"));
+        assert_eq!(tap_posts[0]["seq"], json!(11));
+        assert_eq!(tap_posts[1]["ref"], json!("e2"));
+        assert_eq!(tap_posts[1]["seq"], json!(13));
+        assert!(
+            tap_posts.iter().skip(1).all(|t| t["ref"] == json!("e2")),
+            "after stale_ref refresh, walk must skip Delete account (e1) and only tap safe e2: {tap_posts:?}"
+        );
+        for tap in tap_posts {
+            assert!(tap.get("x").is_none() && tap.get("y").is_none());
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cloud_ios_walk_step_back_enforces_denylist_during_stale_recovery() {
+    use crate::cloud::{with_cloud_engine_at, CloudConfig};
+    use crate::walk::{execute_walk, WalkRunConfig};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum IosScreen {
+        Root,
+        Account,
+        AccountMutated,
+        AboutOnlyDangerBack,
+    }
+
+    let screen_state = Arc::new(Mutex::new(IosScreen::Root));
+    let screen_srv = Arc::clone(&screen_state);
+    let posts: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let posts_srv = Arc::clone(&posts);
+    let seq_counter = Arc::new(AtomicUsize::new(20));
+    let seq_srv = Arc::clone(&seq_counter);
+    let triggered_stale_back = Arc::new(AtomicBool::new(false));
+    let triggered_srv = Arc::clone(&triggered_stale_back);
+    let last_poll: Arc<Mutex<Value>> = Arc::new(Mutex::new(Value::Null));
+    let last_poll_srv = Arc::clone(&last_poll);
+
+    let render_screen = |screen: IosScreen, seq: usize| -> Value {
+        match screen {
+            IosScreen::Root => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "app": "com.example.iosapp",
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 44, 390, 44], "text": "Settings", "id": "com.app:id/title", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e1", "frame": [16, 120, 358, 44], "text": "Account", "id": "com.app:id/account", "class": "XCUIElementTypeButton" },
+                    { "ref": "e2", "frame": [16, 180, 358, 44], "text": "About", "id": "com.app:id/about", "class": "XCUIElementTypeButton" }
+                ]
+            }),
+            IosScreen::Account => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "app": "com.example.iosapp",
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 44, 390, 44], "text": "Account", "id": "com.app:id/account_title", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e1", "frame": [12, 44, 80, 44], "text": "Back", "id": "com.app:id/nav_back", "class": "XCUIElementTypeButton" }
+                ]
+            }),
+            IosScreen::AccountMutated => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "app": "com.example.iosapp",
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 44, 390, 44], "text": "Account", "id": "com.app:id/account_title", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e1", "frame": [12, 44, 80, 44], "text": "Back", "id": "com.app:id/btnDeleteAccount", "class": "XCUIElementTypeButton" },
+                    { "ref": "e2", "frame": [100, 44, 80, 44], "text": "Back", "desc": "Delete account", "id": "com.app:id/secondary_back", "class": "XCUIElementTypeButton" },
+                    { "ref": "e3", "frame": [200, 44, 80, 44], "text": "Back", "id": "com.app:id/nav_back_safe", "class": "XCUIElementTypeButton" }
+                ]
+            }),
+            IosScreen::AboutOnlyDangerBack => json!({
+                "type": "state",
+                "ok": true,
+                "seq": seq,
+                "app": "com.example.iosapp",
+                "screenWidth": 390,
+                "screenHeight": 844,
+                "elements": [
+                    { "ref": "e0", "frame": [0, 44, 390, 44], "text": "About", "id": "com.app:id/about_title", "class": "XCUIElementTypeStaticText" },
+                    { "ref": "e1", "frame": [12, 44, 80, 44], "text": "Back", "id": "com.app:id/btnDeleteAccount", "class": "XCUIElementTypeButton" }
+                ]
+            }),
+        }
+    };
+
+    let server = MockCloudServer::start(move |method, path, body| {
+        if method == "GET" && path == "/v1/devices" {
+            return (
+                "200 OK",
+                json!({
+                    "data": [
+                        { "id": "cloud-ios-back-dev", "name": "Cloud iPhone", "connected": true, "platform": "ios" }
+                    ]
+                })
+                .to_string(),
+            );
+        }
+        if method == "POST" && (path == "/v1/interact" || path.starts_with("/v1/interact/")) {
+            posts_srv
+                .lock()
+                .unwrap()
+                .push((path.to_string(), body.clone()));
+            let direct = &body["direct"];
+            let action_type = direct.get("type").and_then(Value::as_str).unwrap_or("");
+            let mut cur = screen_srv.lock().unwrap();
+            match action_type {
+                "state" => {
+                    let seq = seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let snap = render_screen(*cur, seq);
+                    *last_poll_srv.lock().unwrap() = json!({
+                        "status": "completed",
+                        "success": true,
+                        "deviceId": "cloud-ios-back-dev",
+                        "output": snap.to_string(),
+                    });
+                }
+                "tap" => {
+                    let ref_id = direct
+                        .get("ref")
+                        .and_then(Value::as_str)
+                        .expect("tap must carry ref");
+                    let seq = direct
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .expect("tap must carry seq");
+                    match (*cur, ref_id) {
+                        (IosScreen::Root, "e1") => {
+                            *cur = IosScreen::Account;
+                            *last_poll_srv.lock().unwrap() = json!({
+                                "status": "completed",
+                                "success": true,
+                                "deviceId": "cloud-ios-back-dev",
+                                "output": json!({ "type": "tap", "ok": true }).to_string(),
+                            });
+                        }
+                        (IosScreen::Root, "e2") => {
+                            *cur = IosScreen::AboutOnlyDangerBack;
+                            *last_poll_srv.lock().unwrap() = json!({
+                                "status": "completed",
+                                "success": true,
+                                "deviceId": "cloud-ios-back-dev",
+                                "output": json!({ "type": "tap", "ok": true }).to_string(),
+                            });
+                        }
+                        (IosScreen::Account, "e1") => {
+                            *cur = IosScreen::AccountMutated;
+                            triggered_srv.store(true, Ordering::SeqCst);
+                            let fresh_seq = seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                            let fresh_screen = render_screen(*cur, fresh_seq);
+                            let stale_body = json!({
+                                "ok": false,
+                                "code": "stale_ref",
+                                "message": "stale_ref: iOS screen mutated before back tap",
+                                "ref": ref_id,
+                                "expectedSeq": seq,
+                                "currentSeq": fresh_seq,
+                                "screen": fresh_screen,
+                            });
+                            return ("409 Conflict", stale_body.to_string());
+                        }
+                        (IosScreen::AccountMutated, "e1") => {
+                            panic!(
+                                "denylisted Back control (com.app:id/btnDeleteAccount) was tapped"
+                            );
+                        }
+                        (IosScreen::AccountMutated, "e2") => {
+                            panic!("denylisted Back control (desc Delete account) was tapped");
+                        }
+                        (IosScreen::AccountMutated, "e3") => {
+                            assert_eq!(seq, seq_srv.load(Ordering::SeqCst) as u64);
+                            *cur = IosScreen::Root;
+                            *last_poll_srv.lock().unwrap() = json!({
+                                "status": "completed",
+                                "success": true,
+                                "deviceId": "cloud-ios-back-dev",
+                                "output": json!({ "type": "tap", "ok": true }).to_string(),
+                            });
+                        }
+                        (IosScreen::AboutOnlyDangerBack, "e1") => {
+                            panic!("denylisted Back control on About screen was tapped");
+                        }
+                        (state, r) => {
+                            panic!("unexpected iOS tap ref={r} seq={seq} on {state:?}");
+                        }
+                    }
+                }
+                "openApp" => {
+                    *cur = IosScreen::Root;
+                    *last_poll_srv.lock().unwrap() = json!({
+                        "status": "completed",
+                        "success": true,
+                        "deviceId": "cloud-ios-back-dev",
+                        "output": json!({ "type": "openApp", "ok": true }).to_string(),
+                    });
+                }
+                other => {
+                    *last_poll_srv.lock().unwrap() = json!({
+                        "status": "completed",
+                        "success": true,
+                        "deviceId": "cloud-ios-back-dev",
+                        "output": json!({ "type": other, "ok": true }).to_string(),
+                    });
+                }
+            }
+            return (
+                "200 OK",
+                json!({ "id": "ios-back-task-1", "deviceId": "cloud-ios-back-dev" }).to_string(),
+            );
+        }
+        if method == "GET" && path.starts_with("/v1/interact/") {
+            return ("200 OK", last_poll_srv.lock().unwrap().to_string());
+        }
+        ("404 Not Found", json!({ "error": "not_found" }).to_string())
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let sessions_dir = dir.path().join("sessions");
+    let leases_file = dir.path().join("leases.json");
+    let cfg = CloudConfig {
+        api_url: server.base_url(),
+        api_key: "test-ios-back-key".to_string(),
+    };
+    let global = GlobalOptions {
+        cloud: true,
+        device: Some("cloud-ios-back-dev".to_string()),
+        ..Default::default()
+    };
+    let walk_cfg = WalkRunConfig {
+        app: None,
+        max_steps: 4,
+        max_depth: 2,
+        out_path: None,
+        checkpoint_path: None,
+        resume_path: None,
+        sanitize: true,
+        dry_run: false,
+        settle_delay: std::time::Duration::ZERO,
+    };
+
+    let mut outcome_opt = None;
+    with_cloud_engine_at(
+        &cfg,
+        &global,
+        &sessions_dir,
+        &leases_file,
+        None,
+        |engine, _| {
+            outcome_opt = Some(execute_walk(engine, &walk_cfg)?);
+            Ok(CommandOutput::ok("ok", json!({})))
+        },
+    )
+    .expect("cloud iOS walk must skip denylisted Back controls and recover cleanly");
+
+    assert!(
+        triggered_stale_back.load(Ordering::SeqCst),
+        "stale_ref path during iOS step_back_once must have been exercised"
+    );
+    let outcome = outcome_opt.expect("outcome");
+    assert!(
+        outcome
+            .map
+            .edges
+            .iter()
+            .any(|e| e.action.value == "Account")
+            && outcome.map.edges.iter().any(|e| e.action.value == "About"),
+        "walk must visit both Account and About after safe Back recovery: {:?}",
+        outcome.map.edges
+    );
+
+    let recorded = posts.lock().unwrap();
+    let tap_posts: Vec<&Value> = recorded
+        .iter()
+        .filter(|(_, b)| b["direct"]["type"] == "tap")
+        .map(|(_, b)| &b["direct"])
+        .collect();
+    assert!(
+        tap_posts.iter().any(|t| t["ref"] == json!("e3")),
+        "safe Back ref e3 must be tapped after stale_ref recovery: {tap_posts:?}"
+    );
+    let open_app_count = recorded
+        .iter()
+        .filter(|(_, b)| b["direct"]["type"] == "openApp")
+        .count();
+    assert!(
+        open_app_count >= 1,
+        "when only a denylisted Back control exists, iOS step_back_once must fall back to openApp"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mcp_locks_local_and_cloud_mode_across_all_tools_and_diagnostics() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let local_defaults = GlobalOptions::default();
+    let cloud_defaults = GlobalOptions {
+        cloud: true,
+        ..GlobalOptions::default()
+    };
+
+    let local_sample_calls = [
+        ("phone_devices", json!({ "cloud": true })),
+        ("phone_doctor", json!({ "cloud": true })),
+        ("phone_snapshot", json!({ "cloud": true })),
+        ("phone_read", json!({ "cloud": true })),
+        ("phone_tap", json!({ "x": 10, "y": 20, "cloud": true })),
+        ("phone_type", json!({ "text": "hello", "cloud": true })),
+        ("phone_swipe", json!({ "direction": "up", "cloud": true })),
+        (
+            "phone_scroll",
+            json!({ "direction": "down", "cloud": true }),
+        ),
+        ("phone_press", json!({ "key": "home", "cloud": true })),
+        ("phone_open", json!({ "target": "settings", "cloud": true })),
+        ("phone_screenshot", json!({ "cloud": true })),
+        ("phone_browser", json!({ "action": "ws", "cloud": true })),
+    ];
+    for (tool, args) in &local_sample_calls {
+        let err = parse_mcp_tool_call(tool, args, &local_defaults)
+            .expect_err(&format!("local MCP must reject cloud: true on {tool}"));
+        assert_eq!(
+            err.code, "mode_locked",
+            "unexpected code for {tool}: {err:?}"
+        );
+    }
+
+    let bad_bool = parse_mcp_tool_call(
+        "phone_devices",
+        &json!({ "cloud": "true" }),
+        &local_defaults,
+    )
+    .expect_err("non-boolean cloud must fail");
+    assert_eq!(bad_bool.code, "bad_request");
+
+    let (same_local, _) =
+        parse_mcp_tool_call("phone_devices", &json!({ "cloud": false }), &local_defaults)
+            .expect("matching cloud: false allowed as no-op in local mode");
+    assert!(!same_local.cloud);
+
+    let local_doctor_cloud = parse_mcp_tool_call(
+        "phone_doctor",
+        &json!({ "target": "cloud" }),
+        &local_defaults,
+    )
+    .expect_err("local MCP must reject phone_doctor target cloud");
+    assert_eq!(local_doctor_cloud.code, "mode_locked");
+
+    for target in ["all", "ios", "android", "macos"] {
+        let (g, cmd) = parse_mcp_tool_call(
+            "phone_doctor",
+            &json!({ "target": target }),
+            &local_defaults,
+        )
+        .unwrap_or_else(|err| panic!("local MCP should allow doctor target {target}: {err:?}"));
+        assert!(!g.cloud);
+        assert!(matches!(cmd, Command::Doctor(_)));
+    }
+
+    let cloud_false_err =
+        parse_mcp_tool_call("phone_devices", &json!({ "cloud": false }), &cloud_defaults)
+            .expect_err("cloud MCP must reject cloud: false");
+    assert_eq!(cloud_false_err.code, "mode_locked");
+
+    let (same_cloud, _) =
+        parse_mcp_tool_call("phone_devices", &json!({ "cloud": true }), &cloud_defaults)
+            .expect("matching cloud: true allowed as no-op in cloud mode");
+    assert!(same_cloud.cloud);
+
+    for target in ["ios", "iphone", "android", "macos", "desktop"] {
+        let err = parse_mcp_tool_call(
+            "phone_doctor",
+            &json!({ "target": target }),
+            &cloud_defaults,
+        )
+        .expect_err(&format!("cloud MCP must reject doctor target {target}"));
+        assert_eq!(err.code, "mode_locked");
+    }
+
+    for (target, expected) in [("cloud", DoctorTarget::Cloud), ("all", DoctorTarget::All)] {
+        let (g, cmd) = parse_mcp_tool_call(
+            "phone_doctor",
+            &json!({ "target": target }),
+            &cloud_defaults,
+        )
+        .unwrap_or_else(|err| panic!("cloud MCP should allow doctor target {target}: {err:?}"));
+        assert!(g.cloud);
+        assert_eq!(cmd, Command::Doctor(expected));
+    }
+
+    let calls = AtomicUsize::new(0);
+    let mock_exec = |_g: &GlobalOptions, _c: &Command| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(CommandOutput::ok("ok", json!({})))
+    };
+
+    let blocked_local_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"phone_doctor","arguments":{"target":"cloud"}}}"#;
+    let resp = handle_jsonrpc_line(blocked_local_req, &local_defaults, &mock_exec)
+        .expect("jsonrpc response");
+    assert_eq!(resp.pointer("/result/isError"), Some(&json!(true)));
+    assert_eq!(
+        resp.pointer("/result/structuredContent/code"),
+        Some(&json!("mode_locked"))
+    );
+
+    let blocked_cloud_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"phone_doctor","arguments":{"target":"android"}}}"#;
+    let resp2 = handle_jsonrpc_line(blocked_cloud_req, &cloud_defaults, &mock_exec)
+        .expect("jsonrpc response");
+    assert_eq!(resp2.pointer("/result/isError"), Some(&json!(true)));
+    assert_eq!(
+        resp2.pointer("/result/structuredContent/code"),
+        Some(&json!("mode_locked"))
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "mode_locked calls must never reach executor"
+    );
+}
+
+#[test]
+fn local_doctor_ignores_saved_lusor_login_and_api_key() {
+    let _env_guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let fake_home = tempfile::tempdir().expect("tempdir");
+    let lusor_dir = fake_home.path().join(".lusor");
+    std::fs::create_dir_all(&lusor_dir).expect("mkdir .lusor");
+    std::fs::write(
+        lusor_dir.join("config.json"),
+        r#"{"apiKey":"lusor_saved_login_token"}"#,
+    )
+    .expect("write saved login");
+
+    let _home = ScopedEnvVar::set("HOME", &fake_home.path().to_string_lossy());
+    let _api_key = ScopedEnvVar::set("LUSOR_API_KEY", "lusor_env_api_key");
+    // Invalid scheme fails immediately if any cloud code path calls resolve_cloud_api_url().
+    let _api_url = ScopedEnvVar::set("LUSOR_API_URL", "ftp://invalid.local");
+
+    assert_eq!(
+        crate::cloud::load_cloud_api_key().as_deref(),
+        Some("lusor_env_api_key")
+    );
+
+    let local_out = crate::doctor::run_doctor(&GlobalOptions::default(), DoctorTarget::Android)
+        .expect("local doctor android must succeed without consulting cloud");
+    assert_eq!(local_out.json["ready"]["cloud"], json!(false));
+    let checks = local_out.json["checks"].as_array().expect("checks array");
+    assert!(
+        !checks.iter().any(|c| {
+            c.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("cloud."))
+        }),
+        "local doctor must not run cloud checks: {checks:?}"
+    );
+
+    let cloud_global = GlobalOptions {
+        cloud: true,
+        ..GlobalOptions::default()
+    };
+    let cloud_err = crate::doctor::run_doctor(&cloud_global, DoctorTarget::All)
+        .expect_err("cloud doctor must hit LUSOR_API_URL validation");
+    assert_eq!(cloud_err.code, "bad_request");
+}
+
+#[test]
+fn mcp_screenshot_defaults_to_bytes_only_and_emits_image_block() {
+    use crate::backend::finalize_screenshot_output;
+    use crate::output::encode_base64;
+
+    let defaults = GlobalOptions::default();
+
+    let (_, cmd_default) =
+        parse_mcp_tool_call("phone_screenshot", &json!({}), &defaults).expect("default screenshot");
+    assert_eq!(
+        cmd_default,
+        Command::Screenshot {
+            path: None,
+            base64: true
+        }
+    );
+
+    let (_, cmd_b64) =
+        parse_mcp_tool_call("phone_screenshot", &json!({ "base64": true }), &defaults)
+            .expect("base64: true allowed");
+    assert_eq!(
+        cmd_b64,
+        Command::Screenshot {
+            path: None,
+            base64: true
+        }
+    );
+
+    for bad_args in [
+        json!({ "path": "shot.png" }),
+        json!({ "path": "/tmp/shot.png" }),
+        json!({ "path": "" }),
+        json!({ "base64": false }),
+    ] {
+        let err = parse_mcp_tool_call("phone_screenshot", &bad_args, &defaults)
+            .expect_err(&format!("expected bytes-only rejection for {bad_args}"));
+        assert_eq!(err.code, "screenshot_path_disabled");
+    }
+
+    let png = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    let expected_b64 = encode_base64(&png);
+
+    let png_clone = png.clone();
+    let exec = |_g: &GlobalOptions, cmd: &Command| match cmd {
+        Command::Screenshot { path, base64 } => {
+            assert!(path.is_none(), "bytes-only MCP must pass path=None");
+            assert!(*base64, "bytes-only MCP must pass base64=true");
+            finalize_screenshot_output(&png_clone, None, true)
+        }
+        other => panic!("unexpected command: {other:?}"),
+    };
+
+    let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{}}}"#;
+    let reply = handle_jsonrpc_line(req, &defaults, &exec).expect("reply");
+    assert_ne!(reply.pointer("/result/isError"), Some(&json!(true)));
+    assert_eq!(
+        reply.pointer("/result/structuredContent/base64"),
+        Some(&json!(expected_b64))
+    );
+    assert!(reply.pointer("/result/structuredContent/path").is_none());
+    let content = reply
+        .pointer("/result/content")
+        .and_then(Value::as_array)
+        .expect("content array");
+    assert_eq!(content.len(), 2, "expected text + image content blocks");
+    assert_eq!(content[1]["type"], json!("image"));
+    assert_eq!(content[1]["mimeType"], json!("image/png"));
+    assert_eq!(content[1]["data"], json!(expected_b64));
+
+    let forbidden_dir_req = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"screenshotDir":"/tmp"}}}"#;
+    let forbidden_reply = handle_jsonrpc_line(forbidden_dir_req, &defaults, &exec).expect("reply");
+    assert_eq!(forbidden_reply["error"]["code"], json!(-32602));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mcp_screenshot_dir_confines_paths_and_uses_exclusive_create() {
+    use crate::backend::finalize_screenshot_output;
+    use crate::mcp::{
+        handle_jsonrpc_line_with_screenshot_dir, resolve_mcp_screenshot_dir,
+        validate_mcp_screenshot_dir, MCP_SCREENSHOT_DIR_ENV,
+    };
+    use crate::output::encode_base64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root_tmp = tempfile::tempdir().expect("screenshot root");
+    let root = validate_mcp_screenshot_dir(root_tmp.path()).expect("canonical root");
+    let root_str = root.to_string_lossy().into_owned();
+
+    assert_eq!(
+        parse_args(&s(&["mcp", "--screenshot-dir", &root_str]))
+            .expect("stdio --screenshot-dir")
+            .command,
+        Command::Mcp(McpAction::Stdio {
+            screenshot_dir: Some(root_str.clone()),
+        })
+    );
+    assert_eq!(
+        parse_args(&s(&[
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--screenshot-dir",
+            &root_str
+        ]))
+        .expect("http --screenshot-dir")
+        .command,
+        Command::Mcp(McpAction::Http {
+            bind: "127.0.0.1:0".to_string(),
+            bearer_token_env: None,
+            screenshot_dir: Some(root_str.clone()),
+        })
+    );
+
+    let missing = root.join("does-not-exist");
+    assert_eq!(
+        validate_mcp_screenshot_dir(&missing)
+            .expect_err("missing dir must fail closed")
+            .code,
+        "invalid_screenshot_dir"
+    );
+    let regular_file = root.join("not-a-dir.txt");
+    std::fs::write(&regular_file, b"hello").expect("write file");
+    assert_eq!(
+        validate_mcp_screenshot_dir(&regular_file)
+            .expect_err("file as screenshot-dir must fail closed")
+            .code,
+        "invalid_screenshot_dir"
+    );
+    std::fs::remove_file(&regular_file).expect("cleanup");
+
+    {
+        let _env_guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = ScopedEnvVar::set(MCP_SCREENSHOT_DIR_ENV, &root_str);
+        assert_eq!(
+            resolve_mcp_screenshot_dir(None).expect("env resolution"),
+            Some(root.clone())
+        );
+    }
+
+    let png = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    let expected_b64 = encode_base64(&png);
+    let defaults = GlobalOptions::default();
+    let exec_calls = AtomicUsize::new(0);
+    let png_clone = png.clone();
+    let exec = |_g: &GlobalOptions, cmd: &Command| match cmd {
+        Command::Screenshot { path, base64 } => {
+            exec_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(path.is_none());
+            assert!(*base64);
+            finalize_screenshot_output(&png_clone, None, true)
+        }
+        other => panic!("unexpected command: {other:?}"),
+    };
+
+    let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"path":"shot.png"}}}"#;
+    let r1 = handle_jsonrpc_line_with_screenshot_dir(req1, &defaults, Some(&root), &exec)
+        .expect("reply 1");
+    assert_ne!(r1.pointer("/result/isError"), Some(&json!(true)));
+    let shot_path = root.join("shot.png");
+    assert_eq!(std::fs::read(&shot_path).expect("read shot"), png);
+    assert_eq!(
+        r1.pointer("/result/structuredContent/path"),
+        Some(&json!(shot_path.display().to_string()))
+    );
+    assert!(r1.pointer("/result/structuredContent/base64").is_none());
+    assert_eq!(
+        r1.pointer("/result/content")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&shot_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "exclusive screenshot file must be 0600");
+    }
+
+    let existing_path = root.join("existing.png");
+    std::fs::write(&existing_path, b"DO_NOT_OVERWRITE").expect("write existing");
+    let req_overwrite = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"path":"existing.png"}}}"#;
+    let r_ow =
+        handle_jsonrpc_line_with_screenshot_dir(req_overwrite, &defaults, Some(&root), &exec)
+            .expect("reply overwrite");
+    assert_eq!(r_ow.pointer("/result/isError"), Some(&json!(true)));
+    assert_eq!(
+        r_ow.pointer("/result/structuredContent/code"),
+        Some(&json!("already_exists"))
+    );
+    assert_eq!(
+        std::fs::read(&existing_path).expect("read existing"),
+        b"DO_NOT_OVERWRITE"
+    );
+
+    let req_nested = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"path":"nested/shot2.png","base64":true}}}"#;
+    let r_nested =
+        handle_jsonrpc_line_with_screenshot_dir(req_nested, &defaults, Some(&root), &exec)
+            .expect("reply nested");
+    assert_ne!(r_nested.pointer("/result/isError"), Some(&json!(true)));
+    assert_eq!(
+        std::fs::read(root.join("nested").join("shot2.png")).expect("read nested"),
+        png
+    );
+    assert_eq!(
+        r_nested.pointer("/result/content/1/type"),
+        Some(&json!("image"))
+    );
+    assert_eq!(
+        r_nested.pointer("/result/content/1/data"),
+        Some(&json!(expected_b64))
+    );
+
+    let req_auto = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"base64":false}}}"#;
+    let r_auto = handle_jsonrpc_line_with_screenshot_dir(req_auto, &defaults, Some(&root), &exec)
+        .expect("reply auto");
+    assert_ne!(r_auto.pointer("/result/isError"), Some(&json!(true)));
+    let auto_path_str = r_auto
+        .pointer("/result/structuredContent/path")
+        .and_then(Value::as_str)
+        .expect("auto path");
+    let auto_path = std::path::Path::new(auto_path_str);
+    assert!(auto_path.starts_with(&root));
+    assert_eq!(std::fs::read(auto_path).expect("read auto"), png);
+
+    let calls_before_bad = exec_calls.load(Ordering::SeqCst);
+    for bad in [
+        "../escape.png",
+        "sub/../../escape.png",
+        "/tmp/abs.png",
+        "C:drive.png",
+        ".",
+        "./shot.png",
+        "sub/.",
+        "sub/",
+        "sub//shot.png",
+        "bad\0name.png",
+    ] {
+        let req_bad = json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": { "name": "phone_screenshot", "arguments": { "path": bad } }
+        })
+        .to_string();
+        let r_bad =
+            handle_jsonrpc_line_with_screenshot_dir(&req_bad, &defaults, Some(&root), &exec)
+                .expect("bad path reply");
+        assert_eq!(
+            r_bad.pointer("/result/isError"),
+            Some(&json!(true)),
+            "expected rejection for path {bad:?}: {r_bad}"
+        );
+        assert_eq!(
+            r_bad.pointer("/result/structuredContent/code"),
+            Some(&json!("unsafe_path")),
+            "expected unsafe_path for {bad:?}: {r_bad}"
+        );
+    }
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        calls_before_bad,
+        "bad screenshot paths must be rejected before invoking executor"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside_tmp = tempfile::tempdir().expect("outside dir");
+        let outside_file = outside_tmp.path().join("outside.png");
+        std::fs::write(&outside_file, b"OUTSIDE_SENTINEL").expect("write outside");
+
+        let link_file = root.join("link.png");
+        symlink(&outside_file, &link_file).expect("symlink file");
+        let req_link = r#"{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"path":"link.png"}}}"#;
+        let r_link =
+            handle_jsonrpc_line_with_screenshot_dir(req_link, &defaults, Some(&root), &exec)
+                .expect("symlink leaf reply");
+        assert_eq!(r_link.pointer("/result/isError"), Some(&json!(true)));
+        assert_eq!(
+            r_link.pointer("/result/structuredContent/code"),
+            Some(&json!("unsafe_path"))
+        );
+        assert_eq!(
+            std::fs::read(&outside_file).expect("read outside"),
+            b"OUTSIDE_SENTINEL"
+        );
+
+        let link_dir = root.join("symdir");
+        symlink(outside_tmp.path(), &link_dir).expect("symlink dir");
+        let req_link_dir = r#"{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"path":"symdir/escape.png"}}}"#;
+        let r_link_dir =
+            handle_jsonrpc_line_with_screenshot_dir(req_link_dir, &defaults, Some(&root), &exec)
+                .expect("symlink dir reply");
+        assert_eq!(r_link_dir.pointer("/result/isError"), Some(&json!(true)));
+        assert_eq!(
+            r_link_dir.pointer("/result/structuredContent/code"),
+            Some(&json!("unsafe_path"))
+        );
+        assert!(!outside_tmp.path().join("escape.png").exists());
+    }
+}
+
+#[test]
+fn mcp_tools_list_reflects_local_cloud_mode_and_screenshot_dir() {
+    use crate::mcp::{
+        handle_jsonrpc_line_with_screenshot_dir, mcp_tool_definitions_for,
+        mcp_tool_definitions_with_options,
+    };
+
+    let local_defaults = GlobalOptions::default();
+    let cloud_defaults = GlobalOptions {
+        cloud: true,
+        ..GlobalOptions::default()
+    };
+
+    let local_tools = mcp_tool_definitions_for(&local_defaults);
+    assert_eq!(local_tools.len(), 16);
+    for tool in &local_tools {
+        assert!(
+            tool["inputSchema"]["properties"].get("cloud").is_none(),
+            "local tool {} must omit per-call cloud argument",
+            tool["name"]
+        );
+    }
+    let local_doctor = local_tools
+        .iter()
+        .find(|t| t["name"] == "phone_doctor")
+        .expect("local phone_doctor");
+    assert_eq!(
+        local_doctor["inputSchema"]["properties"]["target"]["enum"],
+        json!(["all", "ios", "android", "macos"])
+    );
+    let local_shot = local_tools
+        .iter()
+        .find(|t| t["name"] == "phone_screenshot")
+        .expect("local phone_screenshot");
+    assert!(local_shot["inputSchema"]["properties"]
+        .get("path")
+        .is_none());
+    assert!(local_shot["inputSchema"]["properties"]
+        .get("base64")
+        .is_none());
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let local_dir_tools = mcp_tool_definitions_with_options(&local_defaults, Some(tmp_dir.path()));
+    let dir_shot = local_dir_tools
+        .iter()
+        .find(|t| t["name"] == "phone_screenshot")
+        .expect("dir phone_screenshot");
+    assert!(dir_shot["inputSchema"]["properties"].get("path").is_some());
+    assert!(dir_shot["inputSchema"]["properties"]
+        .get("base64")
+        .is_some());
+
+    let cloud_tools = mcp_tool_definitions_for(&cloud_defaults);
+    assert_eq!(cloud_tools.len(), 16);
+    for tool in &cloud_tools {
+        assert!(
+            tool["inputSchema"]["properties"].get("cloud").is_none(),
+            "cloud tool {} must omit per-call cloud argument",
+            tool["name"]
+        );
+        assert!(
+            tool["inputSchema"]["properties"].get("ios_host").is_none(),
+            "cloud tool {} must omit local ios_host argument",
+            tool["name"]
+        );
+    }
+    let cloud_doctor = cloud_tools
+        .iter()
+        .find(|t| t["name"] == "phone_doctor")
+        .expect("cloud phone_doctor");
+    assert_eq!(
+        cloud_doctor["inputSchema"]["properties"]["target"]["enum"],
+        json!(["cloud", "all"])
+    );
+
+    let noop = |_g: &GlobalOptions, _c: &Command| Ok(CommandOutput::ok("ok", json!({})));
+    let list_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let cloud_list = handle_jsonrpc_line_with_screenshot_dir(
+        list_req,
+        &cloud_defaults,
+        Some(tmp_dir.path()),
+        &noop,
+    )
+    .expect("cloud tools/list");
+    let tools = cloud_list["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let shot = tools
+        .iter()
+        .find(|t| t["name"] == "phone_screenshot")
+        .expect("shot");
+    assert!(shot["inputSchema"]["properties"].get("path").is_some());
+    let doc = tools
+        .iter()
+        .find(|t| t["name"] == "phone_doctor")
+        .expect("doc");
+    assert_eq!(
+        doc["inputSchema"]["properties"]["target"]["enum"],
+        json!(["cloud", "all"])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mcp_screenshot_root_fd_confinement_survives_rename_symlink_swap_and_cleanup() {
+    use crate::backend::finalize_screenshot_output;
+    use crate::mcp::{
+        handle_jsonrpc_line_with_screenshot_root, open_exclusive_leaf_unix,
+        write_file_and_cleanup_on_error_at, write_mcp_screenshot_exclusive, McpScreenshotRoot,
+    };
+    use std::ffi::OsStr;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let base = tempfile::tempdir().expect("base tempdir");
+    let orig_dir = base.path().join("screenshots");
+    let moved_dir = base.path().join("screenshots-moved");
+    let outside_dir = base.path().join("outside");
+    std::fs::create_dir(&orig_dir).expect("create orig dir");
+    std::fs::create_dir(&outside_dir).expect("create outside dir");
+
+    let opened_root = McpScreenshotRoot::open(&orig_dir).expect("open startup root");
+
+    std::fs::rename(&orig_dir, &moved_dir).expect("rename original root");
+    symlink(&outside_dir, &orig_dir).expect("swap original root path with outside symlink");
+
+    let png = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    let defaults = GlobalOptions::default();
+    let exec_calls = AtomicUsize::new(0);
+    let png_clone = png.clone();
+    let exec = |_g: &GlobalOptions, cmd: &Command| match cmd {
+        Command::Screenshot { path, base64 } => {
+            exec_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(path.is_none());
+            assert!(*base64);
+            finalize_screenshot_output(&png_clone, None, true)
+        }
+        other => panic!("unexpected command: {other:?}"),
+    };
+
+    let req_nested = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"path":"nested/shot.png"}}}"#;
+    let r_nested =
+        handle_jsonrpc_line_with_screenshot_root(req_nested, &defaults, Some(&opened_root), &exec)
+            .expect("nested reply");
+    assert_ne!(r_nested.pointer("/result/isError"), Some(&json!(true)));
+    let moved_nested_file = moved_dir.join("nested").join("shot.png");
+    assert_eq!(std::fs::read(&moved_nested_file).expect("read moved"), png);
+    assert!(!outside_dir.join("nested").exists());
+    assert_eq!(
+        std::fs::metadata(moved_dir.join("nested"))
+            .expect("nested dir meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&moved_nested_file)
+            .expect("nested file meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let req_auto = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{"base64":false}}}"#;
+    let r_auto =
+        handle_jsonrpc_line_with_screenshot_root(req_auto, &defaults, Some(&opened_root), &exec)
+            .expect("auto reply");
+    assert_ne!(r_auto.pointer("/result/isError"), Some(&json!(true)));
+    let auto_name = std::path::Path::new(
+        r_auto
+            .pointer("/result/structuredContent/path")
+            .and_then(Value::as_str)
+            .expect("auto path"),
+    )
+    .file_name()
+    .expect("auto file name")
+    .to_os_string();
+    assert_eq!(
+        std::fs::read(moved_dir.join(&auto_name)).expect("read moved auto"),
+        png
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside_dir)
+            .expect("read outside")
+            .count(),
+        0,
+        "symlink-swapped path must receive zero writes"
+    );
+
+    let overwrite_err =
+        write_mcp_screenshot_exclusive(&opened_root, Some("nested/shot.png"), b"OVERWRITE")
+            .expect_err("existing file must be rejected");
+    assert_eq!(overwrite_err.code, "already_exists");
+    assert_eq!(std::fs::read(&moved_nested_file).expect("unchanged"), png);
+
+    let outside_target = outside_dir.join("outside-target.png");
+    std::fs::write(&outside_target, b"OUTSIDE_KEEP").expect("write outside target");
+    symlink(&outside_dir, moved_dir.join("sym_sub")).expect("symlink intermediate dir");
+    symlink(&outside_target, moved_dir.join("sym_leaf.png")).expect("symlink leaf");
+
+    let calls_before_symlinks = exec_calls.load(Ordering::SeqCst);
+    for sym_path in ["sym_sub/escape.png", "sym_leaf.png"] {
+        let direct_err = write_mcp_screenshot_exclusive(&opened_root, Some(sym_path), &png)
+            .expect_err("direct symlink write must fail");
+        assert_eq!(direct_err.code, "unsafe_path");
+
+        let req_sym = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "phone_screenshot", "arguments": { "path": sym_path } }
+        })
+        .to_string();
+        let r_sym = handle_jsonrpc_line_with_screenshot_root(
+            &req_sym,
+            &defaults,
+            Some(&opened_root),
+            &exec,
+        )
+        .expect("symlink reply");
+        assert_eq!(r_sym.pointer("/result/isError"), Some(&json!(true)));
+        assert_eq!(
+            r_sym.pointer("/result/structuredContent/code"),
+            Some(&json!("unsafe_path"))
+        );
+    }
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        calls_before_symlinks,
+        "symlink paths must fail preflight before executor runs"
+    );
+    assert!(!outside_dir.join("escape.png").exists());
+    assert_eq!(
+        std::fs::read(&outside_target).expect("outside target untouched"),
+        b"OUTSIDE_KEEP"
+    );
+
+    let outside_decoy = outside_dir.join("cleanup.png");
+    std::fs::write(&outside_decoy, b"DECOY_KEEP").expect("write outside decoy");
+    let leaf = OsStr::new("cleanup.png");
+    let display_path = orig_dir.join(leaf);
+    let file = open_exclusive_leaf_unix(opened_root.dir_fd(), leaf, &display_path)
+        .expect("create cleanup test leaf");
+    assert!(moved_dir.join(leaf).exists());
+
+    let cleanup_err =
+        write_file_and_cleanup_on_error_at(opened_root.dir_fd(), leaf, &display_path, file, |_| {
+            Err(std::io::Error::other("simulated write failure"))
+        })
+        .expect_err("simulated write failure must return error");
+    assert_eq!(cleanup_err.code, "io_error");
+    assert!(
+        !moved_dir.join(leaf).exists(),
+        "unlinkat must remove the newly created file inside the anchored directory"
+    );
+    assert_eq!(
+        std::fs::read(&outside_decoy).expect("outside decoy untouched"),
+        b"DECOY_KEEP"
+    );
 }

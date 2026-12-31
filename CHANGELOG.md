@@ -2,6 +2,52 @@
 
 Full release notes are on [GitHub Releases](https://github.com/lusor-ai/phone-cli/releases).
 
+## 0.7.5 (2026-12-31)
+
+### Changed
+
+- **Hermes Agent plugin guide and manifest.** Updated `integrations/hermes/README.md` and bumped `integrations/hermes/plugin.json` to `0.7.5`, dropping the unpinned skill install step, documenting pinned `v0.7.5` source builds and `&&`-chained hardcoded SHA-256 release verification, and clarifying MIT/`NOTICE` licensing, first-run local iOS 27+ DDI and Apple TSS network contacts, Direct ADB `~/.android/adbkey` creation, screenshot and accessibility model exposure, and operator-locked local versus cloud routing.
+
+### Fixed
+
+- **Operator-locked local and cloud MCP routing.** Locked `phone mcp` (local) and `phone mcp --cloud` across every MCP tool including `phone_doctor`, rejecting conflicting per-call `cloud` booleans and `phone_doctor` targets with `mode_locked`, updating mode-aware `tools/list` schemas, and ensuring saved logins (`LUSOR_API_KEY` or `~/.lusor/config.json`) never turn local use into cloud use.
+- **Bytes-only MCP screenshots and fd-anchored `--screenshot-dir` confinement.** Changed MCP `phone_screenshot` to return inline PNG image bytes only by default (rejecting `path` and `base64: false` with `screenshot_path_disabled`), and added opt-in operator `--screenshot-dir <dir>` (`PHONE_CLI_MCP_SCREENSHOT_DIR`) with Unix directory-descriptor traversal (`openat`/`mkdirat`/`unlinkat`), `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` exclusive file creation, and path-based exclusive confinement on non-Unix hosts.
+
+## 0.7.4 (2026-12-31)
+
+### Added
+
+- **Cloud map recording and autonomous walking (`phone --cloud map record` and `phone --cloud walk`).** Routed `phone map record` and `phone walk` over `/v1/interact` direct sessions with generational `{ ref, seq }` targeting, server-side `stale_ref` refresh, multilingual danger-control guardlists (including iOS `Back` controls), checkpoints, resume, dry-run, and strict `app-map.json` v1 validation.
+- **Canonical `chrome:v1` app-map fingerprinting and 17-screen Android YouTube app map.** Mirrored `chrome:v1` stable-chrome screen fingerprinting across `phone map record` and `phone walk` with cross-language golden vectors (`app_maps/fingerprint-vectors.json`), updated `app_maps/SCHEMA.md`, and upgraded `app_maps/android-youtube/app-map.json` to a 17-screen, 22-edge real-phone sanitized YouTube navigation map ([#45](https://github.com/lusor-ai/phone-cli/pull/45) by [@jaggureddy11](https://github.com/jaggureddy11)).
+- **Android sticky-overlay occlusion hints (`[occluded by eN]`).** Annotated obstructed Android snapshot elements in compact text, Markdown, and JSON (`occluded_by`) purely in memory with zero extra ADB calls or tap latency (Reported by [@jaggureddy11](https://github.com/jaggureddy11), fixes [#40](https://github.com/lusor-ai/phone-cli/issues/40)).
+- **`vphone-cli 3.6.0` compatibility.** Added `apps.list` `bundle_id` filter support with automatic `3.5.x` fallback.
+
+### Fixed
+
+- **Live View stale element selection across snapshot refreshes.** Cleared stale selected element refs when a snapshot refresh changes the target, guarded against late in-flight polls on `409 stale_ref`, required an active selection for targeted typing, preserved failed drafts, and added 8 browser regression tests ([#48](https://github.com/lusor-ai/phone-cli/pull/48) by [@farazkhaf](https://github.com/farazkhaf)).
+- **Rootless container and GitHub Codespaces tarball extraction.** Passed `--no-same-owner` before `-xzf` in `bin/phone.js` and `install.sh` so GNU `tar` and macOS `bsdtar` extract cleanly under mapped container user namespaces ([#47](https://github.com/lusor-ai/phone-cli/pull/47) by [@Sch476](https://github.com/Sch476)).
+- **Android Helper DEX physical display sizing.** Reported rotation-adjusted physical display dimensions via `DisplaySize` instead of focused root node bounds so Spinner dropdowns, popups, and tall scroll containers keep valid element frames (Reported by [@jaggureddy11](https://github.com/jaggureddy11), fixes [#39](https://github.com/lusor-ai/phone-cli/issues/39) and [#41](https://github.com/lusor-ai/phone-cli/issues/41)).
+- **Android media key dispatch via `cmd media_session dispatch`.** Routed `play_pause`, `media_play`, `media_pause`, `media_next`, `media_prev`, `rewind`, and `fast_forward` through `cmd media_session dispatch` across `adb`, Direct ADB, and `LocalAdbBackend` with automatic `input keyevent` fallback (Reported by [@jaggureddy11](https://github.com/jaggureddy11), fixes [#42](https://github.com/lusor-ai/phone-cli/issues/42)).
+- **Cold `type --res` recovery and unfocused-type warning accuracy.** Added a single fast retry only on transient empty, chrome-only, or IME-only `not_found` reads, preserved persisted session snapshots on failed selector lookups, suppressed false unfocused warnings on chrome/IME snapshots, and ignored transient Android system-bar chrome in continuity checks (Reported by [@jaggureddy11](https://github.com/jaggureddy11), fixes [#43](https://github.com/lusor-ai/phone-cli/issues/43)).
+- **Global install + warm `--daemon` guidance and `--wda-url` Lusor runner clarity.** Documented global install plus `phone daemon start` / `--daemon` over per-call `npx` for auto-hiding overlays ([#46](https://github.com/lusor-ai/phone-cli/pull/46) by [@jaggureddy11](https://github.com/jaggureddy11), fixes [#44](https://github.com/lusor-ai/phone-cli/issues/44)), and clarified across docs and HTTP 404 errors that `--wda-url` connects to Lusor's `apps/ios-wda` runner rather than stock Appium WebDriverAgent (Reported by [@Christopher4113](https://github.com/Christopher4113)).
+
+## 0.7.3 (2026-12-30)
+
+### Added
+
+- **Optional `--humanize` natural touch motion and `swipe_catch`.** Added MIT `--humanize` natural touch motion (`tap`, `type`, `swipe`, `scroll`, and `swipe-catch`) and guarded `swipe_catch` momentum braking across iOS and Android.
+- **Multilingual `phone walk` danger-control coverage.** Expanded `phone walk` denylist coverage with localized danger terms, force-stop protections, and resource-ID matching. ([#22](https://github.com/lusor-ai/phone-cli/pull/22) by [@SakifAzwad](https://github.com/SakifAzwad), fixes [#21](https://github.com/lusor-ai/phone-cli/issues/21))
+
+### Fixed
+
+- **Android `phone snapshot -i` button, row, and overlay label recovery.** Recovered labels for single-child wrapped controls ([#20](https://github.com/lusor-ai/phone-cli/pull/20) by [@r-scheele](https://github.com/r-scheele)), named Android buttons and list rows across Helper DEX and plain ADB ([#27](https://github.com/lusor-ai/phone-cli/pull/27) by [@SakifAzwad](https://github.com/SakifAzwad), fixes [#26](https://github.com/lusor-ai/phone-cli/issues/26)), and identical-bounds sibling overlay labels (Reported by [@tamatar-23](https://github.com/tamatar-23), fixes [#29](https://github.com/lusor-ai/phone-cli/issues/29)).
+- **Privacy redaction in `phone map sanitize` and `phone map validate`.** Added international and local phone number redaction ([#24](https://github.com/lusor-ai/phone-cli/pull/24) by [@SakifAzwad](https://github.com/SakifAzwad), fixes [#23](https://github.com/lusor-ai/phone-cli/issues/23)) and GitHub, GitLab, AWS, payment-provider, npm, and Hugging Face token redaction ([#25](https://github.com/lusor-ai/phone-cli/pull/25) by [@SakifAzwad](https://github.com/SakifAzwad)).
+- **Spotify URI links and `uiautomator dump` recovery.** Accepted `spotify:` URI links, explained `uiautomator dump` idle-state failures, and cleaned up stale `/sdcard/window_dump.xml` files on Direct ADB. ([#32](https://github.com/lusor-ai/phone-cli/pull/32) by [@FUNGI432](https://github.com/FUNGI432))
+- **Android text input safety and reliability.** Refused horizontal tab (`\t`) upfront on Android before tap, clear, or type while preserving Apple routes (Reported by [@juanjosezap](https://github.com/juanjosezap), fixes [#33](https://github.com/lusor-ai/phone-cli/issues/33)); hardened plain-ADB long ASCII typing with clipboard paste and paced 12-character chunks (Reported by [@Anas-Saifi](https://github.com/Anas-Saifi), fixes [#28](https://github.com/lusor-ai/phone-cli/issues/28)); added Direct ADB shell and Binder error checks, `%s` splitting, and SDK-aware clipboard paste with strict non-ASCII refusal (Reported by [@juanjosezap](https://github.com/juanjosezap), fixes [#34](https://github.com/lusor-ai/phone-cli/issues/34) and [#35](https://github.com/lusor-ai/phone-cli/issues/35)); and added Android Helper DEX per-request timeout scaling, 200 UTF-16 unit plain-text chunking, and bounded automatic helper restart (Reported by [@juanjosezap](https://github.com/juanjosezap), fixes [#36](https://github.com/lusor-ai/phone-cli/issues/36)).
+- **Direct Wireless ADB ephemeral TLS 1.3 certificates and Linux USB recovery.** Accepted Android `adbd`'s rotating ephemeral TLS 1.3 server certificates on paired Wireless Debugging hosts while preserving mandatory `STLS`, mutual `~/.android/adbkey` auth, fail-closed unconfigured upgrades, and explicit `PHONE_CLI_ADB_TLS_PIN_SHA256` pinning (Reported by [@natasha-tullos](https://github.com/natasha-tullos), fixes [#37](https://github.com/lusor-ai/phone-cli/issues/37)); and added Linux Direct ADB USB `clear_halt` retry plus non-intrusive `phone devices --json` passive readiness probing (Reported by [@tamatar-23](https://github.com/tamatar-23), fixes [#30](https://github.com/lusor-ai/phone-cli/issues/30)).
+- **`phone doctor android` Direct ADB key permissions check and `phone daemon status` exit code.** Surfaced owner-only `~/.android` (`0700`) and `~/.android/adbkey` (`0600`) permission warnings labeled for built-in Direct ADB and Wireless Debugging pairing even when system `adb` is installed (Reported by [@natasha-tullos](https://github.com/natasha-tullos), fixes [#38](https://github.com/lusor-ai/phone-cli/issues/38)); and returned exit code `1` from `phone daemon status` when stopped while preserving structured JSON `"ok": true, "running": false` (Reported by [@tamatar-23](https://github.com/tamatar-23), fixes [#31](https://github.com/lusor-ai/phone-cli/issues/31)).
+- **Inline README hero banner and Linux CI stability.** Restored the inline hero image in `README.md` and `README.ko.md` and serialized stub-ADB unit tests to eliminate Linux `ETXTBSY` flakes.
+
 ## 0.7.2 (2026-12-30)
 
 ### Added

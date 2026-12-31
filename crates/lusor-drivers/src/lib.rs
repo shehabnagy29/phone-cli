@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod adb;
+pub mod humanize;
 pub mod interact;
 pub mod uiautomator;
 pub mod wda;
@@ -12,13 +13,25 @@ pub use adb::{
     encode_adb_text_args, is_android_permission_prompt, parse_adb_devices,
     parse_android_form_factor_probe, parse_current_display_size, parse_foreground_activity,
     parse_foreground_package, parse_wm_size, resolve_android_app_alias, validate_activity_name,
-    validate_open_url, validate_package_name, validate_text, AdbClient, AdbConnection, AdbDevice,
-    AdbDeviceState, AdbError, AndroidDeviceProbe, AndroidDoctorReport, AndroidUiCapture, DeviceOs,
-    FormFactor, SwipeDirection, ANDROID_DISPLAY_SIZE_COMMAND, ANDROID_FOREGROUND_COMMAND,
-    ANDROID_PERMISSION_PROMPT_PACKAGES, MAX_TEXT_CHARS,
+    validate_android_text, validate_open_url, validate_package_name, validate_text, AdbClient,
+    AdbConnection, AdbDevice, AdbDeviceState, AdbError, AndroidDeviceProbe, AndroidDoctorReport,
+    AndroidUiCapture, DeviceOs, FormFactor, SwipeDirection, ANDROID_DISPLAY_SIZE_COMMAND,
+    ANDROID_FOREGROUND_COMMAND, ANDROID_PERMISSION_PROMPT_PACKAGES, MAX_TEXT_CHARS,
+};
+pub use humanize::{
+    build_android_motionevent_script, clamp_point_to_screen, ease_in_out_cosine,
+    humanize_env_enabled, parse_humanize_env_value, plan_host_swipe_catch, plan_humanized_swipe,
+    plan_humanized_tap, plan_humanized_type, resolve_humanize_flag, resolve_humanize_option,
+    HostSwipeCatchPlan, HumanizeRng, HumanizedSwipeOutcome, HumanizedSwipePlan, HumanizedTap,
+    HumanizedTapOutcome, SwipeCatchOpts, SwipeCatchOutcome, SwipeWaypoint, TypeStep,
+    HUMANIZE_ENV_VAR, MAX_DEX_HUMANIZED_TYPE_CHARS, MAX_TAP_HOLD_MS, MIN_TAP_HOLD_MS,
+    SWIPE_CATCH_DEFAULT_AFTER_MS, SWIPE_CATCH_DEFAULT_DURATION_MS, SWIPE_CATCH_DEFAULT_HOLD_MS,
+    SWIPE_CATCH_MAX_AFTER_MS, SWIPE_CATCH_MAX_DURATION_MS, SWIPE_CATCH_MAX_HOLD_MS,
+    SWIPE_CATCH_MIN_DISTANCE, SWIPE_CATCH_MIN_HOLD_MS,
 };
 pub use interact::{
-    is_picker_wheel, match_elements, parse_snapshot_ref, FillDispatch, Frame, InteractBackend,
+    host_swipe_catch_hazard, is_picker_wheel, match_elements, parse_snapshot_ref,
+    run_guarded_host_swipe_catch, FillDispatch, Frame, HumanizedTapDispatch, InteractBackend,
     InteractElement, InteractEngine, InteractError, ParsedSnapshotRef, Point, RawScreen,
     ResolvedTarget, Selector, SelectorKind, SnapshotScreen, StaleRefError, Target,
 };

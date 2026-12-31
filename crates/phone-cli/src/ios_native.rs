@@ -40,6 +40,8 @@ use crate::output::decode_base64;
 pub const IOS_HOST_ENV: &str = "PHONE_CLI_IOS_HOST";
 
 const DEFAULT_WDA_URL: &str = "http://127.0.0.1:8100";
+/// Minimum tap hold duration enforced by WDA (`/gestures/longPress`) and `lusor-ios-native` (`swipe.rs`).
+pub const IOS_MIN_TAP_HOLD_MS: u32 = 50;
 const WDA_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const WDA_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Screenshot routes tried in order on a `WebDriverAgent` base URL.
@@ -177,6 +179,27 @@ pub trait IosNativeBackend {
     /// Returns an error description on driver failure.
     fn tap(&mut self, device: Option<&str>, point: Point) -> Result<(), String>;
 
+    /// Taps a screen coordinate in points and holds contact for `hold_ms` milliseconds.
+    ///
+    /// Returns `Ok(Some(effective_hold_ms))` when a hold was applied (clamped to the driver's
+    /// minimum hold duration, e.g. `50 ms` on WDA and `lusor-ios-native`), or `Ok(None)` when
+    /// the driver fell back to a plain tap without honoring `hold_ms`. Defaults to a stationary
+    /// press-and-hold via [`Self::swipe`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description on driver failure.
+    fn tap_with_hold(
+        &mut self,
+        device: Option<&str>,
+        point: Point,
+        hold_ms: u32,
+    ) -> Result<Option<u32>, String> {
+        let effective_ms = hold_ms.max(IOS_MIN_TAP_HOLD_MS);
+        self.swipe(device, point, point, effective_ms)?;
+        Ok(Some(effective_ms))
+    }
+
     /// Types text into the focused field, optionally clearing existing contents first.
     ///
     /// # Errors
@@ -196,6 +219,46 @@ pub trait IosNativeBackend {
         end: Point,
         duration_ms: u32,
     ) -> Result<(), String>;
+
+    /// Dispatches a multi-point touch path when natively supported by the iOS driver.
+    ///
+    /// Returns `Ok(true)` when intermediate waypoints were dispatched continuously, or `Ok(false)`
+    /// when the transport only supports 2-point swipes and dispatched `first -> last`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description on driver failure.
+    fn swipe_waypoints(
+        &mut self,
+        device: Option<&str>,
+        waypoints: &[lusor_drivers::humanize::SwipeWaypoint],
+        fallback_duration_ms: u32,
+    ) -> Result<bool, String> {
+        let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) else {
+            return Ok(true);
+        };
+        self.swipe(device, first.point, last.point, fallback_duration_ms.max(1))?;
+        Ok(false)
+    }
+
+    /// Performs a guarded flick-catch gesture (`swipe_catch`) when natively supported by the iOS
+    /// driver (`lusor-ios-native` stop-before-lift hold or WDA `catch_after_ms`/`catch_hold_ms`).
+    ///
+    /// Returns `Ok(None)` when the backend has no native catch primitive so the caller runs the
+    /// host-side fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description on driver failure.
+    fn swipe_catch(
+        &mut self,
+        _device: Option<&str>,
+        _start: Point,
+        _end: Point,
+        _opts: lusor_drivers::humanize::SwipeCatchOpts,
+    ) -> Result<Option<lusor_drivers::humanize::SwipeCatchOutcome>, String> {
+        Ok(None)
+    }
 
     /// Presses a named key (`home`, `enter`, `backspace`, `tab`, `escape`, arrow keys,
     /// `volume-up`, `volume-down`, `power`).
@@ -1485,6 +1548,52 @@ impl InProcessIosNativeDriver {
             .map_err(|e| e.to_string())
     }
 
+    fn swipe_catch_on(
+        &mut self,
+        device: Option<&str>,
+        ios_host: Option<&RemoteIosHost>,
+        start: Point,
+        end: Point,
+        opts: lusor_drivers::humanize::SwipeCatchOpts,
+    ) -> Result<Option<lusor_drivers::humanize::SwipeCatchOutcome>, String> {
+        let norm = opts.clamped();
+        // `lusor-ios-native` stop-before-lift holds at `end` and cannot step back by `catch_back_px`.
+        if norm.catch_back_px > 0 {
+            return Ok(None);
+        }
+        let session = ensure_native_session(&self.rt, &mut self.session, device, ios_host)?;
+        let swipe_opts = SwipeOpts {
+            duration_ms: Some(f64::from(norm.duration_ms)),
+            hold_ms: None,
+            catch_after_ms: Some(f64::from(norm.catch_after_ms)),
+            catch_hold_ms: Some(f64::from(norm.catch_hold_ms)),
+        };
+        let hold = self
+            .rt
+            .block_on(session.swipe(
+                f64::from(start.x),
+                f64::from(start.y),
+                f64::from(end.x),
+                f64::from(end.y),
+                swipe_opts,
+            ))
+            .map_err(|e| e.to_string())?;
+        Ok(Some(lusor_drivers::humanize::SwipeCatchOutcome {
+            start,
+            end,
+            duration_ms: norm.duration_ms,
+            catch_after_ms: norm.catch_after_ms,
+            catch_hold_ms: norm.catch_hold_ms,
+            catch_back_px: 0,
+            lift_ms: hold.and_then(|h| h.lift_after_ms.map(u64::from)),
+            catch_gap_ms: Some(0),
+            late_ms: None,
+            catch_moved_px: Some(0.0),
+            skip_reason: None,
+            mode: "ios-native-hold".to_string(),
+        }))
+    }
+
     fn press_key_on(
         &mut self,
         device: Option<&str>,
@@ -1584,6 +1693,16 @@ impl IosNativeBackend for InProcessIosNativeDriver {
         duration_ms: u32,
     ) -> Result<(), String> {
         self.swipe_on(device, None, start, end, duration_ms)
+    }
+
+    fn swipe_catch(
+        &mut self,
+        device: Option<&str>,
+        start: Point,
+        end: Point,
+        opts: lusor_drivers::humanize::SwipeCatchOpts,
+    ) -> Result<Option<lusor_drivers::humanize::SwipeCatchOutcome>, String> {
+        self.swipe_catch_on(device, None, start, end, opts)
     }
 
     fn press_key(&mut self, device: Option<&str>, key: &str) -> Result<(), String> {
@@ -2214,6 +2333,32 @@ impl IosNativeBackend for NativeIosDriver {
         }
     }
 
+    fn tap_with_hold(
+        &mut self,
+        device: Option<&str>,
+        point: Point,
+        hold_ms: u32,
+    ) -> Result<Option<u32>, String> {
+        let effective_ms = hold_ms.max(IOS_MIN_TAP_HOLD_MS);
+        match self {
+            Self::InProcess { driver, ios_host } => {
+                driver.swipe_on(device, ios_host.as_ref(), point, point, effective_ms)?;
+                Ok(Some(effective_ms))
+            }
+            Self::SharedInProcess { driver, ios_host } => {
+                borrow_shared_driver(driver)?.swipe_on(
+                    device,
+                    ios_host.as_ref(),
+                    point,
+                    point,
+                    effective_ms,
+                )?;
+                Ok(Some(effective_ms))
+            }
+            Self::External(d) => d.tap_with_hold(device, point, hold_ms),
+        }
+    }
+
     fn type_text(&mut self, device: Option<&str>, text: &str, clear: bool) -> Result<(), String> {
         match self {
             Self::InProcess { driver, ios_host } => {
@@ -2245,6 +2390,23 @@ impl IosNativeBackend for NativeIosDriver {
                 duration_ms,
             ),
             Self::External(d) => d.swipe(device, start, end, duration_ms),
+        }
+    }
+
+    fn swipe_catch(
+        &mut self,
+        device: Option<&str>,
+        start: Point,
+        end: Point,
+        opts: lusor_drivers::humanize::SwipeCatchOpts,
+    ) -> Result<Option<lusor_drivers::humanize::SwipeCatchOutcome>, String> {
+        match self {
+            Self::InProcess { driver, ios_host } => {
+                driver.swipe_catch_on(device, ios_host.as_ref(), start, end, opts)
+            }
+            Self::SharedInProcess { driver, ios_host } => borrow_shared_driver(driver)?
+                .swipe_catch_on(device, ios_host.as_ref(), start, end, opts),
+            Self::External(d) => d.swipe_catch(device, start, end, opts),
         }
     }
 
@@ -2787,6 +2949,19 @@ impl IosNativeBackend for WdaIosAdapter {
             .map_err(|e| e.to_string())
     }
 
+    fn tap_with_hold(
+        &mut self,
+        _device: Option<&str>,
+        point: Point,
+        hold_ms: u32,
+    ) -> Result<Option<u32>, String> {
+        let effective_ms = hold_ms.max(IOS_MIN_TAP_HOLD_MS);
+        self.client
+            .long_press(point.x, point.y, effective_ms)
+            .map(|_| Some(effective_ms))
+            .map_err(|e| e.to_string())
+    }
+
     fn type_text(&mut self, _device: Option<&str>, text: &str, clear: bool) -> Result<(), String> {
         self.client
             .type_text(text, clear)
@@ -2805,6 +2980,46 @@ impl IosNativeBackend for WdaIosAdapter {
             .swipe(start.x, start.y, end.x, end.y, duration_ms)
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    fn swipe_catch(
+        &mut self,
+        _device: Option<&str>,
+        start: Point,
+        end: Point,
+        opts: lusor_drivers::humanize::SwipeCatchOpts,
+    ) -> Result<Option<lusor_drivers::humanize::SwipeCatchOutcome>, String> {
+        let norm = opts.clamped();
+        // WDA `/gestures/swipe` catches at the swipe end point and does not accept `catch_back_px`.
+        if norm.catch_back_px > 0 {
+            return Ok(None);
+        }
+        let resp = self
+            .client
+            .swipe_catch(start.x, start.y, end.x, end.y, norm)
+            .map_err(|e| e.to_string())?;
+        let skip_reason = resp
+            .get("catch_skipped")
+            .and_then(Value::as_str)
+            .or_else(|| resp.get("skip_reason").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let catch_gap_ms = resp.get("catch_gap_ms").and_then(Value::as_i64);
+        Ok(Some(lusor_drivers::humanize::SwipeCatchOutcome {
+            start,
+            end,
+            duration_ms: norm.duration_ms,
+            catch_after_ms: norm.catch_after_ms,
+            catch_hold_ms: norm.catch_hold_ms,
+            catch_back_px: 0,
+            lift_ms: resp.get("lift_ms").and_then(Value::as_u64),
+            catch_gap_ms,
+            late_ms: resp.get("late_ms").and_then(Value::as_u64),
+            catch_moved_px: resp.get("catch_moved_px").and_then(Value::as_f64),
+            skip_reason,
+            mode: "wda-catch".to_string(),
+        }))
     }
 
     fn press_key(&mut self, _device: Option<&str>, key: &str) -> Result<(), String> {

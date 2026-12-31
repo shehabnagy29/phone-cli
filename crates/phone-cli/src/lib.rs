@@ -33,10 +33,14 @@ pub mod usbmux_embedded;
 pub mod vision;
 pub mod vphone;
 pub mod walk;
+mod walk_android_labels;
+mod walk_terms;
 pub mod watch;
 pub mod wda;
 pub mod x86sim;
 
+#[cfg(test)]
+mod humanize_tests;
 #[cfg(test)]
 mod permission_guard_tests;
 #[cfg(test)]
@@ -68,10 +72,16 @@ pub fn run_with_args(args: &[String]) -> u8 {
         Err(err) => return emit_error(&err, json_hint),
     };
 
-    if matches!(parsed.command, Command::Mcp(McpAction::Stdio)) {
+    if let Command::Mcp(McpAction::Stdio { screenshot_dir }) = &parsed.command {
+        let resolved_dir = match mcp::resolve_mcp_screenshot_dir(screenshot_dir.as_deref()) {
+            Ok(dir) => dir,
+            Err(err) => {
+                return emit_error(&err, parsed.global.output_format() == OutputFormat::Json);
+            }
+        };
         let _usbmux_scope = (!parsed.global.cloud && parsed.global.ios_host.is_none())
             .then(|| EmbeddedUsbmuxScope::maybe_activate(parsed.global.embedded_usbmuxd));
-        return mcp::run_mcp_stdio(&parsed.global);
+        return mcp::run_mcp_stdio_with_screenshot_dir(&parsed.global, resolved_dir.as_deref());
     }
 
     let json_mode = parsed.global.output_format() == OutputFormat::Json;
@@ -331,6 +341,13 @@ pub fn dispatch_command(
                 backend::run_local_swipe(global, spec)
             }
         }
+        Command::SwipeCatch(spec) => {
+            if global.cloud {
+                cloud::run_cloud_swipe_catch(global, spec)
+            } else {
+                backend::run_local_swipe_catch(global, spec)
+            }
+        }
         Command::Scroll { direction, amount } => {
             if global.cloud {
                 cloud::run_cloud_scroll(global, *direction, *amount)
@@ -432,14 +449,20 @@ pub fn dispatch_command(
         Command::Daemon(action) => daemon::run_daemon_command(global, action),
         Command::NoThanks { direct } => no_thanks::run_no_thanks(global, *direct),
         Command::Mcp(action) => match action {
-            McpAction::Stdio => Err(CliError::bad_request(
+            McpAction::Stdio { .. } => Err(CliError::bad_request(
                 "bad_request",
                 "stdio mcp must be invoked from the CLI entry point",
             )),
             McpAction::Http {
                 bind,
                 bearer_token_env,
-            } => mcp::run_mcp_http(global, bind, bearer_token_env.as_deref()),
+                screenshot_dir,
+            } => mcp::run_mcp_http_with_screenshot_dir(
+                global,
+                bind,
+                bearer_token_env.as_deref(),
+                screenshot_dir.as_deref(),
+            ),
             McpAction::Add {
                 client,
                 http_url,

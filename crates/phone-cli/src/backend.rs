@@ -3,21 +3,30 @@
 //! Uses [`InteractEngine`] from `lusor-drivers` for generational `{ ref, seq }` snapshot refs,
 //! cross-turn continuity verification, and `StaleRefError` recovery.
 
+use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::adb::{
-    android_keycode_for_name, android_keycode_for_press_key, android_permission_prompt_type_error,
-    classify_apple_device, validate_open_url, validate_text, AdbClient, AdbConnection, AdbDevice,
+    android_keycode_for_name, android_keycode_for_press_key, android_media_session_dispatch_cmd,
+    android_permission_prompt_type_error, classify_apple_device, validate_android_text,
+    validate_open_url, validate_text, AdbClient, AdbConnection, AdbDevice, AdbDeviceState,
     AdbError, DeviceOs as DriverDeviceOs, FormFactor,
 };
-use lusor_drivers::interact::{
-    match_elements, FillDispatch, Frame, InteractBackend, InteractElement, InteractEngine,
-    InteractError, Point, RawScreen, Selector, SnapshotScreen, Target,
+use lusor_drivers::humanize::{
+    plan_host_swipe_catch, plan_humanized_swipe, plan_humanized_tap, plan_humanized_type,
+    HumanizeRng, HumanizedSwipeOutcome, HumanizedTapOutcome, SwipeCatchOpts, SwipeCatchOutcome,
+    SwipeWaypoint, MAX_DEX_HUMANIZED_TYPE_CHARS, SWIPE_CATCH_MAX_DURATION_MS,
 };
-use lusor_drivers::uiautomator::ScreenSize;
+use lusor_drivers::interact::{match_elements, InteractElement, Selector};
+use lusor_drivers::interact::{
+    is_android_ime_element, is_chrome_or_ime_only_screen, run_guarded_host_swipe_catch,
+    FillDispatch, Frame, InteractBackend, InteractEngine, InteractError, Point, RawScreen,
+    SnapshotScreen, Target,
+};
+use lusor_drivers::uiautomator::{parse_uiautomator_snapshot, ScreenSize};
 use lusor_drivers::wda::{format_rect, WdaStatus};
 use lusor_format::{app_id_for, Platform, PressKey};
 use lusor_ios_native::{same_udid, RemoteIosHost, RemotePairingStore};
@@ -27,11 +36,14 @@ use serde_json::{json, Value};
 use crate::android_dex::{AndroidDexClient, AndroidDexError, MAX_DEX_TYPE_CHARS};
 use crate::cli::{
     Direction, GlobalOptions, InstallSpec, LogcatSpec, LongPressSpec, LongTapSpec,
-    OutputFormat, SnapshotReadMode, SnapshotScreenshotSpec, SnapshotSomSpec, SwipeSpec,
-    TapSpec, TargetPlatform, TypeSpec, WaitSpec,
+    OutputFormat, SnapshotReadMode, SnapshotScreenshotSpec, SnapshotSomSpec, SwipeCatchSpec,
+    SwipeCatchTarget, SwipeSpec, TapSpec, TargetPlatform, TypeSpec, WaitSpec,
 };
 use crate::cloud;
-use crate::daemon::{BoxedWarmBackend, OpenedWarmTarget, WarmDeviceBackend};
+use crate::daemon::{
+    probe_daemon_status, resolve_daemon_socket_path, BoxedWarmBackend, OpenedWarmTarget,
+    WarmDeviceBackend,
+};
 use crate::device_aliases::{
     canonical_device_key, load_default_device_registry_best_effort,
     record_wifi_enabled_best_effort, resolve_device_query, update_default_device_registry,
@@ -40,8 +52,8 @@ use crate::device_aliases::{
 };
 use crate::direct_adb::{
     direct_adb_env_enabled, is_wireless_adb_target, list_usb_devices as list_direct_adb_usb,
-    pair_wireless as direct_adb_pair_wireless, probe_direct_adb_doctor, AdbKeyPair, DirectAdbError,
-    DirectAdbSession,
+    pair_wireless as direct_adb_pair_wireless, probe_direct_adb_doctor, probe_usb_readiness,
+    AdbKeyPair, DirectAdbError, DirectAdbSession, DirectUsbAdbDevice, DirectUsbReadiness,
 };
 use crate::ios_native::{
     find_executable_on_path, ios_device_from_remote_record, probe_wda_ready,
@@ -500,7 +512,8 @@ pub fn is_url_target(target: &str) -> bool {
             }
         });
         return valid_scheme
-            && (rest.starts_with("//") || matches!(scheme, "mailto" | "tel" | "sms" | "geo"));
+            && (rest.starts_with("//")
+                || matches!(scheme, "mailto" | "tel" | "sms" | "geo" | "spotify"));
     }
     false
 }
@@ -529,12 +542,18 @@ enum AdbTransportMode {
     },
 }
 
+const MAX_DEX_RESTARTS: u8 = 3;
+
 /// Android local backend wrapping `lusor_drivers::AdbClient` or serverless [`DirectAdbSession`]
 /// with optional resident `android-engine` DEX acceleration (`AndroidDexClient`).
 pub(crate) struct LocalAdbBackend {
     transport: AdbTransportMode,
     dex: Option<AndroidDexClient>,
     dex_attempted: bool,
+    dex_ever_connected: bool,
+    dex_restart_attempts: u8,
+    #[cfg(test)]
+    dex_connector: Option<Box<dyn FnMut() -> Result<AndroidDexClient, AndroidDexError> + Send>>,
 }
 
 impl LocalAdbBackend {
@@ -543,6 +562,10 @@ impl LocalAdbBackend {
             transport: AdbTransportMode::System(client),
             dex: None,
             dex_attempted: false,
+            dex_ever_connected: false,
+            dex_restart_attempts: 0,
+            #[cfg(test)]
+            dex_connector: None,
         }
     }
 
@@ -555,6 +578,10 @@ impl LocalAdbBackend {
                 },
                 dex: None,
                 dex_attempted: false,
+                dex_ever_connected: false,
+                dex_restart_attempts: 0,
+                #[cfg(test)]
+                dex_connector: None,
             }
         } else {
             Self::new(AdbClient::new(serial))
@@ -567,6 +594,24 @@ impl LocalAdbBackend {
             transport: AdbTransportMode::System(client),
             dex: Some(dex),
             dex_attempted: true,
+            dex_ever_connected: true,
+            dex_restart_attempts: 0,
+            dex_connector: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dex_connector<F>(client: AdbClient, connector: F) -> Self
+    where
+        F: FnMut() -> Result<AndroidDexClient, AndroidDexError> + Send + 'static,
+    {
+        Self {
+            transport: AdbTransportMode::System(client),
+            dex: None,
+            dex_attempted: false,
+            dex_ever_connected: false,
+            dex_restart_attempts: 0,
+            dex_connector: Some(Box::new(connector)),
         }
     }
 
@@ -579,6 +624,9 @@ impl LocalAdbBackend {
             },
             dex: None,
             dex_attempted: true,
+            dex_ever_connected: false,
+            dex_restart_attempts: 0,
+            dex_connector: None,
         }
     }
 
@@ -629,13 +677,30 @@ impl LocalAdbBackend {
             }
             self.dex = None;
         }
-        if self.dex_attempted {
+        if self.dex_ever_connected {
+            if self.dex_restart_attempts >= MAX_DEX_RESTARTS {
+                return None;
+            }
+            self.dex_restart_attempts += 1;
+        } else {
+            if self.dex_attempted {
+                return None;
+            }
+            self.dex_attempted = true;
+        }
+        #[cfg(test)]
+        if let Some(connector) = self.dex_connector.as_mut() {
+            if let Ok(client) = connector() {
+                self.dex_ever_connected = true;
+                self.dex = Some(client);
+                return self.dex.as_mut();
+            }
             return None;
         }
-        self.dex_attempted = true;
         let serial = self.serial()?.to_string();
         let prefer_direct = self.is_direct_adb();
         if let Ok(client) = AndroidDexClient::connect_auto_with_direct_adb(&serial, prefer_direct) {
+            self.dex_ever_connected = true;
             self.dex = Some(client);
             return self.dex.as_mut();
         }
@@ -645,6 +710,9 @@ impl LocalAdbBackend {
     fn drop_dex_on_transport_err(&mut self, err: &AndroidDexError) -> bool {
         if err.is_transport_broken() {
             self.dex = None;
+            if matches!(err, AndroidDexError::NotStaged) {
+                self.dex_restart_attempts = MAX_DEX_RESTARTS;
+            }
             return true;
         }
         false
@@ -771,9 +839,14 @@ impl InteractBackend for LocalAdbBackend {
     fn read_screen(&mut self) -> Result<RawScreen, String> {
         if let Some(dex) = self.ensure_dex() {
             match dex.snapshot() {
-                Ok(res) => return Ok(res.screen),
-                Err(_) => {
-                    self.dex = None;
+                Ok(mut res) => {
+                    if res.screen.size.is_none() {
+                        res.screen.size = self.wm_size();
+                    }
+                    return Ok(res.screen);
+                }
+                Err(err) => {
+                    let _ = self.drop_dex_on_transport_err(&err);
                 }
             }
         }
@@ -786,18 +859,8 @@ impl InteractBackend for LocalAdbBackend {
         let AdbTransportMode::System(client) = &self.transport else {
             return Err("missing Android client".to_string());
         };
-        let capture = client.capture_ui().map_err(|e| e.to_string())?;
-        let elements = capture
-            .nodes
-            .iter()
-            .map(InteractElement::from_structured_node)
-            .collect();
-        Ok(RawScreen {
-            size: capture.screen,
-            app: capture.package_name,
-            elements,
-            formatted: Some(capture.formatted.elements),
-        })
+        let xml = client.dump_ui_xml().map_err(|e| e.to_string())?;
+        Ok(parse_uiautomator_snapshot(&xml, client.wm_size().ok()))
     }
 
     fn current_screen_size(&mut self) -> Option<ScreenSize> {
@@ -840,8 +903,72 @@ impl InteractBackend for LocalAdbBackend {
         client.tap(point.x, point.y).map_err(|e| e.to_string())
     }
 
+    fn tap_humanized(
+        &mut self,
+        point: Point,
+        frame: Option<Frame>,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedTapOutcome, String> {
+        let mut rng = HumanizeRng::from_entropy();
+        let plan = plan_humanized_tap(point, frame, screen, &mut rng);
+        if point.x >= 0 && point.y >= 0 {
+            if let Some(dex) = self.ensure_dex() {
+                if dex.supports_humanize() {
+                    match dex.tap_humanized(point.x, point.y) {
+                        Ok(_) => {
+                            return Ok(HumanizedTapOutcome {
+                                point,
+                                hold_ms: None,
+                                hold_applied: true,
+                            });
+                        }
+                        Err(err) => self.handle_dex_mutation_err("tap", &err)?,
+                    }
+                } else {
+                    match dex.tap(plan.point.x, plan.point.y) {
+                        Ok(_) => {
+                            return Ok(HumanizedTapOutcome {
+                                point: plan.point,
+                                hold_ms: Some(plan.hold_ms),
+                                hold_applied: false,
+                            });
+                        }
+                        Err(err) => self.handle_dex_mutation_err("tap", &err)?,
+                    }
+                }
+            }
+        }
+        if self.is_direct_adb() {
+            self.ensure_direct_session()?
+                .swipe(
+                    plan.point.x,
+                    plan.point.y,
+                    plan.point.x,
+                    plan.point.y,
+                    plan.hold_ms,
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(HumanizedTapOutcome {
+                point: plan.point,
+                hold_ms: Some(plan.hold_ms),
+                hold_applied: true,
+            });
+        }
+        let AdbTransportMode::System(client) = &self.transport else {
+            return Err("missing Android client".to_string());
+        };
+        client
+            .long_press(plan.point.x, plan.point.y, plan.hold_ms)
+            .map_err(|e| e.to_string())?;
+        Ok(HumanizedTapOutcome {
+            point: plan.point,
+            hold_ms: Some(plan.hold_ms),
+            hold_applied: true,
+        })
+    }
+
     fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String> {
-        validate_text(text).map_err(|e| e.to_string())?;
+        validate_android_text(text).map_err(|e| e.to_string())?;
         if text.encode_utf16().count() <= MAX_DEX_TYPE_CHARS {
             if let Some(dex) = self.ensure_dex() {
                 match dex.type_text(text, clear) {
@@ -876,6 +1003,41 @@ impl InteractBackend for LocalAdbBackend {
         client.text(text).map_err(|e| e.to_string())
     }
 
+    fn type_text_humanized(&mut self, text: &str, clear: bool) -> Result<(), String> {
+        validate_android_text(text).map_err(|e| e.to_string())?;
+        if text.encode_utf16().count() <= MAX_DEX_HUMANIZED_TYPE_CHARS {
+            if let Some(dex) = self.ensure_dex() {
+                if dex.supports_humanize() {
+                    match dex.type_text_with_options(text, clear, true, false) {
+                        Ok(_) => return Ok(()),
+                        Err(err) => {
+                            let zero_injected = matches!(
+                                &err,
+                                AndroidDexError::Remote {
+                                    details: Some(d), ..
+                                } if d.get("injected").and_then(Value::as_u64) == Some(0)
+                            );
+                            if !(zero_injected || matches!(err, AndroidDexError::InvalidInput(_))) {
+                                self.handle_dex_mutation_err("type", &err)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut rng = HumanizeRng::from_entropy();
+        let steps = plan_humanized_type(text, &mut rng);
+        for (idx, step) in steps.iter().enumerate() {
+            if step.delay_before_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(
+                    step.delay_before_ms,
+                )));
+            }
+            self.type_text(&step.chunk, clear && idx == 0)?;
+        }
+        Ok(())
+    }
+
     fn set_value(&mut self, _frame: Frame, _value: &str) -> Result<(), String> {
         Err("set_value is not supported on Android".to_string())
     }
@@ -903,6 +1065,164 @@ impl InteractBackend for LocalAdbBackend {
             .map_err(|e| e.to_string())
     }
 
+    fn swipe_waypoints(
+        &mut self,
+        waypoints: &[SwipeWaypoint],
+        fallback_duration_ms: u32,
+    ) -> Result<bool, String> {
+        if self.is_direct_adb() {
+            return self
+                .ensure_direct_session()?
+                .swipe_waypoints(waypoints, fallback_duration_ms)
+                .map_err(|e| e.to_string());
+        }
+        let AdbTransportMode::System(client) = &self.transport else {
+            return Err("missing Android client".to_string());
+        };
+        client
+            .swipe_waypoints(waypoints, fallback_duration_ms)
+            .map_err(|e| e.to_string())
+    }
+
+    fn swipe_humanized(
+        &mut self,
+        start: Point,
+        end: Point,
+        duration_ms: u32,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedSwipeOutcome, String> {
+        if start.x >= 0 && start.y >= 0 && end.x >= 0 && end.y >= 0 {
+            if let Some(dex) = self.ensure_dex() {
+                if dex.supports_humanize() {
+                    match dex.swipe_humanized(start.x, start.y, end.x, end.y, duration_ms) {
+                        Ok(_) => {
+                            return Ok(HumanizedSwipeOutcome {
+                                start,
+                                end,
+                                duration_ms,
+                                waypoints: 0,
+                                curved: true,
+                                limitation: None,
+                            });
+                        }
+                        Err(err) => self.handle_dex_mutation_err("swipe", &err)?,
+                    }
+                } else {
+                    let mut rng = HumanizeRng::from_entropy();
+                    let plan = plan_humanized_swipe(start, end, duration_ms, screen, &mut rng);
+                    match dex.swipe(
+                        plan.start.x,
+                        plan.start.y,
+                        plan.end.x,
+                        plan.end.y,
+                        plan.duration_ms,
+                    ) {
+                        Ok(_) => {
+                            return Ok(HumanizedSwipeOutcome {
+                                start: plan.start,
+                                end: plan.end,
+                                duration_ms: plan.duration_ms,
+                                waypoints: plan.waypoints.len(),
+                                curved: false,
+                                limitation: Some(
+                                    "android helper dex does not advertise curved swipe support; dispatched jittered 2-point swipe"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                        Err(err) => self.handle_dex_mutation_err("swipe", &err)?,
+                    }
+                }
+            }
+        }
+        let resolved_screen = screen.or_else(|| self.current_screen_size());
+        let mut rng = HumanizeRng::from_entropy();
+        let plan = plan_humanized_swipe(start, end, duration_ms, resolved_screen, &mut rng);
+        let curved = self.swipe_waypoints(&plan.waypoints, plan.duration_ms)?;
+        let limitation = (!curved && plan.waypoints.len() > 2).then(|| {
+            "android device fell back to straight 2-point input swipe (input motionevent unsupported)"
+                .to_string()
+        });
+        Ok(HumanizedSwipeOutcome {
+            start: plan.start,
+            end: plan.end,
+            duration_ms: plan.duration_ms,
+            waypoints: plan.waypoints.len(),
+            curved,
+            limitation,
+        })
+    }
+
+    fn swipe_catch(
+        &mut self,
+        start: Point,
+        end: Point,
+        opts: SwipeCatchOpts,
+        screen: Option<ScreenSize>,
+        humanize: bool,
+    ) -> Result<SwipeCatchOutcome, String> {
+        let norm = opts.clamped();
+        let (eff_start, eff_end, eff_dur, waypoints) = if humanize {
+            let resolved_screen = screen.or_else(|| self.current_screen_size());
+            let mut rng = HumanizeRng::from_entropy();
+            let h = plan_humanized_swipe(start, end, norm.duration_ms, resolved_screen, &mut rng);
+            (
+                h.start,
+                h.end,
+                h.duration_ms.clamp(1, SWIPE_CATCH_MAX_DURATION_MS),
+                Some(h.waypoints),
+            )
+        } else {
+            (start, end, norm.duration_ms, None)
+        };
+        let eff_opts = SwipeCatchOpts {
+            duration_ms: eff_dur,
+            ..norm
+        };
+        if eff_start.x >= 0 && eff_start.y >= 0 && eff_end.x >= 0 && eff_end.y >= 0 {
+            if let Some(dex) = self.ensure_dex() {
+                if dex.supports_swipe_catch() {
+                    match dex.swipe_catch(eff_start.x, eff_start.y, eff_end.x, eff_end.y, eff_opts)
+                    {
+                        Ok(res) => {
+                            return Ok(SwipeCatchOutcome {
+                                start: eff_start,
+                                end: eff_end,
+                                duration_ms: eff_opts.duration_ms,
+                                catch_after_ms: eff_opts.catch_after_ms,
+                                catch_hold_ms: eff_opts.catch_hold_ms,
+                                catch_back_px: eff_opts.catch_back_px,
+                                lift_ms: res.lift_ms,
+                                catch_gap_ms: res.catch_gap_ms,
+                                late_ms: res.late_ms,
+                                catch_moved_px: res.catch_moved_px,
+                                skip_reason: res.skip_reason,
+                                mode: "android-dex".to_string(),
+                            });
+                        }
+                        Err(err) => self.handle_dex_mutation_err("swipe_catch", &err)?,
+                    }
+                }
+            }
+        }
+        let resolved_screen = screen.or_else(|| self.current_screen_size());
+        let plan = plan_host_swipe_catch(eff_start, eff_end, eff_opts, resolved_screen)?;
+        if let Some(wps) = waypoints.as_deref() {
+            let _ = self.swipe_waypoints(wps, plan.duration_ms)?;
+        } else {
+            self.swipe(plan.start, plan.end, plan.duration_ms)?;
+        }
+        let flick_done = std::time::Instant::now();
+        let read_res = self.read_screen();
+        run_guarded_host_swipe_catch(
+            plan,
+            eff_opts.catch_back_px,
+            flick_done,
+            read_res,
+            |catch_pt, hold_ms| self.swipe(catch_pt, catch_pt, hold_ms),
+        )
+    }
+
     fn key(&mut self, key: Option<&str>, key_code: Option<u32>) -> Result<(), String> {
         let code = if let Some(kc) = key_code {
             kc
@@ -911,7 +1231,7 @@ impl InteractBackend for LocalAdbBackend {
         } else {
             return Err("key requires a key name or keyCode".to_string());
         };
-        if code <= 1000 {
+        if code <= 1000 && android_media_session_dispatch_cmd(code).is_none() {
             if let Some(dex) = self.ensure_dex() {
                 match dex.press_key_code(code) {
                     Ok(_) => return Ok(()),
@@ -1044,6 +1364,16 @@ pub(crate) struct LocalIosBackend {
 }
 
 impl LocalIosBackend {
+    #[cfg(test)]
+    pub(crate) fn from_inner(inner: Box<dyn IosNativeBackend>) -> Self {
+        Self {
+            device: Some("mock-ios".to_string()),
+            driver_name: "mock",
+            inner,
+            wda_client: None,
+        }
+    }
+
     fn screenshot(&mut self) -> Result<Vec<u8>, CliError> {
         self.inner
             .screenshot(self.device.as_deref())
@@ -1062,6 +1392,31 @@ impl InteractBackend for LocalIosBackend {
 
     fn tap(&mut self, point: Point) -> Result<(), String> {
         self.inner.tap(self.device.as_deref(), point)
+    }
+
+    fn tap_with_hold(&mut self, point: Point, hold_ms: u32) -> Result<bool, String> {
+        Ok(self
+            .inner
+            .tap_with_hold(self.device.as_deref(), point, hold_ms)?
+            .is_some())
+    }
+
+    fn tap_humanized(
+        &mut self,
+        point: Point,
+        frame: Option<Frame>,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedTapOutcome, String> {
+        let mut rng = HumanizeRng::from_entropy();
+        let plan = plan_humanized_tap(point, frame, screen, &mut rng);
+        let applied_hold_ms =
+            self.inner
+                .tap_with_hold(self.device.as_deref(), plan.point, plan.hold_ms)?;
+        Ok(HumanizedTapOutcome {
+            point: plan.point,
+            hold_ms: applied_hold_ms.or(Some(plan.hold_ms)),
+            hold_applied: applied_hold_ms.is_some(),
+        })
     }
 
     fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String> {
@@ -1083,6 +1438,101 @@ impl InteractBackend for LocalIosBackend {
     fn swipe(&mut self, start: Point, end: Point, duration_ms: u32) -> Result<(), String> {
         self.inner
             .swipe(self.device.as_deref(), start, end, duration_ms)
+    }
+
+    fn swipe_waypoints(
+        &mut self,
+        waypoints: &[SwipeWaypoint],
+        fallback_duration_ms: u32,
+    ) -> Result<bool, String> {
+        self.inner
+            .swipe_waypoints(self.device.as_deref(), waypoints, fallback_duration_ms)
+    }
+
+    fn swipe_humanized(
+        &mut self,
+        start: Point,
+        end: Point,
+        duration_ms: u32,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedSwipeOutcome, String> {
+        let mut rng = HumanizeRng::from_entropy();
+        let plan = plan_humanized_swipe(start, end, duration_ms, screen, &mut rng);
+        let curved = self.inner.swipe_waypoints(
+            self.device.as_deref(),
+            &plan.waypoints,
+            plan.duration_ms,
+        )?;
+        let limitation = (!curved && plan.waypoints.len() > 2).then(|| {
+            "iOS transport supports 2-point swipes only; dispatched jittered endpoints and duration without intermediate curved waypoints"
+                .to_string()
+        });
+        Ok(HumanizedSwipeOutcome {
+            start: plan.start,
+            end: plan.end,
+            duration_ms: plan.duration_ms,
+            waypoints: plan.waypoints.len(),
+            curved,
+            limitation,
+        })
+    }
+
+    fn swipe_catch(
+        &mut self,
+        start: Point,
+        end: Point,
+        opts: SwipeCatchOpts,
+        screen: Option<ScreenSize>,
+        humanize: bool,
+    ) -> Result<SwipeCatchOutcome, String> {
+        let norm = opts.clamped();
+        let (eff_start, eff_end, eff_dur, waypoints) = if humanize {
+            let mut rng = HumanizeRng::from_entropy();
+            let h = plan_humanized_swipe(start, end, norm.duration_ms, screen, &mut rng);
+            (
+                h.start,
+                h.end,
+                h.duration_ms.clamp(1, SWIPE_CATCH_MAX_DURATION_MS),
+                Some(h.waypoints),
+            )
+        } else {
+            (start, end, norm.duration_ms, None)
+        };
+        let eff_opts = SwipeCatchOpts {
+            duration_ms: eff_dur,
+            ..norm
+        };
+        let plan = plan_host_swipe_catch(eff_start, eff_end, eff_opts, screen)?;
+        if let Some(outcome) =
+            self.inner
+                .swipe_catch(self.device.as_deref(), plan.start, plan.end, eff_opts)?
+        {
+            return Ok(outcome);
+        }
+        if let Some(wps) = waypoints.as_deref() {
+            let _ = self
+                .inner
+                .swipe_waypoints(self.device.as_deref(), wps, plan.duration_ms)?;
+        } else {
+            self.inner.swipe(
+                self.device.as_deref(),
+                plan.start,
+                plan.end,
+                plan.duration_ms,
+            )?;
+        }
+        let flick_done = std::time::Instant::now();
+        let read_res = self.read_screen();
+        run_guarded_host_swipe_catch(
+            plan,
+            eff_opts.catch_back_px,
+            flick_done,
+            read_res,
+            |catch_pt, hold_ms| {
+                self.inner
+                    .swipe(self.device.as_deref(), catch_pt, catch_pt, hold_ms)
+            },
+        )
     }
 
     fn key(&mut self, key: Option<&str>, key_code: Option<u32>) -> Result<(), String> {
@@ -1635,16 +2085,82 @@ fn prefer_direct_adb_mode(global_direct_adb: bool) -> bool {
     global_direct_adb || direct_adb_env_enabled()
 }
 
+fn active_daemon_android_serials(daemon_sock: Option<&str>) -> HashSet<String> {
+    let Ok(sock_path) = resolve_daemon_socket_path(daemon_sock) else {
+        return HashSet::new();
+    };
+    let Some(status) = probe_daemon_status(&sock_path) else {
+        return HashSet::new();
+    };
+    if !status.running {
+        return HashSet::new();
+    }
+    status
+        .active_sessions
+        .into_iter()
+        .filter(|session| session.platform == "android")
+        .map(|session| session.device)
+        .collect()
+}
+
+pub(crate) fn direct_usb_devices_with_readiness<F>(
+    usb_devices: Vec<DirectUsbAdbDevice>,
+    daemon_serials: &HashSet<String>,
+    detailed: bool,
+    mut probe: F,
+) -> Vec<AdbDevice>
+where
+    F: FnMut(&str) -> DirectUsbReadiness,
+{
+    usb_devices
+        .into_iter()
+        .map(|dev| {
+            if daemon_serials.contains(&dev.serial) {
+                return dev.to_adb_device_with_state(AdbDeviceState::Device, None);
+            }
+            if detailed {
+                let readiness = probe(&dev.serial);
+                return dev.to_adb_device_with_state(readiness.state, readiness.banner.as_ref());
+            }
+            dev.to_adb_device()
+        })
+        .collect()
+}
+
+fn direct_usb_to_adb_devices(
+    usb_devices: Vec<DirectUsbAdbDevice>,
+    detailed: bool,
+    daemon_sock: Option<&str>,
+) -> Vec<AdbDevice> {
+    if usb_devices.is_empty() {
+        return Vec::new();
+    }
+    let daemon_serials = if detailed {
+        active_daemon_android_serials(daemon_sock)
+    } else {
+        HashSet::new()
+    };
+    let key = if detailed {
+        AdbKeyPair::load_existing_default()
+    } else {
+        None
+    };
+    direct_usb_devices_with_readiness(usb_devices, &daemon_serials, detailed, |serial| {
+        probe_usb_readiness(serial, key.as_ref())
+    })
+}
+
 fn list_android_devices_with_fallback(
     prefer_direct: bool,
     detailed: bool,
+    daemon_sock: Option<&str>,
 ) -> Result<(Vec<AdbDevice>, bool), AdbError> {
     if prefer_direct {
-        let devs = list_direct_adb_usb()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| d.to_adb_device())
-            .collect();
+        let devs = direct_usb_to_adb_devices(
+            list_direct_adb_usb().unwrap_or_default(),
+            detailed,
+            daemon_sock,
+        );
         return Ok((devs, true));
     }
     let adb_res = if detailed {
@@ -1655,17 +2171,17 @@ fn list_android_devices_with_fallback(
     match adb_res {
         Ok(list) => Ok((list, false)),
         Err(AdbError::NotFound) => {
-            let devs = list_direct_adb_usb()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|d| d.to_adb_device())
-                .collect();
+            let devs = direct_usb_to_adb_devices(
+                list_direct_adb_usb().unwrap_or_default(),
+                detailed,
+                daemon_sock,
+            );
             Ok((devs, true))
         }
         Err(err) => {
             if let Ok(direct_usb) = list_direct_adb_usb() {
                 if !direct_usb.is_empty() {
-                    let devs = direct_usb.into_iter().map(|d| d.to_adb_device()).collect();
+                    let devs = direct_usb_to_adb_devices(direct_usb, detailed, daemon_sock);
                     return Ok((devs, true));
                 }
             }
@@ -1696,6 +2212,7 @@ fn discover_local_devices(
         explicit_x86sim_sock,
         detailed_ios,
         direct_adb_env_enabled(),
+        None,
     )
 }
 
@@ -1711,6 +2228,7 @@ fn discover_local_devices_with_transport(
     explicit_x86sim_sock: Option<&str>,
     detailed_ios: bool,
     prefer_direct_adb: bool,
+    daemon_sock: Option<&str>,
 ) -> Result<Vec<UnifiedDevice>, CliError> {
     let explicit_vphone =
         resolve_explicit_vphone_endpoint(explicit_vphone_sock, explicit_vphone_url)
@@ -1771,7 +2289,7 @@ fn discover_local_devices_with_transport(
         && explicit_x86sim.is_none()
     {
         if let Ok((adb_list, used_direct)) =
-            list_android_devices_with_fallback(prefer_direct_adb, detailed_ios)
+            list_android_devices_with_fallback(prefer_direct_adb, detailed_ios, daemon_sock)
         {
             devices.extend(adb_list.into_iter().map(|dev| {
                 let mut u = UnifiedDevice::from_adb(dev);
@@ -1977,6 +2495,7 @@ pub fn run_local_devices(global: &GlobalOptions) -> Result<CommandOutput, CliErr
         global.x86sim_sock.as_deref(),
         true,
         prefer_direct,
+        global.daemon_sock.as_deref(),
     )?;
     let text = match global.output_format() {
         OutputFormat::Markdown => format_devices_markdown(&devices),
@@ -2085,8 +2604,9 @@ pub fn run_devices_rename(
         let cfg = cloud::resolve_cloud_config()?;
         cloud::fetch_cloud_devices(&cfg)?
     } else {
-        discover_local_devices(
+        discover_local_devices_with_transport(
             global.platform,
+            None,
             global.wda_url.as_deref(),
             global.vphone_sock.as_deref(),
             global.vphone_url.as_deref(),
@@ -2094,6 +2614,8 @@ pub fn run_devices_rename(
             global.x86sim_url.as_deref(),
             global.x86sim_sock.as_deref(),
             true,
+            prefer_direct_adb_mode(global.direct_adb),
+            global.daemon_sock.as_deref(),
         )?
     };
     let resolvable: Vec<ResolvableDevice> =
@@ -3208,7 +3730,7 @@ fn resolve_android_target(
             });
         }
     }
-    let (devices, used_direct) = list_android_devices_with_fallback(prefer_direct_adb, false)
+    let (devices, used_direct) = list_android_devices_with_fallback(prefer_direct_adb, false, None)
         .map_err(|err| match err {
             AdbError::NotFound => CliError::runtime(
                 "adb_not_found",
@@ -3648,7 +4170,8 @@ fn resolve_auto_target(
 ) -> Result<ResolvedLocalTarget, CliError> {
     let registry = load_default_device_registry_best_effort();
     let (adb_list, used_direct_adb) =
-        list_android_devices_with_fallback(prefer_direct_adb, false).unwrap_or((Vec::new(), false));
+        list_android_devices_with_fallback(prefer_direct_adb, false, global.daemon_sock.as_deref())
+            .unwrap_or((Vec::new(), false));
     let vphones = discover_vphone_devices();
     let x86sims = discover_x86sim_devices();
     let mut native_driver = NativeIosDriver::discover().ok();
@@ -3758,7 +4281,19 @@ fn resolve_auto_target(
         }
 
         // Slow path: resolve by real display name across Android + enriched iOS + vphones + x86sim + simulators.
-        let detailed = discover_local_devices(None, None, None, None, None, None, None, true)?;
+        let detailed = discover_local_devices_with_transport(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            prefer_direct_adb,
+            global.daemon_sock.as_deref(),
+        )?;
         let resolvable: Vec<ResolvableDevice> =
             detailed.iter().map(UnifiedDevice::to_resolvable).collect();
         match resolve_device_query(query, &resolvable, &registry)? {
@@ -3812,7 +4347,19 @@ fn resolve_auto_target(
     }
 
     // Multiple local devices (or single non-ready device): enrich and run smart default selection.
-    let detailed = discover_local_devices(None, None, None, None, None, None, None, true)?;
+    let detailed = discover_local_devices_with_transport(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        prefer_direct_adb,
+        global.daemon_sock.as_deref(),
+    )?;
     let selected = select_default_local_device(&detailed)?;
     target_from_selected_unified(
         global,
@@ -4024,14 +4571,33 @@ where
 
     let result = f(&mut engine, &mut session);
 
+    if sync_session_after_turn(&mut session, &mut engine, &result) {
+        save_session(&sessions_dir, &session)?;
+    }
+
+    result
+}
+
+pub(crate) fn sync_session_after_turn<B: InteractBackend>(
+    session: &mut PersistedSession,
+    engine: &mut InteractEngine<B>,
+    result: &Result<CommandOutput, CliError>,
+) -> bool {
+    // INVARIANT: failed read-only/selector lookups that returned no fresh screen must not
+    // overwrite the caller's last persisted snapshot with an unseen transient read.
+    let should_persist = match result {
+        Ok(_) => true,
+        Err(err) => err.screen.is_some() || engine.active_snapshot().is_none(),
+    };
+    if !should_persist {
+        return false;
+    }
     session.seq = engine.seq();
     if let Some(size) = engine.active_snapshot().and_then(|s| s.size) {
         session.screen_size = Some(size);
     }
     session.snapshot = engine.take_active_snapshot();
-    save_session(&sessions_dir, &session)?;
-
-    result
+    true
 }
 
 pub(crate) struct LocalEngineBackend {
@@ -4136,6 +4702,21 @@ impl InteractBackend for LocalEngineBackend {
         self.inner.tap(point)
     }
 
+    fn tap_with_hold(&mut self, point: Point, hold_ms: u32) -> Result<bool, String> {
+        self.check_active_lease()?;
+        self.inner.tap_with_hold(point, hold_ms)
+    }
+
+    fn tap_humanized(
+        &mut self,
+        point: Point,
+        frame: Option<Frame>,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedTapOutcome, String> {
+        self.check_active_lease()?;
+        self.inner.tap_humanized(point, frame, screen)
+    }
+
     fn check_untargeted_type(&mut self) -> Result<(), String> {
         self.check_active_lease()?;
         self.inner.check_untargeted_type()
@@ -4146,6 +4727,11 @@ impl InteractBackend for LocalEngineBackend {
         self.inner.type_text(text, clear)
     }
 
+    fn type_text_humanized(&mut self, text: &str, clear: bool) -> Result<(), String> {
+        self.check_active_lease()?;
+        self.inner.type_text_humanized(text, clear)
+    }
+
     fn set_value(&mut self, frame: Frame, value: &str) -> Result<(), String> {
         self.check_active_lease()?;
         self.inner.set_value(frame, value)
@@ -4154,6 +4740,38 @@ impl InteractBackend for LocalEngineBackend {
     fn swipe(&mut self, start: Point, end: Point, duration_ms: u32) -> Result<(), String> {
         self.check_active_lease()?;
         self.inner.swipe(start, end, duration_ms)
+    }
+
+    fn swipe_waypoints(
+        &mut self,
+        waypoints: &[SwipeWaypoint],
+        fallback_duration_ms: u32,
+    ) -> Result<bool, String> {
+        self.check_active_lease()?;
+        self.inner.swipe_waypoints(waypoints, fallback_duration_ms)
+    }
+
+    fn swipe_humanized(
+        &mut self,
+        start: Point,
+        end: Point,
+        duration_ms: u32,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedSwipeOutcome, String> {
+        self.check_active_lease()?;
+        self.inner.swipe_humanized(start, end, duration_ms, screen)
+    }
+
+    fn swipe_catch(
+        &mut self,
+        start: Point,
+        end: Point,
+        opts: SwipeCatchOpts,
+        screen: Option<ScreenSize>,
+        humanize: bool,
+    ) -> Result<SwipeCatchOutcome, String> {
+        self.check_active_lease()?;
+        self.inner.swipe_catch(start, end, opts, screen, humanize)
     }
 
     fn key(&mut self, key: Option<&str>, key_code: Option<u32>) -> Result<(), String> {
@@ -4417,6 +5035,31 @@ impl InteractBackend for BoxedLocalBackend {
         }
     }
 
+    fn tap_with_hold(&mut self, point: Point, hold_ms: u32) -> Result<bool, String> {
+        match self {
+            Self::Android(b) => b.tap_with_hold(point, hold_ms),
+            Self::Ios(b) => b.tap_with_hold(point, hold_ms),
+            Self::Vphone(b) => b.tap_with_hold(point, hold_ms),
+            Self::X86sim(b) => b.tap_with_hold(point, hold_ms),
+            Self::MacOs(b) => b.tap_with_hold(point, hold_ms),
+        }
+    }
+
+    fn tap_humanized(
+        &mut self,
+        point: Point,
+        frame: Option<Frame>,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedTapOutcome, String> {
+        match self {
+            Self::Android(b) => b.tap_humanized(point, frame, screen),
+            Self::Ios(b) => b.tap_humanized(point, frame, screen),
+            Self::Vphone(b) => b.tap_humanized(point, frame, screen),
+            Self::X86sim(b) => b.tap_humanized(point, frame, screen),
+            Self::MacOs(b) => b.tap_humanized(point, frame, screen),
+        }
+    }
+
     fn check_untargeted_type(&mut self) -> Result<(), String> {
         match self {
             Self::Android(b) => b.check_untargeted_type(),
@@ -4437,6 +5080,16 @@ impl InteractBackend for BoxedLocalBackend {
         }
     }
 
+    fn type_text_humanized(&mut self, text: &str, clear: bool) -> Result<(), String> {
+        match self {
+            Self::Android(b) => b.type_text_humanized(text, clear),
+            Self::Ios(b) => b.type_text_humanized(text, clear),
+            Self::Vphone(b) => b.type_text_humanized(text, clear),
+            Self::X86sim(b) => b.type_text_humanized(text, clear),
+            Self::MacOs(b) => b.type_text_humanized(text, clear),
+        }
+    }
+
     fn set_value(&mut self, frame: Frame, value: &str) -> Result<(), String> {
         match self {
             Self::Android(b) => b.set_value(frame, value),
@@ -4454,6 +5107,53 @@ impl InteractBackend for BoxedLocalBackend {
             Self::Vphone(b) => b.swipe(start, end, duration_ms),
             Self::X86sim(b) => b.swipe(start, end, duration_ms),
             Self::MacOs(b) => b.swipe(start, end, duration_ms),
+        }
+    }
+
+    fn swipe_waypoints(
+        &mut self,
+        waypoints: &[SwipeWaypoint],
+        fallback_duration_ms: u32,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Android(b) => b.swipe_waypoints(waypoints, fallback_duration_ms),
+            Self::Ios(b) => b.swipe_waypoints(waypoints, fallback_duration_ms),
+            Self::Vphone(b) => b.swipe_waypoints(waypoints, fallback_duration_ms),
+            Self::X86sim(b) => b.swipe_waypoints(waypoints, fallback_duration_ms),
+            Self::MacOs(b) => b.swipe_waypoints(waypoints, fallback_duration_ms),
+        }
+    }
+
+    fn swipe_humanized(
+        &mut self,
+        start: Point,
+        end: Point,
+        duration_ms: u32,
+        screen: Option<ScreenSize>,
+    ) -> Result<HumanizedSwipeOutcome, String> {
+        match self {
+            Self::Android(b) => b.swipe_humanized(start, end, duration_ms, screen),
+            Self::Ios(b) => b.swipe_humanized(start, end, duration_ms, screen),
+            Self::Vphone(b) => b.swipe_humanized(start, end, duration_ms, screen),
+            Self::X86sim(b) => b.swipe_humanized(start, end, duration_ms, screen),
+            Self::MacOs(b) => b.swipe_humanized(start, end, duration_ms, screen),
+        }
+    }
+
+    fn swipe_catch(
+        &mut self,
+        start: Point,
+        end: Point,
+        opts: SwipeCatchOpts,
+        screen: Option<ScreenSize>,
+        humanize: bool,
+    ) -> Result<SwipeCatchOutcome, String> {
+        match self {
+            Self::Android(b) => b.swipe_catch(start, end, opts, screen, humanize),
+            Self::Ios(b) => b.swipe_catch(start, end, opts, screen, humanize),
+            Self::Vphone(b) => b.swipe_catch(start, end, opts, screen, humanize),
+            Self::X86sim(b) => b.swipe_catch(start, end, opts, screen, humanize),
+            Self::MacOs(b) => b.swipe_catch(start, end, opts, screen, humanize),
         }
     }
 
@@ -4795,23 +5495,52 @@ pub fn execute_engine_tap<B: InteractBackend>(
     engine: &mut InteractEngine<B>,
     spec: &TapSpec,
 ) -> Result<CommandOutput, CliError> {
-    let resolved = engine.tap(&spec.target).map_err(map_interact_error)?;
+    execute_engine_tap_with_humanize(engine, spec, false)
+}
+
+/// Runs `tap` on an [`InteractEngine`] with optional natural touch motion (`humanize`).
+///
+/// # Errors
+///
+/// Returns [`CliError`] on stale ref, missing target, ambiguous match, or driver error.
+pub fn execute_engine_tap_with_humanize<B: InteractBackend>(
+    engine: &mut InteractEngine<B>,
+    spec: &TapSpec,
+    humanize: bool,
+) -> Result<CommandOutput, CliError> {
+    let (resolved, hold_info) = if humanize {
+        let dispatch = engine
+            .tap_humanized(&spec.target)
+            .map_err(map_interact_error)?;
+        (
+            dispatch.resolved,
+            Some((dispatch.hold_ms, dispatch.hold_applied)),
+        )
+    } else {
+        let resolved = engine.tap(&spec.target).map_err(map_interact_error)?;
+        (resolved, None)
+    };
     let label = match &spec.target {
         Target::Ref { r#ref, .. } => resolved.r#ref.clone().unwrap_or_else(|| r#ref.clone()),
         Target::Coords(p) => format!("({}, {})", p.x, p.y),
         Target::Selector(sel) => format!("{} \"{}\"", sel.kind.as_str(), sel.value),
     };
     let text = format!("ok: tapped {label}");
-    Ok(CommandOutput::ok(
-        text,
-        json!({
-            "action": "tap",
-            "x": resolved.point.x,
-            "y": resolved.point.y,
-            "ref": resolved.r#ref,
-            "label": resolved.semantic_label,
-        }),
-    ))
+    let mut payload = json!({
+        "action": "tap",
+        "x": resolved.point.x,
+        "y": resolved.point.y,
+        "ref": resolved.r#ref,
+        "label": resolved.semantic_label,
+    });
+    if let Some((hold_ms, hold_applied)) = hold_info {
+        payload["humanize"] = json!(true);
+        if let Some(ms) = hold_ms {
+            payload["holdMs"] = json!(ms);
+        }
+        payload["holdApplied"] = json!(hold_applied);
+    }
+    Ok(CommandOutput::ok(text, payload))
 }
 
 /// Runs `long-tap` on an [`InteractEngine`], resolving generational refs/selectors and
@@ -4858,7 +5587,20 @@ pub fn execute_engine_type<B: InteractBackend>(
     engine: &mut InteractEngine<B>,
     spec: &TypeSpec,
 ) -> Result<CommandOutput, CliError> {
-    let (out, _) = execute_engine_type_with_point(engine, spec)?;
+    execute_engine_type_with_humanize(engine, spec, false)
+}
+
+/// Runs `type` on an [`InteractEngine`] with optional natural typing cadence (`humanize`).
+///
+/// # Errors
+///
+/// Returns [`CliError`] on stale ref, invalid text, or driver failure.
+pub fn execute_engine_type_with_humanize<B: InteractBackend>(
+    engine: &mut InteractEngine<B>,
+    spec: &TypeSpec,
+    humanize: bool,
+) -> Result<CommandOutput, CliError> {
+    let (out, _) = execute_engine_type_with_point(engine, spec, humanize)?;
     Ok(out)
 }
 
@@ -4868,26 +5610,42 @@ fn unfocused_snapshot_warning<B: InteractBackend>(
     engine: &InteractEngine<B>,
 ) -> Option<&'static str> {
     let snap = engine.active_snapshot()?;
-    if !snap.elements.is_empty() && !snap.elements.iter().any(|el| el.focused == Some(true)) {
-        Some(UNFOCUSED_TYPE_WARNING)
-    } else {
-        None
+    let platform = engine.platform();
+    if is_chrome_or_ime_only_screen(platform, snap.app.as_deref(), &snap.elements) {
+        return None;
     }
+    if snap
+        .elements
+        .iter()
+        .any(|el| el.focused == Some(true) || is_android_ime_element(platform, el))
+    {
+        return None;
+    }
+    Some(UNFOCUSED_TYPE_WARNING)
 }
 
 fn execute_engine_type_with_point<B: InteractBackend>(
     engine: &mut InteractEngine<B>,
     spec: &TypeSpec,
+    humanize: bool,
 ) -> Result<(CommandOutput, Option<Point>), CliError> {
+    let validation = match engine.platform() {
+        Platform::Android => validate_android_text(&spec.text),
+        Platform::Ios => validate_text(&spec.text),
+    };
+    validation.map_err(|err| CliError::bad_request("bad_request", err.to_string()))?;
     let mut target_ref: Option<String> = None;
     let mut target_label: Option<String> = None;
     let mut target_point: Option<Point> = None;
     let mut warning: Option<&'static str> = None;
 
     if let Some(target) = &spec.target {
-        let dispatch = engine
-            .fill(target, &spec.text, spec.clear)
-            .map_err(map_interact_error)?;
+        let dispatch = if humanize {
+            engine.fill_humanized(target, &spec.text, spec.clear)
+        } else {
+            engine.fill(target, &spec.text, spec.clear)
+        }
+        .map_err(map_interact_error)?;
         let resolved = match dispatch {
             FillDispatch::SetValue { resolved, .. } | FillDispatch::TapAndType { resolved } => {
                 resolved
@@ -4898,9 +5656,12 @@ fn execute_engine_type_with_point<B: InteractBackend>(
         target_label = resolved.semantic_label;
     } else {
         warning = unfocused_snapshot_warning(engine);
-        engine
-            .type_text(&spec.text, spec.clear)
-            .map_err(map_interact_error)?;
+        if humanize {
+            engine.type_text_humanized(&spec.text, spec.clear)
+        } else {
+            engine.type_text(&spec.text, spec.clear)
+        }
+        .map_err(map_interact_error)?;
     }
 
     if spec.submit {
@@ -4927,6 +5688,9 @@ fn execute_engine_type_with_point<B: InteractBackend>(
         "clear": spec.clear,
         "submit": spec.submit,
     });
+    if humanize {
+        payload["humanize"] = json!(true);
+    }
     if let Some(warn) = warning {
         payload["warning"] = json!(warn);
     }
@@ -4943,7 +5707,20 @@ pub fn execute_engine_swipe<B: InteractBackend>(
     engine: &mut InteractEngine<B>,
     spec: &SwipeSpec,
 ) -> Result<CommandOutput, CliError> {
-    let (start, end, duration_ms, desc) = match spec {
+    execute_engine_swipe_with_humanize(engine, spec, false)
+}
+
+/// Runs `swipe` on an [`InteractEngine`] with optional natural touch motion (`humanize`).
+///
+/// # Errors
+///
+/// Returns [`CliError`] on driver failure.
+pub fn execute_engine_swipe_with_humanize<B: InteractBackend>(
+    engine: &mut InteractEngine<B>,
+    spec: &SwipeSpec,
+    humanize: bool,
+) -> Result<CommandOutput, CliError> {
+    let (start, end, duration_ms, desc, screen) = match spec {
         SwipeSpec::Coords {
             start,
             end,
@@ -4956,28 +5733,112 @@ pub fn execute_engine_swipe<B: InteractBackend>(
                 "({},{})->({},{}) in {duration_ms}ms",
                 start.x, start.y, end.x, end.y
             ),
+            active_screen_size(engine),
         ),
         SwipeSpec::Directed {
             direction,
             duration_ms,
         } => {
-            let screen = gesture_screen_size(engine);
-            let (s, e) = swipe_points_for_direction(*direction, screen, 0.65);
-            (s, e, *duration_ms, direction.as_str().to_string())
+            let sz = gesture_screen_size(engine);
+            let (s, e) = swipe_points_for_direction(*direction, sz, 0.65);
+            (s, e, *duration_ms, direction.as_str().to_string(), Some(sz))
         }
     };
-    engine
-        .swipe(start, end, duration_ms)
+    let (actual_start, actual_end, actual_dur, swipe_meta) = if humanize {
+        let outcome = engine
+            .swipe_humanized(start, end, duration_ms, screen)
+            .map_err(map_interact_error)?;
+        (
+            outcome.start,
+            outcome.end,
+            outcome.duration_ms,
+            Some((outcome.curved, outcome.limitation)),
+        )
+    } else {
+        engine
+            .swipe(start, end, duration_ms)
+            .map_err(map_interact_error)?;
+        (start, end, duration_ms, None)
+    };
+    let mut payload = json!({
+        "action": "swipe",
+        "start": { "x": actual_start.x, "y": actual_start.y },
+        "end": { "x": actual_end.x, "y": actual_end.y },
+        "durationMs": actual_dur,
+    });
+    if let Some((curved, limitation)) = swipe_meta {
+        payload["humanize"] = json!(true);
+        payload["curved"] = json!(curved);
+        if let Some(lim) = limitation {
+            payload["limitation"] = json!(lim);
+        }
+    }
+    Ok(CommandOutput::ok(format!("ok: swiped {desc}"), payload))
+}
+
+/// Runs `swipe-catch` on an [`InteractEngine`].
+///
+/// # Errors
+///
+/// Returns [`CliError`] on invalid bounds or driver failure.
+pub fn execute_engine_swipe_catch<B: InteractBackend>(
+    engine: &mut InteractEngine<B>,
+    spec: &SwipeCatchSpec,
+    humanize: bool,
+) -> Result<CommandOutput, CliError> {
+    let (start, end, desc, screen) = match &spec.target {
+        SwipeCatchTarget::Coords { start, end } => (
+            *start,
+            *end,
+            format!(
+                "({},{})->({},{}) in {}ms",
+                start.x, start.y, end.x, end.y, spec.opts.duration_ms
+            ),
+            active_screen_size(engine),
+        ),
+        SwipeCatchTarget::Directed { direction } => {
+            let sz = gesture_screen_size(engine);
+            let (s, e) = swipe_points_for_direction(*direction, sz, 0.65);
+            (s, e, direction.as_str().to_string(), Some(sz))
+        }
+    };
+    let outcome = engine
+        .swipe_catch(start, end, spec.opts, screen, humanize)
         .map_err(map_interact_error)?;
-    Ok(CommandOutput::ok(
-        format!("ok: swiped {desc}"),
-        json!({
-            "action": "swipe",
-            "start": { "x": start.x, "y": start.y },
-            "end": { "x": end.x, "y": end.y },
-            "durationMs": duration_ms,
-        }),
-    ))
+    let mut text = format!("ok: swipe-catch {desc}");
+    if let Some(reason) = &outcome.skip_reason {
+        let _ = write!(text, " (catch skipped: {reason})");
+    }
+    let mut payload = json!({
+        "action": "swipe_catch",
+        "start": { "x": outcome.start.x, "y": outcome.start.y },
+        "end": { "x": outcome.end.x, "y": outcome.end.y },
+        "durationMs": outcome.duration_ms,
+        "catchAfterMs": outcome.catch_after_ms,
+        "catchHoldMs": outcome.catch_hold_ms,
+        "catchBackPx": outcome.catch_back_px,
+        "catchSkipped": outcome.catch_skipped(),
+        "mode": outcome.mode,
+    });
+    if humanize {
+        payload["humanize"] = json!(true);
+    }
+    if let Some(v) = outcome.lift_ms {
+        payload["liftMs"] = json!(v);
+    }
+    if let Some(v) = outcome.catch_gap_ms {
+        payload["catchGapMs"] = json!(v);
+    }
+    if let Some(v) = outcome.late_ms {
+        payload["lateMs"] = json!(v);
+    }
+    if let Some(v) = outcome.catch_moved_px {
+        payload["catchMovedPx"] = json!(v);
+    }
+    if let Some(reason) = &outcome.skip_reason {
+        payload["skipReason"] = json!(reason);
+    }
+    Ok(CommandOutput::ok(text, payload))
 }
 
 /// Runs `scroll` on an [`InteractEngine`].
@@ -4990,20 +5851,54 @@ pub fn execute_engine_scroll<B: InteractBackend>(
     direction: Direction,
     amount: f64,
 ) -> Result<CommandOutput, CliError> {
+    execute_engine_scroll_with_humanize(engine, direction, amount, false)
+}
+
+/// Runs `scroll` on an [`InteractEngine`] with optional natural touch motion (`humanize`).
+///
+/// # Errors
+///
+/// Returns [`CliError`] on driver failure.
+pub fn execute_engine_scroll_with_humanize<B: InteractBackend>(
+    engine: &mut InteractEngine<B>,
+    direction: Direction,
+    amount: f64,
+    humanize: bool,
+) -> Result<CommandOutput, CliError> {
     let screen = gesture_screen_size(engine);
     let (start, end) = scroll_points_for_direction(direction, screen, amount);
-    engine
-        .swipe(start, end, DEFAULT_SCROLL_DURATION_MS)
-        .map_err(map_interact_error)?;
+    let (actual_start, actual_end, swipe_meta) = if humanize {
+        let outcome = engine
+            .swipe_humanized(start, end, DEFAULT_SCROLL_DURATION_MS, Some(screen))
+            .map_err(map_interact_error)?;
+        (
+            outcome.start,
+            outcome.end,
+            Some((outcome.curved, outcome.limitation)),
+        )
+    } else {
+        engine
+            .swipe(start, end, DEFAULT_SCROLL_DURATION_MS)
+            .map_err(map_interact_error)?;
+        (start, end, None)
+    };
+    let mut payload = json!({
+        "action": "scroll",
+        "direction": direction.as_str(),
+        "amount": amount,
+        "start": { "x": actual_start.x, "y": actual_start.y },
+        "end": { "x": actual_end.x, "y": actual_end.y },
+    });
+    if let Some((curved, limitation)) = swipe_meta {
+        payload["humanize"] = json!(true);
+        payload["curved"] = json!(curved);
+        if let Some(lim) = limitation {
+            payload["limitation"] = json!(lim);
+        }
+    }
     Ok(CommandOutput::ok(
         format!("ok: scrolled {}", direction.as_str()),
-        json!({
-            "action": "scroll",
-            "direction": direction.as_str(),
-            "amount": amount,
-            "start": { "x": start.x, "y": start.y },
-            "end": { "x": end.x, "y": end.y },
-        }),
+        payload,
     ))
 }
 
@@ -5293,9 +6188,10 @@ pub fn run_local_read(
 ///
 /// Returns [`CliError`] on stale ref, missing element, or driver failure.
 pub fn run_local_tap(global: &GlobalOptions, spec: &TapSpec) -> Result<CommandOutput, CliError> {
+    let humanize = global.effective_humanize();
     with_local_engine(global, |engine, session| {
         let screen = active_screen_size(engine);
-        let out = execute_engine_tap(engine, spec)?;
+        let out = execute_engine_tap_with_humanize(engine, spec, humanize)?;
         if let Some(mobile_plat) = session.platform.as_mobile_platform() {
             if let (Some(x), Some(y)) = (
                 out.json["x"].as_i64().and_then(|v| i32::try_from(v).ok()),
@@ -5348,9 +6244,10 @@ pub fn run_local_long_tap(
 ///
 /// Returns [`CliError`] on stale ref, missing target, or driver failure.
 pub fn run_local_type(global: &GlobalOptions, spec: &TypeSpec) -> Result<CommandOutput, CliError> {
+    let humanize = global.effective_humanize();
     with_local_engine(global, |engine, session| {
         let screen = active_screen_size(engine);
-        let (out, point) = execute_engine_type_with_point(engine, spec)?;
+        let (out, point) = execute_engine_type_with_point(engine, spec, humanize)?;
         if let Some(mobile_plat) = session.platform.as_mobile_platform() {
             let label = out.json["ref"].as_str().map_or_else(
                 || {
@@ -5377,9 +6274,10 @@ pub fn run_local_swipe(
     global: &GlobalOptions,
     spec: &SwipeSpec,
 ) -> Result<CommandOutput, CliError> {
+    let humanize = global.effective_humanize();
     with_local_engine(global, |engine, session| {
         let screen = active_screen_size(engine);
-        let out = execute_engine_swipe(engine, spec)?;
+        let out = execute_engine_swipe_with_humanize(engine, spec, humanize)?;
         if let Some(mobile_plat) = session.platform.as_mobile_platform() {
             if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
                 out.json["start"]["x"]
@@ -5414,6 +6312,53 @@ pub fn run_local_swipe(
     })
 }
 
+/// Executes local `phone swipe-catch`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] on invalid bounds or driver failure.
+pub fn run_local_swipe_catch(
+    global: &GlobalOptions,
+    spec: &SwipeCatchSpec,
+) -> Result<CommandOutput, CliError> {
+    let humanize = global.effective_humanize();
+    with_local_engine(global, |engine, session| {
+        let screen = active_screen_size(engine);
+        let out = execute_engine_swipe_catch(engine, spec, humanize)?;
+        if let Some(mobile_plat) = session.platform.as_mobile_platform() {
+            if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                out.json["start"]["x"]
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok()),
+                out.json["start"]["y"]
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok()),
+                out.json["end"]["x"]
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok()),
+                out.json["end"]["y"]
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok()),
+            ) {
+                let label = out.text.strip_prefix("ok: swipe-catch ").map_or_else(
+                    || "swipe-catch".to_string(),
+                    |rest| format!("swipe-catch {rest}"),
+                );
+                let event = LiveActionEvent::gesture(
+                    "cli",
+                    "swipe_catch",
+                    label,
+                    Point { x: x1, y: y1 },
+                    Point { x: x2, y: y2 },
+                    screen,
+                );
+                record_live_action_event_best_effort(mobile_plat, &session.device, &event);
+            }
+        }
+        Ok(out)
+    })
+}
+
 /// Executes local `phone scroll`.
 ///
 /// # Errors
@@ -5424,6 +6369,7 @@ pub fn run_local_scroll(
     direction: Direction,
     amount: f64,
 ) -> Result<CommandOutput, CliError> {
+    let humanize = global.effective_humanize();
     with_local_engine(global, |engine, session| {
         let screen = active_screen_size(engine);
         if session.platform == TargetPlatform::MacOs {
@@ -5450,7 +6396,7 @@ pub fn run_local_scroll(
                 ));
             }
         }
-        let out = execute_engine_scroll(engine, direction, amount)?;
+        let out = execute_engine_scroll_with_humanize(engine, direction, amount, humanize)?;
         if let Some(mobile_plat) = session.platform.as_mobile_platform() {
             if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
                 out.json["start"]["x"]
@@ -5866,4 +6812,310 @@ fn adb_open_url(serial: Option<&str>, url: &str) -> Result<(), String> {
         return Err(format!("adb open URL failed: {}", stderr.trim()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lusor_drivers::{InteractElement, RawScreen, ScreenSize, Target};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct RecordingBackend {
+        platform: Platform,
+        taps: Arc<AtomicUsize>,
+        types: Arc<AtomicUsize>,
+    }
+
+    impl InteractBackend for RecordingBackend {
+        fn platform(&self) -> Platform {
+            self.platform
+        }
+
+        fn read_screen(&mut self) -> Result<RawScreen, String> {
+            Ok(RawScreen {
+                size: Some(ScreenSize {
+                    width: 1080,
+                    height: 2400,
+                }),
+                app: Some("com.example.app".to_string()),
+                elements: vec![InteractElement {
+                    r#ref: None,
+                    frame: [100, 200, 500, 80],
+                    text: Some("Message".to_string()),
+                    desc: None,
+                    id: None,
+                    class: "android.widget.EditText".to_string(),
+                    value: None,
+                    range: None,
+                    checked: None,
+                    selected: None,
+                    disabled: Some(false),
+                    focused: Some(true),
+                    clickable: true,
+                }],
+                formatted: None,
+            })
+        }
+
+        fn tap(&mut self, _point: Point) -> Result<(), String> {
+            self.taps.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn type_text(&mut self, _text: &str, _clear: bool) -> Result<(), String> {
+            self.types.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn set_value(&mut self, _frame: Frame, _value: &str) -> Result<(), String> {
+            Err("unsupported".to_string())
+        }
+
+        fn swipe(&mut self, _start: Point, _end: Point, _duration_ms: u32) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn key(&mut self, _key: Option<&str>, _key_code: Option<u32>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn back(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn home(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn recent(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn open_app(&mut self, _app: &str, _activity: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn execute_engine_type_refuses_tab_before_tap_clear_or_type() {
+        let taps = Arc::new(AtomicUsize::new(0));
+        let types = Arc::new(AtomicUsize::new(0));
+        let mut engine = InteractEngine::new(RecordingBackend {
+            platform: Platform::Android,
+            taps: Arc::clone(&taps),
+            types: Arc::clone(&types),
+        });
+        engine.state_ref().expect("snapshot");
+
+        let spec = TypeSpec {
+            target: Some(Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            }),
+            text: "hello\tworld".to_string(),
+            clear: true,
+            submit: false,
+        };
+        let err = execute_engine_type_with_humanize(&mut engine, &spec, false)
+            .expect_err("tab must be rejected before tapping target");
+        assert!(err.message.contains("phone press tab"), "{}", err.message);
+        assert_eq!(
+            taps.load(Ordering::SeqCst),
+            0,
+            "must not tap before refusing tab"
+        );
+        assert_eq!(
+            types.load(Ordering::SeqCst),
+            0,
+            "must not type when refusing tab"
+        );
+    }
+
+    #[test]
+    fn execute_engine_type_allows_tab_on_apple_platform() {
+        let taps = Arc::new(AtomicUsize::new(0));
+        let types = Arc::new(AtomicUsize::new(0));
+        let mut engine = InteractEngine::new(RecordingBackend {
+            platform: Platform::Ios,
+            taps: Arc::clone(&taps),
+            types: Arc::clone(&types),
+        });
+        engine.state_ref().expect("snapshot");
+
+        let spec = TypeSpec {
+            target: Some(Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            }),
+            text: "hello\tworld".to_string(),
+            clear: false,
+            submit: false,
+        };
+        execute_engine_type_with_humanize(&mut engine, &spec, false)
+            .expect("Apple platforms must preserve tab acceptance");
+        assert_eq!(taps.load(Ordering::SeqCst), 1);
+        assert_eq!(types.load(Ordering::SeqCst), 1);
+    }
+
+    struct ScriptedDexTransport {
+        fail_first_with_timeout: bool,
+        alive: bool,
+    }
+
+    impl crate::android_dex::DexLineTransport for ScriptedDexTransport {
+        fn roundtrip(&mut self, request_line: &str) -> Result<String, AndroidDexError> {
+            if self.fail_first_with_timeout {
+                self.fail_first_with_timeout = false;
+                self.alive = false;
+                return Err(AndroidDexError::Timeout(
+                    "simulated stdio timeout".to_string(),
+                ));
+            }
+            let req: Value = serde_json::from_str(request_line).expect("json");
+            let id = req.get("id").and_then(Value::as_u64).unwrap_or(1);
+            let len = req["args"]["text"]
+                .as_str()
+                .map_or(0, |s| s.encode_utf16().count());
+            Ok(json!({
+                "id": id,
+                "ok": true,
+                "seq": 1,
+                "data": { "injected": len, "expected": len }
+            })
+            .to_string())
+        }
+
+        fn transport_label(&self) -> &'static str {
+            "mock-scripted"
+        }
+
+        fn is_alive(&mut self) -> bool {
+            self.alive
+        }
+    }
+
+    #[test]
+    fn local_adb_backend_restarts_dex_after_timeout_and_bounds_retries() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_cb = Arc::clone(&connects);
+        let mut backend =
+            LocalAdbBackend::with_dex_connector(AdbClient::new("emulator-5554"), move || {
+                let n = connects_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(AndroidDexClient::from_transport(
+                    "emulator-5554".to_string(),
+                    Box::new(ScriptedDexTransport {
+                        fail_first_with_timeout: n == 1,
+                        alive: true,
+                    }),
+                ))
+            });
+
+        let err = backend
+            .type_text("hello", false)
+            .expect_err("first call times out and refuses double-apply fallback");
+        assert!(err.contains("refusing automatic adb retry"), "{err}");
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.driver_name(), "adb");
+
+        backend
+            .type_text("world", false)
+            .expect("second call automatically restarts Helper DEX");
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.driver_name(), "android-dex");
+
+        for expected_connects in 3..=(usize::from(MAX_DEX_RESTARTS) + 1) {
+            assert!(
+                backend.drop_dex_on_transport_err(&AndroidDexError::Timeout("timeout".to_string()))
+            );
+            assert!(backend.ensure_dex().is_some());
+            assert_eq!(connects.load(Ordering::SeqCst), expected_connects);
+        }
+
+        assert!(backend.drop_dex_on_transport_err(&AndroidDexError::Timeout("timeout".to_string())));
+        assert!(backend.ensure_dex().is_none());
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            usize::from(MAX_DEX_RESTARTS) + 1
+        );
+    }
+
+    #[test]
+    fn local_adb_backend_does_not_retry_when_initial_dex_connect_fails() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_cb = Arc::clone(&connects);
+        let mut backend =
+            LocalAdbBackend::with_dex_connector(AdbClient::new("emulator-5554"), move || {
+                connects_cb.fetch_add(1, Ordering::SeqCst);
+                Err(AndroidDexError::NotStaged)
+            });
+
+        assert!(backend.ensure_dex().is_none());
+        assert!(backend.ensure_dex().is_none());
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn local_adb_backend_restarts_dex_when_transport_dies_between_calls() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_cb = Arc::clone(&connects);
+        let mut backend =
+            LocalAdbBackend::with_dex_connector(AdbClient::new("emulator-5554"), move || {
+                let n = connects_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(AndroidDexClient::from_transport(
+                    "emulator-5554".to_string(),
+                    Box::new(ScriptedDexTransport {
+                        fail_first_with_timeout: false,
+                        alive: n > 1,
+                    }),
+                ))
+            });
+
+        assert!(backend.ensure_dex().is_some());
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert!(backend.ensure_dex().is_some());
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        assert!(backend.android_dex_warm());
+    }
+
+    #[test]
+    fn local_adb_backend_retries_remaining_restart_budget_after_transient_reconnect_failure() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_cb = Arc::clone(&connects);
+        let mut backend =
+            LocalAdbBackend::with_dex_connector(AdbClient::new("emulator-5554"), move || {
+                let n = connects_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 || n == 4 {
+                    return Err(AndroidDexError::LaunchFailed(
+                        "transient reconnect failure".to_string(),
+                    ));
+                }
+                Ok(AndroidDexClient::from_transport(
+                    "emulator-5554".to_string(),
+                    Box::new(ScriptedDexTransport {
+                        fail_first_with_timeout: false,
+                        alive: true,
+                    }),
+                ))
+            });
+
+        assert!(backend.ensure_dex().is_some());
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        assert!(backend.drop_dex_on_transport_err(&AndroidDexError::Timeout("timeout".to_string())));
+
+        assert!(backend.ensure_dex().is_none());
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+
+        assert!(backend.ensure_dex().is_some());
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
+        assert!(backend.android_dex_warm());
+
+        assert!(backend.drop_dex_on_transport_err(&AndroidDexError::Timeout("timeout".to_string())));
+        assert!(backend.ensure_dex().is_none());
+        assert_eq!(connects.load(Ordering::SeqCst), 4);
+
+        assert!(backend.ensure_dex().is_none());
+        assert_eq!(connects.load(Ordering::SeqCst), 4);
+    }
 }

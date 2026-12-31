@@ -1,0 +1,851 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "chrome:v1",
+  "vectors": [
+    {
+      "name": "android_custom_header_create_account",
+      "description": "Custom Android header without Toolbar, email input, and fixed Next CTA",
+      "input": {
+        "app": "com.example.music",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.view.View",
+            "id": "android:id/statusBarBackground",
+            "frame": [0, 0, 1080, 72]
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "id": "com.example.music:id/back_button",
+            "desc": "Navigate up",
+            "frame": [0, 96, 144, 144],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.music:id/title",
+            "text": "Create account",
+            "frame": [168, 124, 620, 84],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.EditText",
+            "id": "com.example.music:id/email_field",
+            "text": "Email",
+            "frame": [64, 520, 952, 132],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "id": "com.example.music:id/next_btn",
+            "text": "Next",
+            "frame": [64, 720, 952, 132],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Create account",
+        "layout": "chrome:v1|h=back|a=btn:next,input",
+        "screenId": "k30c9d878946335c1468fff2b534715f1"
+      }
+    },
+    {
+      "name": "android_custom_header_create_account_keyboard_open",
+      "description": "Same custom Android header screen with open soft keyboard keys and typed text",
+      "input": {
+        "app": "com.example.music",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.view.View",
+            "id": "android:id/statusBarBackground",
+            "frame": [0, 0, 1080, 72]
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "id": "com.example.music:id/back_button",
+            "desc": "Navigate up",
+            "frame": [0, 96, 144, 144],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.music:id/title",
+            "text": "Create account",
+            "frame": [168, 124, 620, 84],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.EditText",
+            "id": "com.example.music:id/email_field",
+            "text": "alex@example.test",
+            "frame": [64, 520, 952, 132],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "id": "com.example.music:id/next_btn",
+            "text": "Next",
+            "frame": [64, 720, 952, 132],
+            "interactive": true
+          },
+          {
+            "cls": "android.view.View",
+            "id": "com.android.inputmethod:id/keyboard_view",
+            "frame": [0, 1520, 1080, 880]
+          },
+          {
+            "cls": "Key",
+            "id": "com.android.inputmethod:id/key_a",
+            "text": "a",
+            "frame": [20, 1620, 96, 120],
+            "interactive": true
+          },
+          {
+            "cls": "Key",
+            "id": "com.android.inputmethod:id/key_enter",
+            "text": "Done",
+            "frame": [880, 2120, 180, 120],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Create account",
+        "layout": "chrome:v1|h=back|a=btn:next,input",
+        "screenId": "k30c9d878946335c1468fff2b534715f1"
+      }
+    },
+    {
+      "name": "android_feed_with_bottom_nav_items_a_b",
+      "description": "Feed screen with Tier-2 custom heading, header icons, RecyclerView items A and B, and bottom nav",
+      "input": {
+        "app": "com.example.music",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.widget.TextView",
+            "text": "Home",
+            "frame": [48, 120, 320, 80],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Search",
+            "frame": [800, 104, 112, 112],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Settings",
+            "frame": [936, 104, 112, 112],
+            "interactive": true
+          },
+          {
+            "cls": "androidx.recyclerview.widget.RecyclerView",
+            "id": "com.example.music:id/feed_list",
+            "frame": [0, 240, 1080, 1940],
+            "scrollable": true
+          },
+          {
+            "cls": "android.widget.LinearLayout",
+            "frame": [32, 280, 1016, 260],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "text": "Track Alpha",
+            "frame": [64, 320, 600, 64],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Play Alpha",
+            "frame": [760, 320, 240, 96],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.LinearLayout",
+            "frame": [32, 580, 1016, 260],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "text": "Track Beta",
+            "frame": [64, 620, 600, 64],
+            "interactive": false
+          },
+          {
+            "cls": "com.google.android.material.bottomnavigation.BottomNavigationView",
+            "id": "com.example.music:id/bottom_nav",
+            "frame": [0, 2180, 1080, 220]
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "id": "com.example.music:id/nav_home",
+            "desc": "Home",
+            "frame": [0, 2180, 360, 220],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "id": "com.example.music:id/nav_search",
+            "desc": "Search",
+            "frame": [360, 2180, 360, 220],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "id": "com.example.music:id/nav_library",
+            "desc": "Library",
+            "frame": [720, 2180, 360, 220],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Home",
+        "layout": "chrome:v1|h=search,settings|f=home,library,search",
+        "screenId": "ka289e96cca625aff5b3254f42d6f0fb0"
+      }
+    },
+    {
+      "name": "android_feed_with_bottom_nav_items_c_d_e_badge_snackbar",
+      "description": "Same feed screen with different RecyclerView items, unread badge on Library, progress bar, and snackbar",
+      "input": {
+        "app": "com.example.music",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.widget.TextView",
+            "text": "Home",
+            "frame": [48, 120, 320, 80],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Search",
+            "frame": [800, 104, 112, 112],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Settings",
+            "frame": [936, 104, 112, 112],
+            "interactive": true
+          },
+          {
+            "cls": "androidx.recyclerview.widget.RecyclerView",
+            "id": "com.example.music:id/feed_list",
+            "frame": [0, 240, 1080, 1940],
+            "scrollable": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "text": "Track Gamma",
+            "frame": [64, 300, 600, 64],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Play Gamma",
+            "frame": [760, 300, 240, 96],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "text": "Track Delta",
+            "frame": [64, 1100, 600, 64],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Track Epsilon",
+            "frame": [64, 1980, 900, 160],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.ProgressBar",
+            "id": "com.example.music:id/feed_progress",
+            "frame": [500, 1200, 80, 80]
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.music:id/snackbar_text",
+            "text": "Connected",
+            "frame": [48, 2020, 984, 120],
+            "interactive": true
+          },
+          {
+            "cls": "com.google.android.material.bottomnavigation.BottomNavigationView",
+            "id": "com.example.music:id/bottom_nav",
+            "frame": [0, 2180, 1080, 220]
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "id": "com.example.music:id/nav_home",
+            "desc": "Home",
+            "frame": [0, 2180, 360, 220],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "id": "com.example.music:id/nav_search",
+            "desc": "Search",
+            "frame": [360, 2180, 360, 220],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "id": "com.example.music:id/nav_library",
+            "desc": "Library 3",
+            "frame": [720, 2180, 360, 220],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.music:id/unread_badge",
+            "text": "3",
+            "frame": [960, 2190, 48, 48],
+            "interactive": false
+          }
+        ]
+      },
+      "expected": {
+        "title": "Home",
+        "layout": "chrome:v1|h=search,settings|f=home,library,search",
+        "screenId": "ka289e96cca625aff5b3254f42d6f0fb0"
+      }
+    },
+    {
+      "name": "android_welcome_screen",
+      "description": "Welcome screen in the same app with distinct heading and CTAs",
+      "input": {
+        "app": "com.example.music",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.music:id/header_title",
+            "text": "Welcome",
+            "frame": [80, 260, 920, 100],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Sign up",
+            "frame": [64, 1200, 952, 132],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Log in",
+            "frame": [64, 1380, 952, 132],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Welcome",
+        "layout": "chrome:v1|a=btn:log_in,btn:sign_up",
+        "screenId": "k2f84c79639f70f6dd6f9f5be8a4f68d7"
+      }
+    },
+    {
+      "name": "android_password_signup_screen",
+      "description": "Password signup screen in the same app with password field and Continue CTA",
+      "input": {
+        "app": "com.example.music",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Back",
+            "frame": [0, 96, 144, 144],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.music:id/page_title",
+            "text": "Create password",
+            "frame": [168, 124, 620, 84],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.EditText",
+            "id": "com.example.music:id/password_field",
+            "text": "Password",
+            "frame": [64, 520, 952, 132],
+            "interactive": true,
+            "password": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Continue",
+            "frame": [64, 720, 952, 132],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Create password",
+        "layout": "chrome:v1|h=back|a=btn:continue,password",
+        "screenId": "k09caa68cf7ecb4159b2fcfeba1d16807"
+      }
+    },
+    {
+      "name": "android_search_screen",
+      "description": "Search screen in the same app with header SearchView, results RecyclerView, and bottom nav",
+      "input": {
+        "app": "com.example.music",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "androidx.appcompat.widget.SearchView",
+            "id": "com.example.music:id/search_bar",
+            "text": "Search tracks",
+            "frame": [48, 112, 984, 128],
+            "interactive": true
+          },
+          {
+            "cls": "androidx.recyclerview.widget.RecyclerView",
+            "frame": [0, 260, 1080, 1920],
+            "scrollable": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "text": "Recent Result",
+            "frame": [64, 320, 600, 64],
+            "interactive": false
+          },
+          {
+            "cls": "com.google.android.material.bottomnavigation.BottomNavigationView",
+            "id": "com.example.music:id/bottom_nav",
+            "frame": [0, 2180, 1080, 220]
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "desc": "Home",
+            "frame": [0, 2180, 360, 220],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "desc": "Search",
+            "frame": [360, 2180, 360, 220],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.FrameLayout",
+            "desc": "Library",
+            "frame": [720, 2180, 360, 220],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "",
+        "layout": "chrome:v1|h=search|f=home,library,search",
+        "screenId": "k8246e9e861a301b3961aa488a04a6e6e"
+      }
+    },
+    {
+      "name": "android_untitled_onboarding_step",
+      "description": "Untitled custom screen with only status bar text and chrome icon in top band (title stays empty)",
+      "input": {
+        "app": "com.example.onboarding",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.widget.TextView",
+            "text": "9:41 AM",
+            "frame": [36, 16, 160, 48],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.TextView",
+            "text": "5G",
+            "frame": [860, 16, 70, 48],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.TextView",
+            "text": "100%",
+            "frame": [940, 16, 110, 48],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Close",
+            "frame": [936, 96, 120, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Get started",
+            "frame": [64, 1500, 952, 132],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Skip",
+            "frame": [64, 1680, 952, 112],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "",
+        "layout": "chrome:v1|h=close|a=btn:get_started,btn:skip",
+        "screenId": "k043a1b5e433790b9e96ca49a6dd7befc"
+      }
+    },
+    {
+      "name": "android_untitled_permissions_step",
+      "description": "Second untitled screen in the same app distinguished solely by chrome layout",
+      "input": {
+        "app": "com.example.onboarding",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Close",
+            "frame": [936, 96, 120, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Switch",
+            "id": "com.example.onboarding:id/notify_toggle",
+            "text": "Notifications",
+            "frame": [64, 1200, 952, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Allow",
+            "frame": [64, 1500, 952, 132],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "",
+        "layout": "chrome:v1|h=close|a=btn:allow,switch",
+        "screenId": "k80252a813e5df22c17f012cda4cb4cf7"
+      }
+    },
+    {
+      "name": "ios_navigation_bar_tab_bar_secure_picker_keyboard",
+      "description": "iOS screen with NavigationBar, BackButton, SecureTextField, PickerWheel, Switch, TabBar with badge, and Key keyboard",
+      "input": {
+        "app": "com.example.wallet",
+        "size": { "width": 393, "height": 852 },
+        "elements": [
+          {
+            "cls": "XCUIElementTypeNavigationBar",
+            "frame": [0, 54, 393, 44]
+          },
+          {
+            "cls": "XCUIElementTypeButton",
+            "id": "BackButton",
+            "text": "Back",
+            "frame": [8, 54, 68, 44],
+            "interactive": true
+          },
+          {
+            "cls": "XCUIElementTypeStaticText",
+            "text": "Security",
+            "frame": [150, 64, 93, 24],
+            "interactive": false
+          },
+          {
+            "cls": "XCUIElementTypeSecureTextField",
+            "text": "PIN",
+            "frame": [20, 180, 353, 44],
+            "interactive": true,
+            "password": true
+          },
+          {
+            "cls": "XCUIElementTypePickerWheel",
+            "text": "5 minutes",
+            "frame": [20, 260, 353, 120],
+            "interactive": true
+          },
+          {
+            "cls": "XCUIElementTypeSwitch",
+            "text": "Biometrics",
+            "frame": [320, 410, 51, 31],
+            "interactive": true
+          },
+          {
+            "cls": "XCUIElementTypeButton",
+            "text": "Save",
+            "frame": [20, 480, 353, 50],
+            "interactive": true
+          },
+          {
+            "cls": "XCUIElementTypeKey",
+            "text": "1",
+            "frame": [10, 600, 110, 50],
+            "interactive": true
+          },
+          {
+            "cls": "XCUIElementTypeKey",
+            "text": "2",
+            "frame": [140, 600, 110, 50],
+            "interactive": true
+          },
+          {
+            "cls": "XCUIElementTypeTabBar",
+            "frame": [0, 769, 393, 83]
+          },
+          {
+            "cls": "XCUIElementTypeButton",
+            "text": "Home",
+            "frame": [0, 769, 131, 83],
+            "interactive": true
+          },
+          {
+            "cls": "XCUIElementTypeButton",
+            "text": "Cards",
+            "frame": [131, 769, 131, 83],
+            "interactive": true
+          },
+          {
+            "cls": "XCUIElementTypeButton",
+            "text": "Alerts (12)",
+            "frame": [262, 769, 131, 83],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Security",
+        "layout": "chrome:v1|h=back|f=alerts,cards,home|a=btn:save,password,picker,switch",
+        "screenId": "k7f031f8ba2f3483e35f881bc5d6df442"
+      }
+    },
+    {
+      "name": "missing_size_height_fallback",
+      "description": "Missing size object infers screen height from element bounds",
+      "input": {
+        "app": "com.example.notes",
+        "size": null,
+        "elements": [
+          {
+            "cls": "android.widget.FrameLayout",
+            "frame": [0, 0, 1000, 2000]
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.notes:id/header_title",
+            "text": "Notes",
+            "frame": [48, 120, 400, 80],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Add",
+            "frame": [860, 100, 100, 100],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Sync",
+            "frame": [48, 900, 904, 120],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Notes",
+        "layout": "chrome:v1|h=add|a=btn:sync",
+        "screenId": "k4251308ac10dc6d0dc8added349c9951"
+      }
+    },
+    {
+      "name": "empty_elements_fallback",
+      "description": "Empty element list with no size yields chrome:v1|empty",
+      "input": {
+        "app": "com.example.notes",
+        "size": null,
+        "elements": []
+      },
+      "expected": {
+        "title": "",
+        "layout": "chrome:v1|empty",
+        "screenId": "k835b90929a2f73828d44405a5e7db193"
+      }
+    },
+    {
+      "name": "pii_and_delimiter_scrubbing",
+      "description": "PII (synthetic email, phone, handle, URL) and delimiters (|, ,, =) never leak into title or layout tokens",
+      "input": {
+        "app": "com.example.account",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.account:id/title",
+            "text": "alice@example.test",
+            "frame": [48, 100, 600, 60],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.account:id/header_title",
+            "text": "@sample_user",
+            "frame": [48, 160, 600, 60],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.account:id/page_title",
+            "text": "https://example.test/u",
+            "frame": [48, 220, 600, 60],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.TextView",
+            "id": "com.example.account:id/screen_title",
+            "text": "Account",
+            "frame": [48, 280, 600, 60],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "alice@example.test",
+            "frame": [64, 600, 952, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "555-010-2345",
+            "frame": [64, 760, 952, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "www.example.test",
+            "frame": [64, 920, 952, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.Button",
+            "text": "Save|Export,x=1",
+            "frame": [64, 1080, 952, 120],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Account",
+        "layout": "chrome:v1|a=btn:save_export_x_1",
+        "screenId": "k248913fd8b4e36ab98cdfb559e9ea33a"
+      }
+    },
+    {
+      "name": "android_toolbar_controls_and_generated_rids",
+      "description": "Toolbar static text containment, generated UUID ignored, clean IDs kept, and checkbox/radio/slider roles",
+      "input": {
+        "app": "com.android.settings",
+        "size": { "width": 1080, "height": 2400 },
+        "elements": [
+          {
+            "cls": "androidx.appcompat.widget.Toolbar",
+            "id": "com.android.settings:id/toolbar",
+            "frame": [0, 96, 1080, 144]
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "desc": "Navigate up",
+            "frame": [0, 96, 144, 144],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.TextView",
+            "text": "Network & internet",
+            "frame": [168, 124, 640, 84],
+            "interactive": false
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "id": "com.android.settings:id/help_action",
+            "frame": [800, 96, 120, 144],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "id": "com.android.settings:id/550e8400-e29b-41d4-a716-446655440000",
+            "frame": [936, 96, 120, 144],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.CheckBox",
+            "text": "Auto-connect",
+            "frame": [64, 520, 952, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.RadioButton",
+            "text": "Automatic",
+            "frame": [64, 680, 952, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.SeekBar",
+            "frame": [64, 840, 952, 120],
+            "interactive": true
+          },
+          {
+            "cls": "android.widget.ImageButton",
+            "id": "com.android.settings:id/add_network",
+            "frame": [64, 1020, 120, 120],
+            "interactive": true
+          }
+        ]
+      },
+      "expected": {
+        "title": "Network & internet",
+        "layout": "chrome:v1|h=back,help_action|a=btn:add_network,checkbox,radio,slider",
+        "screenId": "kb7a3f6e4d0c29effac400325ce15ccff"
+      }
+    }
+  ],
+  "invarianceGroups": [
+    {
+      "name": "keyboard_and_typed_text_invariance",
+      "vectors": [
+        "android_custom_header_create_account",
+        "android_custom_header_create_account_keyboard_open"
+      ]
+    },
+    {
+      "name": "feed_rows_badge_snackbar_invariance",
+      "vectors": [
+        "android_feed_with_bottom_nav_items_a_b",
+        "android_feed_with_bottom_nav_items_c_d_e_badge_snackbar"
+      ]
+    }
+  ],
+  "distinctGroups": [
+    {
+      "name": "distinct_screens_same_app",
+      "vectors": [
+        "android_welcome_screen",
+        "android_custom_header_create_account",
+        "android_password_signup_screen",
+        "android_feed_with_bottom_nav_items_a_b",
+        "android_search_screen"
+      ]
+    },
+    {
+      "name": "distinct_untitled_screens",
+      "vectors": [
+        "android_untitled_onboarding_step",
+        "android_untitled_permissions_step"
+      ]
+    }
+  ]
+}

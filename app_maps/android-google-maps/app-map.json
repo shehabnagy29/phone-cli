@@ -1,0 +1,208 @@
+{
+  "schemaVersion": 1,
+  "app": "com.google.android.apps.maps",
+  "platform": "android",
+  "sanitized": true,
+  "screens": [
+    {
+      "key": "kde9bd0b277d1cf170570a9fb44fd7223",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",2],[\"EditText\",1],[\"FrameLayout\",17],[\"GmmComposeView\",1],[\"ImageView\",1],[\"LinearLayout\",7],[\"ScrollView\",1],[\"TextView\",1],[\"View\",2],[\"ViewGroup\",2]],15]",
+      "controls": [
+        "Save",
+        "Share",
+        "Close",
+        "Directions to Rijksmuseum, Museumstraat 1",
+        "Tickets",
+        "Call Rijksmuseum, Museumstraat 1",
+        "Call",
+        "Directory"
+      ]
+    },
+    {
+      "key": "k33e2ff0f4f30f6908b9418547d29bef8",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"AndroidViewHolder\",1],[\"Button\",2],[\"CardView\",1],[\"EditText\",1],[\"FrameLayout\",20],[\"GmmComposeView\",1],[\"ImageView\",3],[\"LinearLayout\",7],[\"RelativeLayout\",1],[\"ScrollView\",1],[\"TextView\",1],[\"View\",4],[\"ViewGroup\",2]],17]",
+      "controls": [
+        "Directions to Rijksmuseum, Museumstraat 1",
+        "Tickets",
+        "Call Rijksmuseum, Museumstraat 1",
+        "Call",
+        "Directory",
+        "Save",
+        "Share",
+        "Close"
+      ]
+    },
+    {
+      "key": "k4a59378bb4040a97c29ff8f6f1cda1d4",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",2],[\"EditText\",2],[\"FrameLayout\",18],[\"ImageView\",1],[\"LinearLayout\",9],[\"RecyclerView\",1],[\"View\",1],[\"ViewGroup\",2]],15]",
+      "controls": [
+        "Navigate up",
+        "Voice search"
+      ]
+    },
+    {
+      "key": "k2f7034316fa73e8949ccf10884beeb69",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",4],[\"CheckBox\",1],[\"EditText\",1],[\"FrameLayout\",33],[\"GmmComposeView\",1],[\"ImageView\",5],[\"LinearLayout\",14],[\"RecyclerView\",1],[\"ScrollView\",1],[\"TextView\",4],[\"View\",16],[\"ViewGroup\",6]],34]",
+      "controls": [
+        "Voice search",
+        "Lens in Maps",
+        "Restaurants",
+        "Apparel",
+        "Coffee",
+        "Shopping"
+      ]
+    },
+    {
+      "key": "kf679ed3c16dc440599a62ce38f8b83cb",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",2],[\"EditText\",2],[\"FrameLayout\",17],[\"ImageView\",2],[\"LinearLayout\",9],[\"RecyclerView\",1],[\"View\",1],[\"ViewGroup\",2]],16]",
+      "controls": [
+        "Navigate up"
+      ]
+    },
+    {
+      "key": "k6b8c3fd852365b7f328b1dadc04cebb4",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",2],[\"EditText\",2],[\"FrameLayout\",16],[\"ImageView\",2],[\"LinearLayout\",9],[\"RecyclerView\",1],[\"ViewGroup\",2]],16]",
+      "controls": [
+        "Navigate up"
+      ]
+    },
+    {
+      "key": "k8b0c30cc93eca3f9a21eef23f0983d04",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",4],[\"CheckBox\",1],[\"EditText\",2],[\"FrameLayout\",22],[\"GmmComposeView\",1],[\"ImageButton\",1],[\"ImageView\",1],[\"LinearLayout\",12],[\"RecyclerView\",1],[\"RelativeLayout\",1],[\"TextView\",1],[\"View\",14],[\"ViewGroup\",2]],19]",
+      "controls": [
+        "Navigate up",
+        "Voice search",
+        "More options"
+      ]
+    },
+    {
+      "key": "kceb825c61fc186646c8ab116f50682c9",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",4],[\"CheckBox\",1],[\"EditText\",2],[\"FrameLayout\",21],[\"GmmComposeView\",1],[\"ImageButton\",1],[\"ImageView\",1],[\"LinearLayout\",12],[\"RecyclerView\",1],[\"RelativeLayout\",1],[\"TextView\",1],[\"View\",13],[\"ViewGroup\",2]],19]",
+      "controls": [
+        "Navigate up",
+        "Voice search",
+        "More options"
+      ]
+    },
+    {
+      "key": "kd2a23315bd8a9db495744cbaa82c9c30",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",2],[\"EditText\",1],[\"FrameLayout\",18],[\"GmmComposeView\",1],[\"ImageView\",1],[\"LinearLayout\",7],[\"ScrollView\",1],[\"TextView\",1],[\"View\",4],[\"ViewGroup\",2]],16]",
+      "controls": [
+        "Directions to Central Park",
+        "Tickets",
+        "Call Central Park",
+        "Call",
+        "Directory",
+        "Save",
+        "Share",
+        "Close"
+      ]
+    },
+    {
+      "key": "k5a09d9b466cfdf3e95449963fabc131b",
+      "app": "com.google.android.apps.maps",
+      "title": "",
+      "layout": "[\"com.google.android.apps.maps\",[[\"Button\",1],[\"EditText\",1],[\"FrameLayout\",14],[\"GmmComposeView\",1],[\"ImageView\",1],[\"LinearLayout\",7],[\"ScrollView\",1],[\"TextView\",1],[\"View\",1],[\"ViewGroup\",2]],14]",
+      "controls": [
+        "Close"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "k2f7034316fa73e8949ccf10884beeb69",
+      "app": "com.google.android.apps.maps",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search here"
+      },
+      "to": "k4a59378bb4040a97c29ff8f6f1cda1d4",
+      "count": 3
+    },
+    {
+      "from": "k8b0c30cc93eca3f9a21eef23f0983d04",
+      "app": "com.google.android.apps.maps",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Paste"
+      },
+      "to": "kceb825c61fc186646c8ab116f50682c9",
+      "count": 1
+    },
+    {
+      "from": "kde9bd0b277d1cf170570a9fb44fd7223",
+      "app": "com.google.android.apps.maps",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k2f7034316fa73e8949ccf10884beeb69",
+      "count": 1
+    },
+    {
+      "from": "k33e2ff0f4f30f6908b9418547d29bef8",
+      "app": "com.google.android.apps.maps",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Central Park"
+      },
+      "to": "kde9bd0b277d1cf170570a9fb44fd7223",
+      "count": 1
+    },
+    {
+      "from": "k6b8c3fd852365b7f328b1dadc04cebb4",
+      "app": "com.google.android.apps.maps",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Central Park"
+      },
+      "to": "kf679ed3c16dc440599a62ce38f8b83cb",
+      "count": 1
+    },
+    {
+      "from": "k5a09d9b466cfdf3e95449963fabc131b",
+      "app": "com.google.android.apps.maps",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k2f7034316fa73e8949ccf10884beeb69",
+      "count": 1
+    },
+    {
+      "from": "k6b8c3fd852365b7f328b1dadc04cebb4",
+      "app": "com.google.android.apps.maps",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Central Park"
+      },
+      "to": "kd2a23315bd8a9db495744cbaa82c9c30",
+      "count": 1
+    }
+  ]
+}

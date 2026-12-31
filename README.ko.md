@@ -2,6 +2,8 @@
 
 에이전트가 어떤 폰이든 직접 제어할 수 있게 합니다.
 
+![phone-cli: 터미널에서 실제 iPhone 또는 Android 폰을 제어하세요](.github/assets/phone-cli-hero.jpg)
+
 <p align="center">
   <a href="https://github.com/lusor-ai/phone-cli/actions/workflows/ci.yml"><img src="https://github.com/lusor-ai/phone-cli/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://www.npmjs.com/package/phone-cli"><img src="https://badgen.net/npm/v/phone-cli" alt="npm version"></a>
@@ -28,7 +30,7 @@
 **한국어** | 
 [Português](https://zdoc.app/pt/lusor-ai/phone-cli) | 
 [Русский](https://zdoc.app/ru/lusor-ai/phone-cli) | 
-[中文](https://zdoc.app/zh/lusor-ai/phone-cli)
+[简体中文](README.zh-CN.md)
 
 `phone-cli`는 코딩 에이전트가 실제 iPhone, Android 폰, 에뮬레이터, 시뮬레이터, 선택적 클라우드 폰을 제어할 수 있는 단일 CLI 도구이자 MCP 서버(stdio 및 루프백 Streamable HTTP)입니다. 로컬 모드는 Lusor 계정, 모델 API 키, 텔레메트리 없이 사용자의 머신에서 바로 실행됩니다.
 
@@ -45,9 +47,9 @@ phone snapshot
 
 사전 빌드된 npm 및 GitHub Release 바이너리는 macOS(`arm64`, `x64`)와 Linux(`x64`)를 지원합니다. Windows와 Linux(`arm64`)는 Rust로 소스에서 빌드해야 합니다(`git clone https://github.com/lusor-ai/phone-cli && cd phone-cli/crates && cargo build --release -p phone-cli`).
 
-## v0.7.2에 포함된 기능
+## v0.7.5에 포함된 기능
 
-[github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli)의 `phone-cli` `v0.7.2`는 27개의 플랫 CLI 명령어 전체, `--format <compact|markdown|json>`(별칭 `md`), 내장 스킬 파일 4개, MCP 도구 이름 16개(stdio 및 루프백 Streamable HTTP)를 제공합니다.
+[github.com/lusor-ai/phone-cli](https://github.com/lusor-ai/phone-cli)의 `phone-cli` `v0.7.5`는 28개의 플랫 CLI 명령어 전체, `--format <compact|markdown|json>`(별칭 `md`), 내장 스킬 파일 4개, MCP 도구 이름 16개(stdio 및 루프백 Streamable HTTP)를 제공합니다.
 
 - **전용 `phone no-thanks` 명령어 (`v0.7.1`).** 연결된 로컬 iPhone 또는 Android 기기에서 설정 앱 정보 또는 iOS 홈 화면 길게 누르기를 통해 Claude(`com.anthropic.claude`)를 제거하고 삭제를 검증합니다(25개 이상 언어와 다중 페이지 SpringBoard 지원, 모호한 상태에서는 안전하게 거부; 직접 OS 제거는 `--direct` / `--confirm`으로 명시 확인).
 
@@ -67,7 +69,7 @@ phone snapshot
 | 대상 | 연결 방식 및 OS | 화면 읽기 및 입력 | 브라우저 검사 | 계정 및 비용 |
 | --- | --- | --- | --- | --- |
 | 실제 iPhone (iOS 27+) | 단일 `phone` 바이너리에 내장된 USB, Wi-Fi, Tailscale 연결(페어링된 USB iPhone에서 CLI Wi-Fi 자동 활성화 및 Linux에서 `/var/run/usbmuxd` 부재 시 내장 `usbmuxd` 자동 활성화 포함). 사전 빌드 바이너리는 macOS(`arm64`, `x64`)와 Linux(`x64`)로 제공되며 Windows와 Linux(`arm64`)는 Rust로 소스 빌드합니다. Xcode, WebDriverAgent, Apple Developer 서명, 별도 `phone-ios` 바이너리가 필요 없습니다. | Mac iPhone 미러링 창을 캡처하지 않고 iOS 접근성 트리를 직접 읽고 네이티브 HID 터치와 키보드 입력을 전송합니다(선택적 로컬 `--read hybrid` 및 `--som` 지원). | 선택적 `--cdp-compat` 브리지를 포함한 Safari 및 WebView WebKit Inspector. | 로컬 무료, 계정 불필요, 모델 API 키 불필요, 텔레메트리 없음. |
-| 실제 iPhone (iOS 27 미만) 및 Xcode 시뮬레이터 | Xcode가 설치된 macOS에서 `phone wda start`(또는 `phone wda start --simulator`)가 iOS 27 미만 iPhone과 부팅된 iOS/iPhone 시뮬레이터용 WebDriverAgent를 `iproxy` 없이 인프로세스(`usbmuxd`)로 자동 빌드, 실행, 포워딩합니다. `simctl` `deviceTypeIdentifier`를 보존해 이름이 바뀐 시뮬레이터도 정확히 분류합니다. `--wda-url <url>`로 격리 터널, USB `iproxy`, 시뮬레이터의 외부 WebDriverAgent 러너에도 연결할 수 있습니다. | `{ ref, seq }` 참조로 iOS 접근성 트리를 읽고 탭, 입력, 스와이프, 스크롤, 통합 `snapshot --screenshot`, 선택적 로컬 `--read hybrid` / `--som`을 실행합니다. | 브라우저/CDP 검사는 네이티브 iOS 27+ 또는 Android를 사용하세요. | 로컬 무료, 계정 불필요, 모델 API 키 불필요, 텔레메트리 없음. |
+| 실제 iPhone (iOS 27 미만) 및 Xcode 시뮬레이터 | Xcode가 설치된 macOS에서 `phone wda start`(또는 `phone wda start --simulator`)가 iOS 27 미만 iPhone과 부팅된 iOS/iPhone 시뮬레이터용 Lusor `apps/ios-wda` 러너를 `iproxy` 없이 인프로세스(`usbmuxd`)로 자동 빌드, 실행, 포워딩합니다. `simctl` `deviceTypeIdentifier`를 보존해 이름이 바뀐 시뮬레이터도 정확히 분류합니다. `--wda-url <url>`은 기본 Appium WebDriverAgent가 아니라 `/state`와 `/inputs/launch`를 제공하는 Lusor `apps/ios-wda` 러너에 격리 터널, USB `iproxy`, 시뮬레이터로 연결합니다. | `{ ref, seq }` 참조로 iOS 접근성 트리를 읽고 탭, 입력, 스와이프, 스크롤, 통합 `snapshot --screenshot`, 선택적 로컬 `--read hybrid` / `--som`을 실행합니다. | 브라우저/CDP 검사는 네이티브 iOS 27+ 또는 Android를 사용하세요. | 로컬 무료, 계정 불필요, 모델 API 키 불필요, 텔레메트리 없음. |
 | 로컬 `vphone-cli` 3.x 가상 Apple 기기 | Full SIP가 켜진 Apple Silicon Mac에서 Xcode 없이 `phone devices`가 `~/.vphone/machines/*/vphone.sock`(및 Launchpad 소켓)의 실행 중인 `vphone-cli` 3.x VM을 자동 탐색하거나, `--vphone-sock <path>` 또는 루프백 `--vphone-url http://127.0.0.1:<port>`(`VPHONE_API_TOKEN`)로 연결합니다. | 네이티브 iOS 접근성 트리(`ui.tree`)와 세대별 `{ ref, seq }` 참조, HID 터치, 유니코드 입력, 하드웨어 키, FrontBoard URL 열기, PNG 스크린샷을 지원합니다. | 브라우저/CDP 검사는 실제 iOS 27+ 또는 Android를 사용하세요. | 로컬 무료, 계정 불필요, 모델 API 키 불필요, 텔레메트리 없음. |
 | Linux `x86sim` Apple 시뮬레이터 (선택적 외부 도구) | `x86_64` Linux에서 `x86sim`을 별도 설치한 경우 `X86SIM_BIN` 또는 `PATH`의 `x86sim`(`--x86sim-bin`, 루프백 `--x86sim-url`, `--x86sim-sock`)으로 iOS, iPadOS, tvOS, watchOS, visionOS 시뮬레이터를 자동 탐색하며 미설치 시 조용히 건너뜁니다. GPL 코드 링크 없이 아웃오브프로세스로만 호출합니다. | 세대별 `{ ref, seq }` 참조, 탭, 입력, 스와이프, 스크롤, TV 리모컨 및 워치 크라운 키, 앱/URL 열기, PNG 스크린샷을 지원합니다. | 브라우저/CDP 검사는 실제 iOS 27+ 또는 Android를 사용하세요. | 로컬 무료, 계정 불필요, 모델 API 키 불필요, 텔레메트리 없음. |
 | 실제 Android 및 에뮬레이터 (폰, 태블릿, Android TV, Fire TV, Wear OS) | USB `adb`, Wi-Fi 무선 디버깅 또는 `adb connect`, Android 에뮬레이터, 또는 서버리스 순수 Rust Direct ADB(`--direct-adb` `nusb` USB + Wireless TLS 1.3 및 `phone android pair` SPAKE2). 선택적 MIT 상주 Helper DEX가 읽기와 액션을 가속합니다. `phone devices`와 `phone doctor`에서 `formFactor` 및 `deviceOs`(`android`, `android-tv`, `fire-tv`, `wear-os`)를 자동 감지합니다. | `{ ref, seq }` 참조(선택적 로컬 `--read hybrid` / `--som`), D-pad 탐색용 `[focused]` 상태 배지, TV 리모컨 및 Wear OS 키, ASCII/유니코드 입력으로 Android UI 접근성 트리를 읽고 조작합니다. | `phone browser call`을 포함한 Chrome 및 WebView CDP. | 로컬 무료, 계정 불필요, 모델 API 키 불필요, 텔레메트리 없음. |
@@ -216,7 +218,7 @@ phone browser tabs
 | `--platform <ios\|android\|macos>` | 기기 선택 범위를 `ios`(`iphone`도 허용), `android`, 또는 `macos`(로컬 전용 네이티브 macOS 데스크톱 제어, 별칭 `mac`, `desktop`)로 제한합니다. |
 | `--direct-adb` | 내장 서버리스 순수 Rust Direct ADB(`nusb` USB + Wireless ADB TLS 1.3, 환경 변수 `PHONE_CLI_DIRECT_ADB=1`)를 사용합니다. |
 | `--embedded-usbmuxd` | 소유자 전용 소켓에서 내장 `usbmuxd` USB 먹서를 사용합니다(환경 변수 `PHONE_CLI_EMBEDDED_USBMUXD=1`, Linux에서 `/var/run/usbmuxd` 부재 시 자동 활성화). |
-| `--wda-url <url>` | 네이티브 iOS 27+ 대신 격리된 WebDriverAgent 러너 URL(터널, USB `iproxy`, iOS 시뮬레이터)에 연결합니다. |
+| `--wda-url <url>` | 네이티브 iOS 27+ 대신 `/state`와 `/inputs/launch`를 제공하는 Lusor `apps/ios-wda` 러너 URL(기본 Appium WebDriverAgent 아님)에 격리 터널, USB `iproxy`, iOS 시뮬레이터로 연결합니다. |
 | `--vphone-sock <path>` | 로컬 `vphone-cli` 3.x Unix 소켓(`vphone.sock`, 환경 변수 `VPHONE_SOCK` 지원)에 직접 연결합니다. |
 | `--vphone-url <url>` | 루프백 전용 `vphone-cli` 3.x HTTP RPC 엔드포인트(`http://127.0.0.1:<port>`, 선택적 `VPHONE_API_TOKEN`, 환경 변수 `VPHONE_API_URL` 지원)에 연결합니다. 비루프백 URL은 거부됩니다. |
 | `--x86sim-bin <path>` | Linux에서 아웃오브프로세스로 호출하는 선택적 외부 `x86sim` 바이너리 경로를 지정합니다(환경 변수 `X86SIM_BIN`). |
@@ -225,6 +227,7 @@ phone browser tabs
 | `--cloud` | `LUSOR_API_KEY`를 사용해 Lusor Cloud 폰에서 명령어를 실행합니다. |
 | `--daemon` | 로컬 명령어를 영구 웜 로컬 데몬으로 라우팅합니다(환경 변수 `PHONE_CLI_DAEMON=1`). |
 | `--daemon-sock <path>` | 데몬 Unix 소켓 경로를 재정의합니다(환경 변수 `PHONE_CLI_DAEMON_SOCK`). |
+| `--humanize` | `tap`, `type`, `swipe`, `scroll`, `swipe-catch`에 자연스러운 터치 모션(곡선 이즈 인/아웃 스와이프, 요소 범위 내 탭 지터와 홀드, 자연스러운 타이핑 리듬)을 적용합니다(환경 변수 `PHONE_CLI_HUMANIZE=1`, 기본 꺼짐). |
 | `--session <name>`, `--id <name>` | `~/.phone-cli/sessions/`에 저장되는 기본 기기별 세션 이름을 재정의합니다. |
 | `--lease <token>` | `phone claim` 또는 `phone lease acquire`로 발급받은 활성 기기 리스 토큰을 전달합니다. |
 | `--wait-secs <0..3600>` | 리스된 기기가 해제될 때까지 최대 `N`초 대기합니다. |
@@ -233,7 +236,7 @@ phone browser tabs
 
 ### 명령어
 
-`v0.7.2`에 포함된 27개의 플랫 CLI 명령어입니다.
+28개의 플랫 CLI 명령어입니다.
 
 | 명령어 | 사용법 | 설명 |
 | --- | --- | --- |
@@ -244,8 +247,9 @@ phone browser tabs
 | `read` | `phone read [-i] [--read tree\|hybrid] [--som] [--som-out <path>] [--screenshot [path]] [--base64]` | 현재 화면을 기본적으로 깔끔한 Markdown으로 읽고(`--format compact` 또는 `--json`으로 변경 가능), `--read hybrid`, `--som`(로컬 전용), `--screenshot` 캡처를 지원합니다. |
 | `tap` | `phone tap <ref> [--seq <n>]` / `phone tap <x> <y>` / `phone tap --text\|--desc\|--res <val> [--index <n>]` | 선택적 `seq` 가드가 있는 스냅샷 참조, 정확한 좌표, 또는 실시간 0 기반 셀렉터를 탭합니다. |
 | `type` | `phone type <text> [--ref <eN> [--seq <n>] \| --text\|--desc\|--res <val> [--index <n>]] [--clear] [--submit]` | 포커스된 입력창이나 지정한 요소에 ASCII 또는 유니코드 텍스트를 입력합니다. 선택적 `seq` 가드, 0 기반 셀렉터 `--index`, 지우기, 제출을 지원합니다. |
-| `swipe` | `phone swipe <x1> <y1> <x2> <y2> [--ms <n>]` / `phone swipe <up\|down\|left\|right> [--ms <n>]` | 좌표 스와이프 또는 방향 스와이프를 수행합니다. 지속 시간(`--ms`, `1`~`60000`, 기본값 `300`)을 선택할 수 있습니다. |
-| `scroll` | `phone scroll <up\|down\|left\|right> [--amount <0.05..0.95>]` | 지정 방향으로 화면 비율만큼 스크롤합니다(권장 `0.05`~`0.95`, 허용 `(0.0, 1.0]`, 기본값 `0.6`). |
+| `swipe` | `phone swipe <x1> <y1> <x2> <y2> [--ms <n>]` / `phone swipe <up\|down\|left\|right> [--ms <n>]` | 좌표 스와이프 또는 방향 스와이프를 수행합니다. 지속 시간(`--ms`, `1`~`60000`, 기본값 `300`)과 `--humanize`를 선택할 수 있습니다. |
+| `swipe-catch` | `phone swipe-catch <up\|down\|left\|right\|x1 y1 x2 y2> [--ms <1..5000>] [--catch-after-ms <0..300>] [--catch-hold-ms <100..300>] [--catch-back-px <0..5000>]` | 화면 경계 안에서 플릭 스와이프 후 관성을 멈추는 가드된 캐치 정지 제스처를 수행합니다(로컬 전용; Android Helper DEX `swipe_catch`, iOS 네이티브 정지 홀드 또는 WDA 캐치, 그 외 호스트 폴백 사용; `--humanize` 지원). |
+| `scroll` | `phone scroll <up\|down\|left\|right> [--amount <0.05..0.95>]` | 지정 방향으로 화면 비율만큼 스크롤합니다(권장 `0.05`~`0.95`, 허용 `(0.0, 1.0]`, 기본값 `0.6`, `--humanize` 지원). |
 | `press` | `phone press <key>` | 핵심 키(`home`, `back`, `enter`, `backspace`, `tab`, `escape`, `up`, `down`, `left`, `right`, `recent`, `search`, `volume-up`, `volume-down`, `power`), TV D-pad 및 미디어 리모컨 키(`dpad_up`, `dpad_down`, `dpad_left`, `dpad_right`, `dpad_center`/`select`/`ok`, `menu`, `play_pause`, `media_play`, `media_pause`, `media_next`, `media_prev`, `rewind`, `fast_forward`, `channel_up`, `channel_down`, `mute`, `captions`, `guide`, `info`), Wear OS / Watch 키(`stem_primary`/`crown`/`watch_button`, `stem_1`, `stem_2`, `stem_3`, `sleep`, `wakeup`)를 전송합니다. |
 | `open` | `phone open <app-or-url>` | 번들 ID, 패키지 이름, 앱 별칭, 또는 URL로 앱을 실행합니다. |
 | `no-thanks` | `phone no-thanks [--direct]` | 연결된 iPhone 또는 Android 폰에서 설정 또는 홈 화면 길게 누르기를 통해 Claude(`com.anthropic.claude`)를 제거하고 삭제를 검증합니다(직접 제거 확인은 `--direct`). |
@@ -272,7 +276,7 @@ phone browser tabs
 ## 알아두면 좋은 점
 
 - **사전 빌드 바이너리와 소스 빌드.** 사전 빌드된 아카이브는 macOS(`arm64`, `x64`)와 Linux(`x64`)로 제공됩니다. Windows와 Linux(`arm64`)에서는 Rust로 소스에서 빌드해야 합니다(`git clone https://github.com/lusor-ai/phone-cli && cd phone-cli/crates && cargo build --release -p phone-cli`).
-- **iOS 27+와 이전 iOS 및 시뮬레이터.** iOS 27+ 실제 iPhone은 Xcode나 WebDriverAgent 없이 USB, Wi-Fi, Tailscale로 로컬에서 바로 동작합니다. iOS 27 이전 iPhone(예: iOS 26)과 부팅된 iOS/iPhone 시뮬레이터는 macOS + Xcode의 `phone wda` 또는 외부 WebDriverAgent 러너의 `--wda-url <url>`을 사용합니다. macOS에서 `phone devices`는 부팅된 iPad, Apple TV, Apple Watch, Vision Pro 시뮬레이터도 탐색하고 분류합니다.
+- **iOS 27+와 이전 iOS 및 시뮬레이터.** iOS 27+ 실제 iPhone은 Xcode나 WebDriverAgent 없이 USB, Wi-Fi, Tailscale로 로컬에서 바로 동작합니다. iOS 27 이전 iPhone(예: iOS 26)과 부팅된 iOS/iPhone 시뮬레이터는 macOS + Xcode의 `phone wda` 또는 기본 Appium WebDriverAgent가 아닌 Lusor `apps/ios-wda` 러너(`/state`, `/inputs/launch` 제공)의 `--wda-url <url>`을 사용합니다. macOS에서 `phone devices`는 부팅된 iPad, Apple TV, Apple Watch, Vision Pro 시뮬레이터도 탐색하고 분류합니다.
 - **기본 로컬 프라이버시.** 로컬 명령어는 Lusor 계정과 모델 API 키가 필요 없으며 텔레메트리를 전송하지 않습니다. 클라우드 호출은 `LUSOR_API_KEY`와 함께 `--cloud`를 명시적으로 전달할 때만 실행됩니다.
 
 ## 함께 쓰는 패키지
@@ -295,7 +299,7 @@ phone browser tabs
 
 - Jackson Coxson의 [`idevice`](https://github.com/jkcoxson/idevice) 및 [`jktcp`](https://github.com/jkcoxson/jktcp) (MIT 라이선스). Xcode 없는 iOS 27+ 제어를 구동하는 CoreDevice 터널, RSD, DDI/Cryptex1, HID, WebInspector 프로토콜 스택.
 - Android Platform Tools(`adb` 및 `uiautomator`)와 Chrome DevTools Protocol(CDP). Android 기기 제어, UI 접근성 트리, 브라우저 검사.
-- [Appium WebDriverAgent](https://github.com/appium/WebDriverAgent) (BSD-3-Clause). 이전 iOS 버전 및 iOS 시뮬레이터용 선택적 `--wda-url` 폴백.
+- [Appium WebDriverAgent](https://github.com/appium/WebDriverAgent) (BSD-3-Clause). 이전 iOS 버전 및 iOS 시뮬레이터에서 `phone wda`와 `--wda-url`이 사용하는 Lusor [`apps/ios-wda`](https://github.com/lusor-ai/lusor/tree/main/apps/ios-wda) 러너의 업스트림 기반.
 - [Model Context Protocol (MCP)](https://modelcontextprotocol.io). `phone mcp`가 제공하는 stdio JSON-RPC 2.0 서버.
 
 **만든 이유.** 코딩 에이전트는 이미 터미널과 브라우저를 능숙하게 다루지만, 실제 폰은 여전히 Xcode 서명, 불안정한 OCR 루프, 일회성 스크립트 뒤에 가로막혀 있습니다. `phone-cli`는 실제 iPhone, Android 기기, 시뮬레이터, 선택적 클라우드 폰을 하나의 빠른 바이너리, 하나의 접근성 트리 참조 모델, 하나의 stdio MCP 서버 뒤에 통합합니다.

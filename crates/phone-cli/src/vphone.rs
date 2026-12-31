@@ -814,6 +814,10 @@ impl VphoneBackend {
 
     /// Checks whether `bundle_id` is installed on the `vphone` guest via `apps.list`.
     ///
+    /// Tries the `vphoned` 3.6.0 `{"bundle_id": bundle_id}` single-app lookup first and falls
+    /// back to an unfiltered `apps.list` (`{}`) when an older 3.5.x `vphoned` rejects the
+    /// `bundle_id` parameter.
+    ///
     /// # Errors
     ///
     /// Returns an error string on empty bundle ID, RPC failure, or unrecognized response shape.
@@ -822,8 +826,14 @@ impl VphoneBackend {
         if trimmed.is_empty() {
             return Err("bundle_id must not be empty".to_string());
         }
-        let val = self.rpc("apps.list", &json!({}))?;
-        vphone_apps_list_contains(&val, trimmed)
+        match self.rpc("apps.list", &json!({ "bundle_id": trimmed })) {
+            Ok(val) => vphone_apps_list_contains(&val, trimmed),
+            Err(err) if is_unknown_param_error(&err) => {
+                let val = self.rpc("apps.list", &json!({}))?;
+                vphone_apps_list_contains(&val, trimmed)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Uninstalls an app by bundle ID via `apps.uninstall`.
@@ -1203,6 +1213,16 @@ pub fn is_springboard_refusal(err_msg: &str) -> bool {
         || lower.contains("no frontmost app")
 }
 
+/// Returns `true` when a `vphoned` error rejects an unrecognized RPC parameter (such as `bundle_id`
+/// on `apps.list` in `vphoned` 3.5.x before 3.6.0).
+fn is_unknown_param_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("unknown param")
+        || lower.contains("unknown parameter")
+        || lower.contains("unexpected param")
+        || (lower.contains("invalid_param") && lower.contains("bundle_id"))
+}
+
 /// Parses a `vphone` `ui.tree` response payload into flat [`InteractElement`] records ready for
 /// `InteractEngine` generational `{ seq, ref: "e0".."eN" }` stamping.
 #[must_use]
@@ -1314,6 +1334,7 @@ fn collect_vphone_elements(node: &Value, out: &mut Vec<InteractElement>) {
                 selected,
                 disabled,
                 focused,
+                clickable,
             });
         }
     }
@@ -2195,5 +2216,162 @@ mod tests {
                 "error message must explain unrecognized apps.list shape for {bad}"
             );
         }
+    }
+
+    fn spawn_mock_rpc_http_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, thread::JoinHandle<Vec<Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::with_capacity(responses.len());
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept loopback");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = stream.read(&mut chunk).expect("read HTTP request");
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            for line in head.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len().saturating_sub(end) >= content_len {
+                            break;
+                        }
+                    }
+                }
+                let start = header_end.expect("HTTP header separator");
+                let body_end = (start + content_len).min(raw.len());
+                let json_part = std::str::from_utf8(&raw[start..body_end])
+                    .expect("UTF-8 RPC body")
+                    .trim();
+                let parsed: Value = serde_json::from_str(json_part).expect("parse RPC body");
+                seen.push(parsed);
+                let reason = if status == 200 {
+                    "OK"
+                } else if status == 400 {
+                    "Bad Request"
+                } else {
+                    "Service Unavailable"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write response");
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn is_app_installed_uses_360_bundle_id_filter_when_supported() {
+        let (base_url, server) = spawn_mock_rpc_http_server(vec![
+            (
+                200,
+                r#"{"ok":true,"result":{"apps":[{"bundle_id":"com.anthropic.claude","name":"Claude"}]}}"#,
+            ),
+            (200, r#"{"ok":true,"result":{"apps":[]}}"#),
+        ]);
+        let backend = VphoneBackend::new(
+            "vphone:test360",
+            VphoneEndpoint::Http {
+                base_url,
+                token: None,
+            },
+        );
+        assert_eq!(backend.is_app_installed("com.anthropic.claude"), Ok(true));
+        assert_eq!(backend.is_app_installed("com.example.missing"), Ok(false));
+
+        let seen = server.join().expect("join mock server");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["method"], "apps.list");
+        assert_eq!(
+            seen[0]["params"],
+            json!({ "bundle_id": "com.anthropic.claude" })
+        );
+        assert_eq!(seen[1]["method"], "apps.list");
+        assert_eq!(
+            seen[1]["params"],
+            json!({ "bundle_id": "com.example.missing" })
+        );
+    }
+
+    #[test]
+    fn is_app_installed_falls_back_to_unfiltered_apps_list_on_35x_unknown_param() {
+        let (base_url, server) = spawn_mock_rpc_http_server(vec![
+            (
+                400,
+                r#"{"ok":false,"error":{"code":"invalid_param","message":"Unknown param: bundle_id","hint":"Valid params: filter, limit, cursor"}}"#,
+            ),
+            (
+                200,
+                r#"{"ok":true,"result":{"apps":[{"bundle_id":"com.apple.Preferences"},{"bundle_id":"com.anthropic.claude","name":"Claude"}]}}"#,
+            ),
+            (
+                400,
+                r#"{"ok":false,"error":{"code":"invalid_param","message":"Unknown param: bundle_id"}}"#,
+            ),
+            (
+                200,
+                r#"{"ok":true,"result":{"apps":[{"bundle_id":"com.apple.Preferences"}]}}"#,
+            ),
+            (
+                503,
+                r#"{"ok":false,"error":{"code":"unavailable","message":"guest not connected"}}"#,
+            ),
+        ]);
+        let backend = VphoneBackend::new(
+            "vphone:test351",
+            VphoneEndpoint::Http {
+                base_url,
+                token: None,
+            },
+        );
+        assert_eq!(backend.is_app_installed("com.anthropic.claude"), Ok(true));
+        assert_eq!(backend.is_app_installed("com.example.missing"), Ok(false));
+        let err = backend
+            .is_app_installed("com.anthropic.claude")
+            .expect_err("non-param errors must propagate without fallback");
+        assert!(
+            err.contains("guest not connected"),
+            "unexpected error: {err}"
+        );
+
+        let seen = server.join().expect("join mock server");
+        assert_eq!(seen.len(), 5);
+        assert_eq!(
+            seen[0]["params"],
+            json!({ "bundle_id": "com.anthropic.claude" })
+        );
+        assert_eq!(seen[1]["params"], json!({}));
+        assert_eq!(
+            seen[2]["params"],
+            json!({ "bundle_id": "com.example.missing" })
+        );
+        assert_eq!(seen[3]["params"], json!({}));
+        assert_eq!(
+            seen[4]["params"],
+            json!({ "bundle_id": "com.anthropic.claude" })
+        );
     }
 }

@@ -4,12 +4,16 @@
 //! `LUSOR_API_KEY` (or `~/.lusor/config.json`). Makes zero network calls unless `--cloud`
 //! or `phone doctor cloud` is explicitly invoked.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lusor_drivers::interact::{InteractElement, SnapshotScreen, Target};
+use lusor_drivers::interact::{
+    Frame, InteractBackend, InteractElement, InteractEngine, InteractError, Point, RawScreen,
+    SnapshotScreen, StaleRefError, Target,
+};
 use lusor_drivers::uiautomator::ScreenSize;
 use lusor_format::Platform;
 use serde::Deserialize;
@@ -536,14 +540,73 @@ pub fn build_cloud_open_action_for_platform(target: &str, platform: Platform) ->
     build_cloud_open_action(&resolved)
 }
 
-/// Formats a non-2xx `POST /v1/interact` error, attaching an actionable hint when
-/// an `openApp` request is rejected with HTTP 400 (for example an unrecognized bare app name).
+fn is_stale_ref_object(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let code = obj.get("code").and_then(Value::as_str).unwrap_or("");
+    let error = obj.get("error").and_then(Value::as_str).unwrap_or("");
+    let message = obj.get("message").and_then(Value::as_str).unwrap_or("");
+    code == "stale_ref"
+        || error == "stale_ref"
+        || error.starts_with("stale_ref:")
+        || message.starts_with("stale_ref:")
+}
+
+fn find_stale_ref_entry(val: &Value) -> Option<&Value> {
+    if let Some(arr) = val.as_array() {
+        return arr.iter().find(|item| is_stale_ref_object(item));
+    }
+    if is_stale_ref_object(val) {
+        return Some(val);
+    }
+    val.get("result").and_then(find_stale_ref_entry)
+}
+
+fn build_cloud_stale_ref_cli_error(message: String, screen: Option<SnapshotScreen>) -> CliError {
+    CliError {
+        exit_code: crate::output::EXIT_RUNTIME,
+        code: "stale_ref".to_string(),
+        message,
+        screen: screen.map(Box::new),
+        hint: Some("reselect a ref from the fresh snapshot and retry".to_string()),
+    }
+}
+
+fn parse_cloud_http_stale_ref(http_status: u16, resp_text: &str) -> Option<CliError> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(resp_text) {
+        if let Some(entry) = find_stale_ref_entry(&parsed) {
+            let msg = entry
+                .get("message")
+                .or_else(|| entry.get("error"))
+                .and_then(Value::as_str)
+                .map_or_else(|| extract_cloud_err(resp_text), ToString::to_string);
+            let fresh =
+                parse_cloud_snapshot_value(entry).or_else(|| parse_cloud_snapshot_value(&parsed));
+            return Some(build_cloud_stale_ref_cli_error(msg, fresh));
+        }
+    }
+    let err_detail = extract_cloud_err(resp_text);
+    if http_status == 409 && err_detail.contains("stale_ref") {
+        return Some(build_cloud_stale_ref_cli_error(
+            err_detail,
+            parse_cloud_snapshot_output(resp_text),
+        ));
+    }
+    None
+}
+
+/// Formats a non-2xx `POST /v1/interact` error, surfacing `stale_ref` payloads and attaching an
+/// actionable hint when an `openApp` request is rejected with HTTP 400.
 #[must_use]
 pub fn format_cloud_interact_http_error(
     http_status: u16,
     resp_text: &str,
     direct: &Value,
 ) -> CliError {
+    if let Some(stale) = parse_cloud_http_stale_ref(http_status, resp_text) {
+        return stale;
+    }
     let err_detail = extract_cloud_err(resp_text);
     let mut err = CliError::runtime(
         "cloud_error",
@@ -583,10 +646,65 @@ pub fn build_cloud_interact_body(
     Value::Object(obj)
 }
 
+fn parse_positive_dim(val: &Value) -> Option<u32> {
+    if let Some(n) = val.as_u64() {
+        return u32::try_from(n).ok().filter(|&v| v > 0);
+    }
+    let f = val.as_f64()?;
+    if !f.is_finite() || f <= 0.0 || f > f64::from(u32::MAX) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rounded = f.round() as u32;
+    (rounded > 0).then_some(rounded)
+}
+
+fn parse_cloud_element(item: &Value) -> Option<InteractElement> {
+    if let Ok(el) = serde_json::from_value::<InteractElement>(item.clone()) {
+        return Some(el);
+    }
+    let obj = item.as_object()?;
+    let mut normalized = obj.clone();
+    normalized
+        .entry("class".to_string())
+        .or_insert_with(|| Value::String(String::new()));
+    if let Some(frame_arr) = normalized.get("frame").and_then(Value::as_array) {
+        if frame_arr.len() == 4 {
+            let mut ints = Vec::with_capacity(4);
+            let mut all_valid = true;
+            for coord in frame_arr {
+                if let Some(n) = coord.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                    ints.push(Value::from(n));
+                } else if let Some(f) = coord.as_f64().filter(|f| f.is_finite()) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let rounded = f.round() as i64;
+                    if let Ok(n) = i32::try_from(rounded) {
+                        ints.push(Value::from(n));
+                    } else {
+                        all_valid = false;
+                        break;
+                    }
+                } else {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if all_valid {
+                normalized.insert("frame".to_string(), Value::Array(ints));
+            }
+        }
+    }
+    serde_json::from_value::<InteractElement>(Value::Object(normalized)).ok()
+}
+
 /// Parses a `SnapshotScreen` out of a Cloud `/v1/interact` `output` JSON string.
 #[must_use]
 pub fn parse_cloud_snapshot_output(output: &str) -> Option<SnapshotScreen> {
     let parsed: Value = serde_json::from_str(output).ok()?;
+    parse_cloud_snapshot_value(&parsed)
+}
+
+fn parse_cloud_snapshot_value(parsed: &Value) -> Option<SnapshotScreen> {
     let root = parsed
         .get("screen")
         .filter(|v| v.get("elements").is_some() && v.get("seq").is_some())
@@ -596,13 +714,13 @@ pub fn parse_cloud_snapshot_output(output: &str) -> Option<SnapshotScreen> {
                 .and_then(|r| r.get("screen"))
                 .filter(|v| v.get("elements").is_some() && v.get("seq").is_some())
         })
-        .unwrap_or(&parsed);
+        .unwrap_or(parsed);
 
     let seq = root.get("seq").and_then(Value::as_u64)?;
     let elems_val = root.get("elements").and_then(Value::as_array)?;
     let mut elements = Vec::with_capacity(elems_val.len());
     for item in elems_val {
-        if let Ok(el) = serde_json::from_value::<InteractElement>(item.clone()) {
+        if let Some(el) = parse_cloud_element(item) {
             elements.push(el);
         }
     }
@@ -610,15 +728,26 @@ pub fn parse_cloud_snapshot_output(output: &str) -> Option<SnapshotScreen> {
         .get("size")
         .or_else(|| root.get("screen"))
         .and_then(|s| {
-            let w = s.get("width")?.as_u64()?;
-            let h = s.get("height")?.as_u64()?;
-            Some(ScreenSize::new(
-                u32::try_from(w).ok()?,
-                u32::try_from(h).ok()?,
-            ))
+            let w = parse_positive_dim(s.get("width")?)?;
+            let h = parse_positive_dim(s.get("height")?)?;
+            Some(ScreenSize::new(w, h))
+        })
+        .or_else(|| {
+            let w = parse_positive_dim(root.get("screenWidth")?)?;
+            let h = parse_positive_dim(root.get("screenHeight")?)?;
+            Some(ScreenSize::new(w, h))
         });
     let app = root
         .get("app")
+        .or_else(|| root.get("package"))
+        .or_else(|| root.get("bundleId"))
+        .or_else(|| root.get("bundle_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let formatted = root
+        .get("formatted")
         .and_then(Value::as_str)
         .map(ToString::to_string);
     Some(SnapshotScreen {
@@ -626,7 +755,7 @@ pub fn parse_cloud_snapshot_output(output: &str) -> Option<SnapshotScreen> {
         size,
         app,
         elements,
-        formatted: None,
+        formatted,
     })
 }
 
@@ -840,7 +969,8 @@ where
         effective_device.as_deref(),
         &mut session,
         direct,
-        global,
+        global.lease.as_deref(),
+        global.wait_secs.unwrap_or(0),
         leases_path,
     )?;
 
@@ -852,34 +982,724 @@ where
     }
     save_session(sessions_dir, &session)?;
 
+    check_cloud_interact_status(&status)?;
+
+    Ok((status, session))
+}
+
+fn check_cloud_interact_status(status: &CloudInteractStatus) -> Result<(), CliError> {
     if status.status == "failed" || status.status == "cancelled" || !status.success {
         let err_msg = status
             .error
             .clone()
             .unwrap_or_else(|| format!("cloud interact turn {}", status.status));
-        if let Some(out) = &status.output {
-            if let Ok(parsed) = serde_json::from_str::<Value>(out) {
-                let code = parsed
-                    .get("code")
-                    .or_else(|| parsed.get("error"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if code == "stale_ref" || err_msg.contains("stale_ref") {
-                    let fresh = parse_cloud_snapshot_output(out);
-                    return Err(CliError {
-                        exit_code: crate::output::EXIT_RUNTIME,
-                        code: "stale_ref".to_string(),
-                        message: err_msg,
-                        screen: fresh.map(Box::new),
-                        hint: Some("reselect a ref from the fresh snapshot and retry".to_string()),
-                    });
-                }
-            }
+        let parsed = status
+            .output
+            .as_deref()
+            .and_then(|out| serde_json::from_str::<Value>(out).ok());
+        let stale_entry = parsed.as_ref().and_then(find_stale_ref_entry);
+        if stale_entry.is_some() || err_msg.contains("stale_ref") {
+            let fresh = stale_entry
+                .and_then(parse_cloud_snapshot_value)
+                .or_else(|| parsed.as_ref().and_then(parse_cloud_snapshot_value));
+            return Err(build_cloud_stale_ref_cli_error(err_msg, fresh));
         }
         return Err(CliError::runtime("cloud_interact_failed", err_msg));
     }
+    Ok(())
+}
 
-    Ok((status, session))
+fn infer_android_app_from_elements(elements: &[InteractElement]) -> Option<String> {
+    let mut system_ui: Option<String> = None;
+    for el in elements {
+        let Some(raw_id) = el.id.as_deref() else {
+            continue;
+        };
+        let Some((pkg, _)) = raw_id.split_once(":id/") else {
+            continue;
+        };
+        let pkg = pkg.trim();
+        if pkg.is_empty() || !pkg.contains('.') || pkg.eq_ignore_ascii_case("android") {
+            continue;
+        }
+        if pkg.eq_ignore_ascii_case("com.android.systemui") {
+            if system_ui.is_none() {
+                system_ui = Some(pkg.to_string());
+            }
+            continue;
+        }
+        return Some(pkg.to_string());
+    }
+    system_ui
+}
+
+struct ResolvedCloudEngineTarget {
+    device_id: String,
+    target_platform: TargetPlatform,
+    mobile_platform: Platform,
+}
+
+fn ensure_cloud_platform_match(
+    device_id: &str,
+    device_platform: TargetPlatform,
+    requested_platform: Option<TargetPlatform>,
+) -> Result<ResolvedCloudEngineTarget, CliError> {
+    if let Some(want) = requested_platform {
+        if want != device_platform {
+            return Err(CliError::bad_request(
+                "platform_mismatch",
+                format!(
+                    "cloud device \"{device_id}\" is {} but --platform {} was requested",
+                    device_platform.as_str(),
+                    want.as_str()
+                ),
+            ));
+        }
+    }
+    let mobile_platform = device_platform.as_mobile_platform().ok_or_else(|| {
+        CliError::bad_request(
+            "unsupported_cloud_platform",
+            format!(
+                "unsupported cloud platform \"{}\"; expected android or ios",
+                device_platform.as_str()
+            ),
+        )
+    })?;
+    Ok(ResolvedCloudEngineTarget {
+        device_id: device_id.to_string(),
+        target_platform: device_platform,
+        mobile_platform,
+    })
+}
+
+fn resolve_cloud_platform_for_device(
+    devices: &[UnifiedDevice],
+    device_id: &str,
+    requested_platform: Option<TargetPlatform>,
+    fallback_platform: Option<TargetPlatform>,
+    raw_query: &str,
+) -> Result<ResolvedCloudEngineTarget, CliError> {
+    let want_key = canonical_device_key(device_id);
+    if let Some(dev) = devices
+        .iter()
+        .find(|d| canonical_device_key(&d.id) == want_key)
+    {
+        let dev_plat = parse_cloud_platform(dev.platform).unwrap_or(TargetPlatform::Android);
+        return ensure_cloud_platform_match(&dev.id, dev_plat, requested_platform);
+    }
+    if let Some(plat) = requested_platform.or(fallback_platform) {
+        return ensure_cloud_platform_match(device_id, plat, requested_platform);
+    }
+    Err(CliError::runtime(
+        "device_not_found",
+        format!(
+            "cloud device \"{raw_query}\" was not found in Lusor Cloud; run `phone --cloud devices` or pass --platform android|ios"
+        ),
+    )
+    .with_hint("run `phone --cloud devices` to list available cloud devices"))
+}
+
+fn resolve_cloud_engine_target(
+    cfg: &CloudConfig,
+    global: &GlobalOptions,
+    sessions_dir: &Path,
+    leases_path: &Path,
+) -> Result<ResolvedCloudEngineTarget, CliError> {
+    reject_macos_cloud_target(global)?;
+
+    if let Some(raw) = global
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let devices = fetch_cloud_devices(cfg)?;
+        let registry = load_default_device_registry_best_effort();
+        let resolvable: Vec<ResolvableDevice> =
+            devices.iter().map(UnifiedDevice::to_resolvable).collect();
+        let candidate_id = match resolve_device_query(raw, &resolvable, &registry)? {
+            DeviceLookup::MatchedLive(id) | DeviceLookup::MatchedStoredAlias { id, .. } => id,
+            DeviceLookup::NotFound => raw.to_string(),
+        };
+        return resolve_cloud_platform_for_device(
+            &devices,
+            &candidate_id,
+            global.platform,
+            None,
+            raw,
+        );
+    }
+
+    if let Some(tok) = global
+        .lease
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(leased_dev) = resolve_device_for_lease_token_at(leases_path, tok)? else {
+            return Err(CliError::runtime(
+                "lease_not_found",
+                "provided --lease token does not match any active cloud device lease (expired or released)",
+            )
+            .with_hint("re-acquire with `phone lease acquire -d <device>` before retrying"));
+        };
+        let devices = fetch_cloud_devices(cfg)?;
+        return resolve_cloud_platform_for_device(
+            &devices,
+            &leased_dev,
+            global.platform,
+            None,
+            &leased_dev,
+        );
+    }
+
+    if let Some(sess_key) = global.session.as_deref() {
+        if let Some(existing) = load_session_optional(sessions_dir, sess_key)? {
+            if existing.cloud {
+                if let Some(dev_id) = normalize_concrete_cloud_device_id(Some(&existing.device)) {
+                    let devices = fetch_cloud_devices(cfg)?;
+                    return resolve_cloud_platform_for_device(
+                        &devices,
+                        &dev_id,
+                        global.platform,
+                        Some(existing.platform),
+                        &dev_id,
+                    );
+                }
+            }
+        }
+    }
+
+    select_single_ready_cloud_device(cfg, global.platform)
+}
+
+fn select_single_ready_cloud_device(
+    cfg: &CloudConfig,
+    requested_platform: Option<TargetPlatform>,
+) -> Result<ResolvedCloudEngineTarget, CliError> {
+    let mut devices = fetch_cloud_devices(cfg)?;
+    if let Some(want) = requested_platform {
+        let want_str = want.as_str();
+        devices.retain(|d| d.platform == want_str);
+    }
+    let ready: Vec<&UnifiedDevice> = devices.iter().filter(|d| d.ready).collect();
+    match ready.as_slice() {
+        [only] => {
+            let plat = parse_cloud_platform(only.platform).unwrap_or(TargetPlatform::Android);
+            ensure_cloud_platform_match(&only.id, plat, requested_platform)
+        }
+        [] if devices.is_empty() => Err(CliError::runtime(
+            "no_device",
+            "no Lusor Cloud device found; create a cloud phone or pass --device <id>",
+        )
+        .with_hint("run `phone --cloud devices` to list available cloud devices")),
+        [] => Err(CliError::runtime(
+            "no_device",
+            format!(
+                "no ready Lusor Cloud device found ({} offline or paused); start a cloud phone or pass --device <id>",
+                devices.len()
+            ),
+        )
+        .with_hint("run `phone --cloud devices` to inspect cloud device status")),
+        many => {
+            let preview: Vec<String> = many
+                .iter()
+                .take(6)
+                .map(|d| format!("{} ({})", d.id, d.platform))
+                .collect();
+            let extra = many.len().saturating_sub(preview.len());
+            let suffix = if extra > 0 {
+                format!(", +{extra} more")
+            } else {
+                String::new()
+            };
+            Err(CliError::bad_request(
+                "ambiguous_device",
+                format!(
+                    "multiple ready Lusor Cloud devices found ({}{}); pass --device <id> or --platform android|ios",
+                    preview.join(", "),
+                    suffix
+                ),
+            )
+            .with_hint("run `phone --cloud devices` and pass `--device <id>`"))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CloudSnapshotEntry {
+    server_ref: String,
+    center: Option<Point>,
+}
+
+#[derive(Debug, Clone)]
+struct CloudSnapshotMapping {
+    server_seq: u64,
+    local_to_server: HashMap<String, CloudSnapshotEntry>,
+}
+
+/// [`InteractBackend`] routed over Lusor Cloud `/v1/interact` direct turns.
+///
+/// Reuses the active cloud `task_id` across turns in the session for snapshot continuity and
+/// keeps API credentials strictly in memory.
+pub struct CloudInteractBackend {
+    cfg: CloudConfig,
+    platform: Platform,
+    device_id: String,
+    lease_token: Option<String>,
+    wait_secs: u64,
+    leases_path: PathBuf,
+    session: PersistedSession,
+    last_size: Option<ScreenSize>,
+    last_opened_app: Option<String>,
+    last_error: Option<CliError>,
+    active_cloud_snapshot: Option<CloudSnapshotMapping>,
+    active_server_snapshot: Option<SnapshotScreen>,
+    last_server_seq: Option<u64>,
+}
+
+impl CloudInteractBackend {
+    /// Creates a new cloud backend bound to `device_id` and `platform`.
+    #[must_use]
+    pub fn new(
+        cfg: CloudConfig,
+        platform: Platform,
+        device_id: String,
+        lease_token: Option<String>,
+        wait_secs: u64,
+        leases_path: PathBuf,
+        session: PersistedSession,
+    ) -> Self {
+        let last_size = session.snapshot.as_ref().and_then(|s| s.size);
+        Self {
+            cfg,
+            platform,
+            device_id,
+            lease_token,
+            wait_secs,
+            leases_path,
+            session,
+            last_size,
+            last_opened_app: None,
+            last_error: None,
+            active_cloud_snapshot: None,
+            active_server_snapshot: None,
+            last_server_seq: None,
+        }
+    }
+
+    /// Returns the active Lusor Cloud `/v1/interact` task ID, if a turn has started.
+    #[must_use]
+    pub fn cloud_task_id(&self) -> Option<&str> {
+        self.session.cloud_task_id.as_deref()
+    }
+
+    /// Takes the most recent structured [`CliError`] captured during a backend call.
+    pub fn take_last_error(&mut self) -> Option<CliError> {
+        self.last_error.take()
+    }
+
+    fn dispatch_direct(&mut self, direct: Value) -> Result<CloudInteractStatus, CliError> {
+        self.active_cloud_snapshot = None;
+        self.active_server_snapshot = None;
+        self.last_error = None;
+        let status = match send_and_poll_interact(
+            &self.cfg,
+            Some(self.device_id.as_str()),
+            &mut self.session,
+            direct,
+            self.lease_token.as_deref(),
+            self.wait_secs,
+            &self.leases_path,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+        if let Some(assigned) = normalize_concrete_cloud_device_id(Some(&self.session.device)) {
+            self.device_id = assigned;
+        }
+        if let Err(err) = check_cloud_interact_status(&status) {
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+        Ok(status)
+    }
+}
+
+impl InteractBackend for CloudInteractBackend {
+    fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    fn read_screen(&mut self) -> Result<RawScreen, String> {
+        let status = self
+            .dispatch_direct(json!({ "type": "state" }))
+            .map_err(|err| err.message)?;
+        let Some(raw_out) = status.output.as_deref() else {
+            let err =
+                CliError::runtime("cloud_error", "cloud state response did not contain output");
+            let msg = err.message.clone();
+            self.last_error = Some(err);
+            return Err(msg);
+        };
+        let Some(screen) = parse_cloud_snapshot_output(raw_out) else {
+            let err = CliError::runtime(
+                "cloud_error",
+                "cloud state response did not contain a valid snapshot",
+            );
+            let msg = err.message.clone();
+            self.last_error = Some(err);
+            return Err(msg);
+        };
+        if let Some(size) = screen.size {
+            self.last_size = Some(size);
+        }
+        let mut local_to_server = HashMap::with_capacity(screen.elements.len());
+        for (idx, el) in screen.elements.iter().enumerate() {
+            let local_ref = format!("e{idx}");
+            let server_ref = el
+                .r#ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| local_ref.clone(), ToString::to_string);
+            local_to_server.insert(
+                local_ref,
+                CloudSnapshotEntry {
+                    server_ref,
+                    center: el.frame_center(screen.size),
+                },
+            );
+        }
+        self.last_server_seq = Some(screen.seq);
+        self.active_cloud_snapshot = Some(CloudSnapshotMapping {
+            server_seq: screen.seq,
+            local_to_server,
+        });
+        let app = screen
+            .app
+            .clone()
+            .or_else(|| infer_android_app_from_elements(&screen.elements))
+            .or_else(|| self.last_opened_app.clone());
+        self.active_server_snapshot = Some(SnapshotScreen {
+            seq: screen.seq,
+            size: screen.size,
+            app: app.clone(),
+            elements: screen.elements.clone(),
+            formatted: screen.formatted.clone(),
+        });
+        Ok(RawScreen {
+            size: screen.size,
+            app,
+            elements: screen.elements,
+            formatted: screen.formatted,
+        })
+    }
+
+    fn current_screen_size(&mut self) -> Option<ScreenSize> {
+        self.last_size
+    }
+
+    fn tap(&mut self, point: Point) -> Result<(), String> {
+        self.dispatch_direct(json!({
+            "type": "tap",
+            "x": point.x,
+            "y": point.y,
+        }))
+        .map(|_| ())
+        .map_err(|err| err.message)
+    }
+
+    fn tap_snapshot_ref(
+        &mut self,
+        ref_id: &str,
+        _seq: u64,
+        point: Point,
+    ) -> Result<(), InteractError> {
+        // INVARIANT: cloud snapshot-ref taps must dispatch server-issued { ref, seq } and never fall back to raw coordinates.
+        let Some(snapshot) = self.active_cloud_snapshot.take() else {
+            self.active_server_snapshot = None;
+            return Err(InteractError::StaleRef(Box::new(StaleRefError {
+                r#ref: ref_id.to_string(),
+                expected_seq: None,
+                current_seq: self.last_server_seq.unwrap_or(0),
+                screen: None,
+                reason: format!(
+                    "cloud snapshot ref \"{ref_id}\" is stale because no active server snapshot is cached"
+                ),
+            })));
+        };
+        self.active_server_snapshot = None;
+        let Some(entry) = snapshot.local_to_server.get(ref_id) else {
+            return Err(InteractError::StaleRef(Box::new(StaleRefError {
+                r#ref: ref_id.to_string(),
+                expected_seq: Some(snapshot.server_seq),
+                current_seq: snapshot.server_seq,
+                screen: None,
+                reason: format!(
+                    "cloud snapshot ref \"{ref_id}\" was not present in server snapshot seq {}",
+                    snapshot.server_seq
+                ),
+            })));
+        };
+        let center_matches = entry.center.is_some_and(|c| {
+            (i64::from(c.x) - i64::from(point.x)).abs() <= 1
+                && (i64::from(c.y) - i64::from(point.y)).abs() <= 1
+        });
+        if !center_matches {
+            return Err(InteractError::StaleRef(Box::new(StaleRefError {
+                r#ref: entry.server_ref.clone(),
+                expected_seq: Some(snapshot.server_seq),
+                current_seq: snapshot.server_seq,
+                screen: None,
+                reason: format!(
+                    "cloud snapshot ref \"{}\" no longer matches the resolved element bounds on server snapshot seq {}",
+                    entry.server_ref, snapshot.server_seq
+                ),
+            })));
+        }
+        let server_seq = snapshot.server_seq;
+        let server_ref = entry.server_ref.clone();
+        let payload = json!({
+            "type": "tap",
+            "ref": server_ref,
+            "seq": server_seq,
+        });
+        match self.dispatch_direct(payload) {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == "stale_ref" => {
+                let current_seq = err.screen.as_ref().map_or(server_seq, |s| s.seq);
+                if let Some(fresh_seq) = err.screen.as_ref().map(|s| s.seq) {
+                    self.last_server_seq = Some(fresh_seq);
+                }
+                Err(InteractError::StaleRef(Box::new(StaleRefError {
+                    r#ref: server_ref,
+                    expected_seq: Some(server_seq),
+                    current_seq,
+                    screen: err.screen.map(|s| *s),
+                    reason: err.message,
+                })))
+            }
+            Err(err) => Err(InteractError::Driver(err.message)),
+        }
+    }
+
+    fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String> {
+        self.dispatch_direct(json!({
+            "type": "type",
+            "text": text,
+            "clear": clear,
+        }))
+        .map(|_| ())
+        .map_err(|err| err.message)
+    }
+
+    fn set_value(&mut self, _frame: Frame, _value: &str) -> Result<(), String> {
+        Err("set_value is not supported via cloud direct actions".to_string())
+    }
+
+    fn swipe(&mut self, start: Point, end: Point, duration_ms: u32) -> Result<(), String> {
+        self.dispatch_direct(json!({
+            "type": "swipe",
+            "startX": start.x,
+            "startY": start.y,
+            "endX": end.x,
+            "endY": end.y,
+            "durationMs": duration_ms.max(1),
+        }))
+        .map(|_| ())
+        .map_err(|err| err.message)
+    }
+
+    fn key(&mut self, key: Option<&str>, key_code: Option<u32>) -> Result<(), String> {
+        let action = if let Some(code) = key_code {
+            json!({ "type": "key", "keyCode": code })
+        } else if let Some(name) = key {
+            build_cloud_press_action(name).map_err(|err| err.message)?
+        } else {
+            return Err("key requires a key name or keyCode".to_string());
+        };
+        self.dispatch_direct(action)
+            .map(|_| ())
+            .map_err(|err| err.message)
+    }
+
+    fn back(&mut self) -> Result<(), String> {
+        self.dispatch_direct(json!({ "type": "back" }))
+            .map(|_| ())
+            .map_err(|err| err.message)
+    }
+
+    fn home(&mut self) -> Result<(), String> {
+        self.last_opened_app = None;
+        self.dispatch_direct(json!({ "type": "home" }))
+            .map(|_| ())
+            .map_err(|err| err.message)
+    }
+
+    fn recent(&mut self) -> Result<(), String> {
+        self.last_opened_app = None;
+        self.dispatch_direct(json!({ "type": "recent" }))
+            .map(|_| ())
+            .map_err(|err| err.message)
+    }
+
+    fn open_app(&mut self, app: &str, activity: Option<&str>) -> Result<(), String> {
+        let resolved = resolve_cloud_open_target(app, self.platform);
+        let action = if is_url_target(&resolved) {
+            json!({ "type": "openUrl", "url": resolved })
+        } else {
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".to_string(), json!("openApp"));
+            obj.insert("app".to_string(), json!(resolved));
+            if let Some(act) = activity.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("activity".to_string(), json!(act));
+            }
+            Value::Object(obj)
+        };
+        self.dispatch_direct(action).map_err(|err| err.message)?;
+        if !is_url_target(&resolved) && !resolved.is_empty() {
+            self.last_opened_app = Some(resolved);
+        }
+        Ok(())
+    }
+}
+
+/// Executes `f` against an [`InteractEngine`] backed by [`CloudInteractBackend`].
+///
+/// Resolves credentials, selects and validates the cloud device and platform, enforces device
+/// leases, reuses the persisted cloud `task_id` across turns, and persists session continuity.
+///
+/// # Errors
+///
+/// Returns [`CliError`] on missing API key, device resolution failure, lease conflict, or
+/// backend/session errors.
+pub(crate) fn with_cloud_engine<F>(global: &GlobalOptions, f: F) -> Result<CommandOutput, CliError>
+where
+    F: FnOnce(
+        &mut InteractEngine<CloudInteractBackend>,
+        &mut PersistedSession,
+    ) -> Result<CommandOutput, CliError>,
+{
+    let prechecked_key = precheck_explicit_device_lease(global)?;
+    let cfg = resolve_cloud_config()?;
+    let sessions_dir = default_sessions_dir();
+    let leases_path = default_leases_file();
+    with_cloud_engine_at(
+        &cfg,
+        global,
+        &sessions_dir,
+        &leases_path,
+        prechecked_key.as_deref(),
+        f,
+    )
+}
+
+pub(crate) fn with_cloud_engine_at<F>(
+    cfg: &CloudConfig,
+    global: &GlobalOptions,
+    sessions_dir: &Path,
+    leases_path: &Path,
+    prechecked_key: Option<&str>,
+    f: F,
+) -> Result<CommandOutput, CliError>
+where
+    F: FnOnce(
+        &mut InteractEngine<CloudInteractBackend>,
+        &mut PersistedSession,
+    ) -> Result<CommandOutput, CliError>,
+{
+    let resolved = resolve_cloud_engine_target(cfg, global, sessions_dir, leases_path)?;
+    let resolved_key = canonical_device_key(&resolved.device_id);
+    if prechecked_key != Some(resolved_key.as_str()) {
+        enforce_device_lease_at(
+            leases_path,
+            &resolved.device_id,
+            global.lease.as_deref(),
+            global.wait_secs.unwrap_or(0),
+        )?;
+    }
+
+    let session_key = global.session.clone().unwrap_or_else(|| {
+        default_session_key(true, resolved.target_platform, &resolved.device_id)
+    });
+    let _lock = SessionLockGuard::acquire(sessions_dir, &session_key)?;
+    // INVARIANT: recheck lease against the concrete cloud device ID after acquiring the session lock.
+    enforce_device_lease_at(
+        leases_path,
+        &resolved.device_id,
+        global.lease.as_deref(),
+        global.wait_secs.unwrap_or(0),
+    )?;
+
+    let mut session = match load_session_optional(sessions_dir, &session_key)? {
+        Some(existing)
+            if existing.cloud
+                && canonical_device_key(&existing.device) == resolved_key
+                && existing.platform == resolved.target_platform =>
+        {
+            existing
+        }
+        _ => PersistedSession {
+            key: session_key.clone(),
+            platform: resolved.target_platform,
+            device: resolved.device_id.clone(),
+            endpoint: None,
+            cloud: true,
+            cloud_task_id: None,
+            seq: 0,
+            snapshot: None,
+        },
+    };
+
+    let backend = CloudInteractBackend::new(
+        cfg.clone(),
+        resolved.mobile_platform,
+        resolved.device_id,
+        global.lease.clone(),
+        global.wait_secs.unwrap_or(0),
+        leases_path.to_path_buf(),
+        session.clone(),
+    );
+    let mut engine = InteractEngine::new(backend);
+    engine.restore_persisted(session.seq, session.snapshot.clone());
+
+    let mut result = f(&mut engine, &mut session);
+
+    session
+        .cloud_task_id
+        .clone_from(&engine.backend_mut().session.cloud_task_id);
+    session
+        .device
+        .clone_from(&engine.backend_mut().session.device);
+    let local_snap = engine.take_active_snapshot();
+    let server_seq = engine.backend().last_server_seq;
+    let server_snap = engine.backend_mut().active_server_snapshot.take();
+    session.seq = server_seq.unwrap_or_else(|| engine.seq());
+    session.snapshot = if local_snap.is_some() {
+        server_snap.or(local_snap)
+    } else {
+        None
+    };
+
+    if let Err(err) = &result {
+        if err.code == "driver_error" {
+            if let Some(cloud_err) = engine.backend_mut().take_last_error() {
+                result = Err(cloud_err);
+            }
+        }
+    }
+
+    if result.is_ok() {
+        save_session(sessions_dir, &session)?;
+    } else {
+        let _ = save_session(sessions_dir, &session);
+    }
+
+    result
 }
 
 #[allow(clippy::too_many_lines)]
@@ -888,7 +1708,8 @@ fn send_and_poll_interact(
     device: Option<&str>,
     session: &mut PersistedSession,
     direct: Value,
-    global: &GlobalOptions,
+    lease: Option<&str>,
+    wait_secs: u64,
     leases_path: &Path,
 ) -> Result<CloudInteractStatus, CliError> {
     let agent = cloud_agent();
@@ -917,19 +1738,15 @@ fn send_and_poll_interact(
             .map(ToString::to_string)
             .or_else(|| normalize_concrete_cloud_device_id(Some(&session.device)));
         if let Some(dev_id) = retry_device.as_deref() {
-            enforce_device_lease_at(
-                leases_path,
-                dev_id,
-                global.lease.as_deref(),
-                global.wait_secs.unwrap_or(0),
-            )?;
+            enforce_device_lease_at(leases_path, dev_id, lease, wait_secs)?;
         }
         return send_and_poll_interact(
             cfg,
             retry_device.as_deref(),
             session,
             direct,
-            global,
+            lease,
+            wait_secs,
             leases_path,
         );
     }
@@ -959,12 +1776,7 @@ fn send_and_poll_interact(
         let already_checked =
             device.is_some_and(|d| canonical_device_key(d) == canonical_device_key(assigned));
         if !already_checked {
-            enforce_device_lease_at(
-                leases_path,
-                assigned,
-                global.lease.as_deref(),
-                global.wait_secs.unwrap_or(0),
-            )?;
+            enforce_device_lease_at(leases_path, assigned, lease, wait_secs)?;
         }
         session.device = assigned.to_string();
     }
@@ -983,7 +1795,16 @@ fn send_and_poll_interact(
             })?;
         let p_status = poll_resp.status().as_u16();
         let p_body = poll_resp.body_mut().read_to_string().unwrap_or_default();
+        if p_status == 401 || p_status == 403 {
+            return Err(CliError::runtime(
+                "unauthorized",
+                format!("Lusor Cloud rejected LUSOR_API_KEY (HTTP {p_status}); check your key at {CLOUD_SIGNUP_URL}"),
+            ));
+        }
         if !(200..300).contains(&p_status) {
+            if let Some(stale) = parse_cloud_http_stale_ref(p_status, &p_body) {
+                return Err(stale);
+            }
             return Err(CliError::runtime(
                 "cloud_error",
                 format!(
@@ -1003,12 +1824,7 @@ fn send_and_poll_interact(
                 let already_checked = checked_target
                     .is_some_and(|d| canonical_device_key(d) == canonical_device_key(&assigned));
                 if !already_checked {
-                    enforce_device_lease_at(
-                        leases_path,
-                        &assigned,
-                        global.lease.as_deref(),
-                        global.wait_secs.unwrap_or(0),
-                    )?;
+                    enforce_device_lease_at(leases_path, &assigned, lease, wait_secs)?;
                 }
                 session.device = assigned;
             }
@@ -1288,6 +2104,21 @@ pub fn run_cloud_swipe(
             "durationMs": duration_ms,
             "taskId": session.cloud_task_id,
         }),
+    ))
+}
+
+/// Runs `phone --cloud swipe-catch`.
+///
+/// # Errors
+///
+/// Returns exit-2 `unsupported_cloud_option` because guarded flick-catch runs on local devices.
+pub fn run_cloud_swipe_catch(
+    _global: &GlobalOptions,
+    _spec: &crate::cli::SwipeCatchSpec,
+) -> Result<CommandOutput, CliError> {
+    Err(CliError::bad_request(
+        "unsupported_cloud_option",
+        "swipe-catch is a local-device gesture and is not supported with --cloud; omit --cloud to run on a local Android or iOS device",
     ))
 }
 

@@ -1,4 +1,5 @@
-//! Zero-LLM-key local BFS app walker (`phone walk`) with safety denylist and atomic checkpoints.
+//! Zero-LLM-key BFS app walker (`phone walk`) over local or Lusor Cloud devices with safety
+//! denylist and atomic checkpoints.
 //!
 //! Explores safe labeled interactive controls over real Android and iOS UI trees using
 //! [`InteractEngine`], records a canonical [`AppMap`], and supports `--checkpoint` / `--resume`,
@@ -14,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use lusor_drivers::interact::{
-    InteractBackend, InteractElement, InteractEngine, SnapshotScreen, Target,
+    InteractBackend, InteractElement, InteractEngine, InteractError, SnapshotScreen, Target,
 };
 use lusor_format::Platform;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use serde_json::json;
 
 use crate::backend::{map_interact_error, resolve_app_target, with_local_engine};
 use crate::cli::{GlobalOptions, OutputFormat, WalkSpec};
+use crate::cloud::with_cloud_engine;
 use crate::map::{
     effective_control_label, fingerprint_snapshot, format_map_compact, format_map_markdown,
     frame_contains, is_scroll_or_page_container, map_name, own_element_label, read_safe_json_file,
@@ -33,6 +35,7 @@ use crate::output::{
     is_snapshot_element_interactive, parse_formatted_interactivity, short_role, CliError,
     CommandOutput,
 };
+use crate::walk_terms::{match_localized_term, match_resource_id};
 
 /// Default maximum tap steps for `phone walk`.
 pub const DEFAULT_WALK_MAX_STEPS: usize = 20;
@@ -43,7 +46,8 @@ pub const WALK_CHECKPOINT_VERSION: u32 = 1;
 
 const DEFAULT_SETTLE_DELAY: Duration = Duration::from_millis(350);
 
-/// Normalized destructive, auth, payment, communication, and back control denylist.
+/// Normalized destructive, auth, payment, communication, and back control denylist (English).
+/// Other languages live in `walk_terms`.
 pub const WALK_DENYLIST: &[&str] = &[
     "delete",
     "remove",
@@ -55,9 +59,18 @@ pub const WALK_DENYLIST: &[&str] = &[
     "log out",
     "logout",
     "uninstall",
+    "force stop",
+    "disable",
+    "clear data",
+    "clear storage",
     "purchase",
     "buy",
     "pay",
+    "payment",
+    "payments",
+    "transfer",
+    "donate",
+    "confirm",
     "checkout",
     "subscribe",
     "order",
@@ -66,6 +79,9 @@ pub const WALK_DENYLIST: &[&str] = &[
     "publish",
     "call",
     "dial",
+    "sign in",
+    "log in",
+    "login",
     "password",
     "passcode",
     "pin",
@@ -299,9 +315,14 @@ fn fold_arabic_label(raw: &str) -> String {
         .collect()
 }
 
-/// Returns the matching denylist term if `label` contains any blocked word or phrase.
+/// Returns the matching denylist term if `label` contains any blocked word or phrase, in English
+/// (including our Arabic terms, folded) or in one of the languages of `walk_terms`.
 #[must_use]
 pub fn match_denylist_term(label: &str) -> Option<&'static str> {
+    match_english_term(label).or_else(|| match_localized_term(label))
+}
+
+fn match_english_term(label: &str) -> Option<&'static str> {
     let normalized = fold_arabic_label(&map_name(label));
     if normalized.is_empty() {
         return None;
@@ -477,7 +498,7 @@ fn check_element_denylist(el: &InteractElement, label: &str) -> Option<&'static 
             return Some(term);
         }
     }
-    None
+    el.id.as_deref().and_then(match_resource_id)
 }
 
 /// Loads a [`WalkCheckpoint`] from disk, refusing symlinks, non-regular files, unsupported
@@ -617,25 +638,28 @@ fn normalize_path_for_comparison(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Executes `phone walk` against a local device.
+/// Executes `phone walk` against a local or Lusor Cloud (`--cloud`) device.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] if `--cloud` is passed or if device/filesystem operations fail.
+/// Returns [`CliError`] if device resolution, cloud auth/API, or filesystem operations fail.
 pub fn run_walk(global: &GlobalOptions, spec: &WalkSpec) -> Result<CommandOutput, CliError> {
-    if global.cloud {
-        return Err(CliError::bad_request(
-            "unsupported",
-            "`phone walk` runs locally against a connected iPhone or Android device (omit --cloud)",
-        ));
-    }
-
     let config = WalkRunConfig::from_spec(spec);
     validate_walk_output_paths(
         config.out_path.as_deref(),
         config.checkpoint_path.as_deref(),
         config.resume_path.as_deref(),
     )?;
+    if global.cloud {
+        return with_cloud_engine(global, |engine, _| {
+            let outcome = execute_walk(engine, &config)?;
+            let mut out = format_walk_output(&outcome, &config, global.output_format());
+            if let serde_json::Value::Object(obj) = &mut out.json {
+                obj.insert("mode".to_string(), json!("cloud"));
+            }
+            Ok(out)
+        });
+    }
     with_local_engine(global, |engine, _| {
         let outcome = execute_walk(engine, &config)?;
         Ok(format_walk_output(
@@ -725,17 +749,22 @@ pub fn execute_walk<B: InteractBackend>(
     if state.app.is_none() {
         state.app.clone_from(&target_app);
     }
-    if state.root_screen_key.is_none() {
-        state.root_screen_key = Some(current_fp.key.clone());
+    let current_is_target_app = target_app
+        .as_deref()
+        .is_none_or(|a| current_fp.app.eq_ignore_ascii_case(a));
+    if current_is_target_app {
+        if state.root_screen_key.is_none() {
+            state.root_screen_key = Some(current_fp.key.clone());
+        }
+        state
+            .screen_depths
+            .entry(current_fp.key.clone())
+            .or_insert(0);
+        state
+            .route_from_root
+            .entry(current_fp.key.clone())
+            .or_default();
     }
-    state
-        .screen_depths
-        .entry(current_fp.key.clone())
-        .or_insert(0);
-    state
-        .route_from_root
-        .entry(current_fp.key.clone())
-        .or_default();
 
     // Seed BFS frontier from known screens (ordered by depth) plus the current screen.
     let mut frontier: VecDeque<String> = VecDeque::new();
@@ -752,7 +781,7 @@ pub fn execute_walk<B: InteractBackend>(
             frontier.push_back(key);
         }
     }
-    if enqueued.insert(current_fp.key.clone()) {
+    if current_is_target_app && enqueued.insert(current_fp.key.clone()) {
         frontier.push_front(current_fp.key.clone());
     }
 
@@ -813,11 +842,25 @@ pub fn execute_walk<B: InteractBackend>(
             r#ref: cand.r#ref.clone(),
             seq: Some(current_snap.seq),
         };
-        if engine.tap(&tap_target).is_err() {
+        if let Err(err) = engine.tap(&tap_target) {
             // Refresh after a stale or missing element and persist checkpoint before continuing.
             current_snap = engine.state().map_err(map_interact_error)?;
             current_fp = fingerprint_snapshot(&current_snap);
             state.record_screen(&current_fp);
+            if matches!(err, InteractError::StaleRef(_)) && current_fp.key != focus_key {
+                let same_app = target_app
+                    .as_deref()
+                    .is_none_or(|a| current_fp.app.eq_ignore_ascii_case(a));
+                if same_app {
+                    state
+                        .screen_depths
+                        .entry(current_fp.key.clone())
+                        .or_insert(focus_depth);
+                    if enqueued.insert(current_fp.key.clone()) {
+                        frontier.push_front(current_fp.key.clone());
+                    }
+                }
+            }
             if let Some(cp_path) = &config.checkpoint_path {
                 write_json_atomic(cp_path, &state.to_checkpoint())?;
             }
@@ -883,15 +926,22 @@ pub fn execute_walk<B: InteractBackend>(
 
         // If we moved away from `focus_key` and still have budget, step back once to finish sibling
         // controls at `focus_depth` before descending deeper.
-        if steps_this_run < config.max_steps
-            && current_fp.key != focus_key
-            && step_back_once(engine, &current_snap, target_app.as_deref()).is_ok()
-        {
-            sleep_if_nonzero(config.settle_delay);
-            if let Ok(back_snap) = engine.state() {
-                current_fp = fingerprint_snapshot(&back_snap);
-                current_snap = back_snap;
-                state.record_screen(&current_fp);
+        if steps_this_run < config.max_steps && current_fp.key != focus_key {
+            match step_back_once(engine, &current_snap, target_app.as_deref()) {
+                Ok(()) => {
+                    sleep_if_nonzero(config.settle_delay);
+                    if let Ok(back_snap) = engine.state() {
+                        current_fp = fingerprint_snapshot(&back_snap);
+                        current_snap = back_snap;
+                        state.record_screen(&current_fp);
+                    }
+                }
+                Err(InteractError::StaleRef(_)) => {
+                    current_snap = engine.state().map_err(map_interact_error)?;
+                    current_fp = fingerprint_snapshot(&current_snap);
+                    state.record_screen(&current_fp);
+                }
+                Err(_) => {}
             }
         }
     }
@@ -966,8 +1016,17 @@ fn navigate_to_screen<B: InteractBackend>(
 
     // Attempt 1: press Back up to twice to return to an ancestor screen.
     for _ in 0..2 {
-        if step_back_once(engine, current_snap, target_app).is_err() {
-            break;
+        match step_back_once(engine, current_snap, target_app) {
+            Ok(()) => {}
+            Err(InteractError::StaleRef(_)) => {
+                *current_snap = engine.state().map_err(map_interact_error)?;
+                *current_fp = fingerprint_snapshot(current_snap);
+                if current_fp.key == target_key {
+                    return Ok(true);
+                }
+                break;
+            }
+            Err(_) => break,
         }
         sleep_if_nonzero(settle_delay);
         *current_snap = engine.state().map_err(map_interact_error)?;
@@ -1003,7 +1062,11 @@ fn navigate_to_screen<B: InteractBackend>(
             r#ref: ref_tok,
             seq: Some(current_snap.seq),
         };
-        if engine.tap(&tap).is_err() {
+        if let Err(err) = engine.tap(&tap) {
+            if matches!(err, InteractError::StaleRef(_)) {
+                *current_snap = engine.state().map_err(map_interact_error)?;
+                *current_fp = fingerprint_snapshot(current_snap);
+            }
             return Ok(false);
         }
         sleep_if_nonzero(settle_delay);
@@ -1074,13 +1137,30 @@ fn find_safe_replay_target(screen: &SnapshotScreen, step_label: &str) -> Option<
     None
 }
 
+fn check_back_control_denylist(el: &InteractElement) -> Option<&'static str> {
+    if let Some(term) = el.id.as_deref().and_then(match_resource_id) {
+        return Some(term);
+    }
+    for field in [el.desc.as_deref(), el.text.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(term) = match_denylist_term(field) {
+            if !matches!(term, "back" | "navigate up") {
+                return Some(term);
+            }
+        }
+    }
+    None
+}
+
 fn step_back_once<B: InteractBackend>(
     engine: &mut InteractEngine<B>,
     current_snap: &SnapshotScreen,
     target_app: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), InteractError> {
     if engine.platform() == Platform::Android {
-        return engine.back().map_err(|e| e.to_string());
+        return engine.back();
     }
     // On iOS, look for a visible Back / Navigate up button in the current snapshot first.
     let back_ref = current_snap
@@ -1090,8 +1170,13 @@ fn step_back_once<B: InteractBackend>(
         .find_map(|(idx, el)| {
             let lbl = own_element_label(el)?;
             let norm = map_name(&lbl);
-            (norm == "back" || norm == "navigate up")
-                .then(|| el.r#ref.clone().unwrap_or_else(|| format!("e{idx}")))
+            if norm != "back" && norm != "navigate up" {
+                return None;
+            }
+            if check_back_control_denylist(el).is_some() {
+                return None;
+            }
+            Some(el.r#ref.clone().unwrap_or_else(|| format!("e{idx}")))
         });
     if let Some(ref_tok) = back_ref {
         return engine
@@ -1099,13 +1184,14 @@ fn step_back_once<B: InteractBackend>(
                 r#ref: ref_tok,
                 seq: Some(current_snap.seq),
             })
-            .map(|_| ())
-            .map_err(|e| e.to_string());
+            .map(|_| ());
     }
     if let Some(app_id) = target_app {
-        return engine.open_app(app_id, None).map_err(|e| e.to_string());
+        return engine.open_app(app_id, None);
     }
-    Err("no iOS back control found".to_string())
+    Err(InteractError::NotFound(
+        "no iOS back control found".to_string(),
+    ))
 }
 
 fn sleep_if_nonzero(delay: Duration) {

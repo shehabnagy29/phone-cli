@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 1,
+  "app": "com.airbnb.android",
+  "platform": "android",
+  "sanitized": true,
+  "screens": [
+    {
+      "key": "k716156f1f6b594b5b6617a02f03a31f8",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",3],[\"CheckBox\",4],[\"ComposeView\",1],[\"FrameLayout\",3],[\"HorizontalScrollView\",1],[\"ImageView\",1],[\"LinearLayout\",2],[\"TextView\",8],[\"View\",62]],2]",
+      "controls": [
+        "Filters, 0 filters applied"
+      ]
+    },
+    {
+      "key": "k8a0f7a580d6022a330a2aab9a60ae4f3",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",1],[\"ComposeView\",1],[\"FrameLayout\",3],[\"LinearLayout\",2],[\"ScrollView\",1],[\"View\",17]],2]",
+      "controls": []
+    },
+    {
+      "key": "k386e5db9a73daf59cc5ed5af72ea22dc",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",13],[\"ComposeView\",1],[\"FrameLayout\",3],[\"HorizontalScrollView\",1],[\"LinearLayout\",2],[\"TextView\",8],[\"View\",67]],2]",
+      "controls": []
+    },
+    {
+      "key": "kd61878bcf1f5e02bc1752d09447834ab",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",3],[\"ComposeView\",1],[\"EditText\",1],[\"FrameLayout\",3],[\"LinearLayout\",2],[\"TextView\",12],[\"View\",74]],4]",
+      "controls": []
+    },
+    {
+      "key": "kbe9650d071192174745d2f2b4caa1d56",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",1],[\"ComposeView\",1],[\"EditText\",1],[\"FrameLayout\",3],[\"LinearLayout\",2],[\"View\",41]],2]",
+      "controls": [
+        "Back"
+      ]
+    },
+    {
+      "key": "k2c6f1643167b3bcaa815e04aeea31f66",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",2],[\"ComposeView\",1],[\"EditText\",1],[\"FrameLayout\",3],[\"LinearLayout\",2],[\"TextView\",9],[\"View\",49]],2]",
+      "controls": [
+        "Back",
+        "Clear"
+      ]
+    },
+    {
+      "key": "k44e49e6658723007da30683338f0a1cb",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",1],[\"ComposeView\",1],[\"FrameLayout\",3],[\"ImageView\",1],[\"LinearLayout\",2],[\"TextView\",2],[\"View\",32]],2]",
+      "controls": [
+        "How it works"
+      ]
+    },
+    {
+      "key": "k871b38e67dba22504ce2d722dad0e4c7",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",4],[\"ComposeView\",1],[\"FrameLayout\",3],[\"LinearLayout\",2],[\"RadioButton\",4],[\"TextView\",51],[\"View\",145]],2]",
+      "controls": [
+        "How price colors work"
+      ]
+    },
+    {
+      "key": "ke02872615aac11d036bf7d5f1f273628",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",3],[\"ComposeView\",1],[\"FrameLayout\",3],[\"LinearLayout\",2],[\"ScrollView\",1],[\"TextView\",11],[\"View\",62]],2]",
+      "controls": []
+    },
+    {
+      "key": "k80273f4e40e2747865a96609510c57d2",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",2],[\"CheckBox\",4],[\"ComposeView\",1],[\"FrameLayout\",3],[\"HorizontalScrollView\",1],[\"ImageView\",1],[\"LinearLayout\",2],[\"TextView\",9],[\"View\",61]],2]",
+      "controls": [
+        "Filters, 0 filters applied"
+      ]
+    },
+    {
+      "key": "kbc8739a4b4e0310e9539a08eed742d07",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",3],[\"ComposeView\",1],[\"EditText\",2],[\"FrameLayout\",3],[\"ImageView\",1],[\"LinearLayout\",2],[\"RadioButton\",4],[\"SeekBar\",2],[\"TextView\",8],[\"View\",56]],2]",
+      "controls": [
+        "Any",
+        "Home",
+        "Room",
+        "Hotel"
+      ]
+    },
+    {
+      "key": "k8d34df6e0aad735d667b75ac76f89c98",
+      "app": "com.airbnb.android",
+      "title": "help us improve your experience",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",3],[\"FrameLayout\",15],[\"LinearLayout\",4],[\"RecyclerView\",1],[\"RelativeLayout\",1],[\"TextView\",1],[\"ViewGroup\",2]],15]",
+      "controls": [
+        "Accept all",
+        "Only necessary",
+        "Manage preferences"
+      ]
+    },
+    {
+      "key": "k46f9ac6ca2bae6ed5c381a9f46ff099a",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",13],[\"ComposeView\",1],[\"FrameLayout\",3],[\"HorizontalScrollView\",1],[\"LinearLayout\",2],[\"TextView\",10],[\"View\",63]],2]",
+      "controls": [
+        "Philadelphia. World-class dining.",
+        "Fort Lauderdale. Prime beach spot.",
+        "Orlando. Top destination.",
+        "Washington D.C.. For the National Mall."
+      ]
+    },
+    {
+      "key": "k6197dbe0dcf4190c87a36bfa9a3af61e",
+      "app": "com.airbnb.android",
+      "title": "",
+      "layout": "[\"com.airbnb.android\",[[\"Button\",3],[\"CheckBox\",4],[\"ComposeView\",1],[\"FrameLayout\",3],[\"HorizontalScrollView\",1],[\"ImageView\",2],[\"LinearLayout\",2],[\"TextView\",11],[\"View\",63]],2]",
+      "controls": [
+        "Filters, 0 filters applied"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "k386e5db9a73daf59cc5ed5af72ea22dc",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Start your search"
+      },
+      "to": "kd61878bcf1f5e02bc1752d09447834ab",
+      "count": 1
+    },
+    {
+      "from": "k716156f1f6b594b5b6617a02f03a31f8",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Filters, 0 filters applied"
+      },
+      "to": "kbc8739a4b4e0310e9539a08eed742d07",
+      "count": 1
+    },
+    {
+      "from": "ke02872615aac11d036bf7d5f1f273628",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search"
+      },
+      "to": "k80273f4e40e2747865a96609510c57d2",
+      "count": 1
+    },
+    {
+      "from": "kd61878bcf1f5e02bc1752d09447834ab",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Search destinations"
+      },
+      "to": "kbe9650d071192174745d2f2b4caa1d56",
+      "count": 1
+    },
+    {
+      "from": "k2c6f1643167b3bcaa815e04aeea31f66",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Austin, TX"
+      },
+      "to": "k44e49e6658723007da30683338f0a1cb",
+      "count": 1
+    },
+    {
+      "from": "k871b38e67dba22504ce2d722dad0e4c7",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Flexible"
+      },
+      "to": "ke02872615aac11d036bf7d5f1f273628",
+      "count": 1
+    },
+    {
+      "from": "k8a0f7a580d6022a330a2aab9a60ae4f3",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k386e5db9a73daf59cc5ed5af72ea22dc",
+      "count": 1
+    },
+    {
+      "from": "kbc8739a4b4e0310e9539a08eed742d07",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Close"
+      },
+      "to": "k716156f1f6b594b5b6617a02f03a31f8",
+      "count": 1
+    },
+    {
+      "from": "k8d34df6e0aad735d667b75ac76f89c98",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Only necessary"
+      },
+      "to": "k8a0f7a580d6022a330a2aab9a60ae4f3",
+      "count": 1
+    },
+    {
+      "from": "k46f9ac6ca2bae6ed5c381a9f46ff099a",
+      "app": "com.airbnb.android",
+      "action": {
+        "verb": "tap",
+        "kind": "label",
+        "value": "Homes in Baltimore"
+      },
+      "to": "k6197dbe0dcf4190c87a36bfa9a3af61e",
+      "count": 1
+    }
+  ]
+}

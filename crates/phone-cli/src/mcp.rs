@@ -13,18 +13,34 @@
 //!   configuration snippets for Claude Code, Cursor, Codex, and Pi.
 
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::fs;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lusor_drivers::interact::{Point, Selector, Target};
+#[cfg(unix)]
+use rustix::fs::{
+    mkdirat, open as rustix_open, openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
+};
+#[cfg(unix)]
+use rustix::io::Errno;
 use serde_json::{json, Value};
 use url::Url;
 
+use crate::backend::png_dimensions;
 use crate::browser_bridge::{is_allowed_ws_origin, is_valid_loopback_host};
 use crate::cli::{
     normalize_press_key_name, BrowserProtocol, CdpAction, Command, DevicesAction, Direction,
@@ -35,7 +51,9 @@ use crate::cli::{
 use crate::dispatch_command;
 use crate::lease::validate_wait_secs;
 use crate::live::{constant_time_eq, generate_csrf_token};
-use crate::output::{emit_interactive_notice, write_stdout_line, CliError, CommandOutput, EXIT_OK};
+use crate::output::{
+    decode_base64, emit_interactive_notice, write_stdout_line, CliError, CommandOutput, EXIT_OK,
+};
 use crate::session::validate_session_key;
 use crate::vision::sha256_bytes_hex;
 
@@ -44,6 +62,8 @@ const STREAMABLE_HTTP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_HTTP_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// Environment variable fallback for operator-only `phone mcp --screenshot-dir <dir>`.
+pub const MCP_SCREENSHOT_DIR_ENV: &str = "PHONE_CLI_MCP_SCREENSHOT_DIR";
 /// Default loopback bind address for `phone mcp --http`.
 pub const DEFAULT_MCP_HTTP_BIND: &str = "127.0.0.1:8788";
 /// Default Streamable HTTP MCP endpoint URL for `phone mcp add --http`.
@@ -68,6 +88,9 @@ const MCP_MAP_PATH_REJECTED_MSG: &str =
     "phone_map_* over MCP accepts inline 'map' JSON only and does not read host files; use CLI 'phone map ... <path>' locally";
 const MCP_X86SIM_BIN_REJECTED_MSG: &str =
     "x86simBin is not accepted in MCP tool arguments; configure the x86sim executable at startup via --x86sim-bin, X86SIM_BIN, or PATH";
+const MCP_SCREENSHOT_DIR_REJECTED_MSG: &str =
+    "screenshotDir is not accepted in MCP tool arguments; configure the screenshot directory at startup via --screenshot-dir or PHONE_CLI_MCP_SCREENSHOT_DIR";
+const MAX_MCP_AUTO_SCREENSHOT_SUFFIX: usize = 1000;
 const MCP_VISION_OVERRIDE_REJECTED_MSG: &str =
     "vision binary, dylib, cache directory, output path, and model URL overrides are not accepted in MCP tool arguments; configure local vision models on the host via `phone setup vision`";
 const MCP_VISION_FORBIDDEN_KEYS: &[&str] = &[
@@ -82,9 +105,824 @@ const MCP_VISION_FORBIDDEN_KEYS: &[&str] = &[
     "somPath",
 ];
 
+/// Operator-configured MCP screenshot output root anchored to an opened directory handle on
+/// Unix so post-startup renames or symlink swaps along ancestor paths cannot redirect writes.
+#[derive(Debug, Clone)]
+pub struct McpScreenshotRoot {
+    canonical_path: PathBuf,
+    #[cfg(unix)]
+    dir_fd: Arc<OwnedFd>,
+}
+
+impl McpScreenshotRoot {
+    /// Validates, canonicalizes, and opens an operator-configured MCP screenshot directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns exit-2 [`CliError`] (`invalid_screenshot_dir`) if `dir` is empty, contains NUL,
+    /// does not exist, cannot be canonicalized, or cannot be opened as a non-symlink directory.
+    pub fn open(dir: &Path) -> Result<Self, CliError> {
+        let raw = dir.to_string_lossy();
+        if raw.trim().is_empty() {
+            return Err(CliError::bad_request(
+                "invalid_screenshot_dir",
+                "--screenshot-dir must be a non-empty existing directory path",
+            ));
+        }
+        if raw.contains('\0') {
+            return Err(CliError::bad_request(
+                "invalid_screenshot_dir",
+                "--screenshot-dir cannot contain NUL bytes",
+            ));
+        }
+        let canonical = fs::canonicalize(dir).map_err(|err| {
+            CliError::bad_request(
+                "invalid_screenshot_dir",
+                format!(
+                    "--screenshot-dir \"{}\" must exist and be an accessible directory: {err}",
+                    dir.display()
+                ),
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            let fd = rustix_open(
+                &canonical,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                let io_err = io::Error::from(err);
+                CliError::bad_request(
+                    "invalid_screenshot_dir",
+                    format!(
+                        "--screenshot-dir \"{}\" must be an accessible directory: {io_err}",
+                        dir.display()
+                    ),
+                )
+            })?;
+            Ok(Self {
+                canonical_path: canonical,
+                dir_fd: Arc::new(fd),
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            let meta = fs::symlink_metadata(&canonical).map_err(|err| {
+                CliError::bad_request(
+                    "invalid_screenshot_dir",
+                    format!(
+                        "failed to inspect --screenshot-dir \"{}\": {err}",
+                        canonical.display()
+                    ),
+                )
+            })?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(CliError::bad_request(
+                    "invalid_screenshot_dir",
+                    format!("--screenshot-dir \"{}\" must be a directory", dir.display()),
+                ));
+            }
+            Ok(Self {
+                canonical_path: canonical,
+            })
+        }
+    }
+
+    /// Returns the canonical path recorded when the screenshot root was opened.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn dir_fd(&self) -> BorrowedFd<'_> {
+        self.dir_fd.as_fd()
+    }
+}
+
+/// Validates and canonicalizes an operator-configured MCP screenshot output directory.
+///
+/// # Errors
+///
+/// Returns exit-2 [`CliError`] (`invalid_screenshot_dir`) if `dir` is empty, contains NUL,
+/// does not exist, cannot be canonicalized, or is not a directory.
+pub fn validate_mcp_screenshot_dir(dir: &Path) -> Result<PathBuf, CliError> {
+    McpScreenshotRoot::open(dir).map(|root| root.canonical_path)
+}
+
+/// Resolves and opens the operator-configured MCP screenshot root from explicit
+/// `--screenshot-dir` or `PHONE_CLI_MCP_SCREENSHOT_DIR`, failing closed when configured to an
+/// invalid path.
+///
+/// # Errors
+///
+/// Returns exit-2 [`CliError`] (`invalid_screenshot_dir`) when a configured directory does not
+/// exist, cannot be canonicalized, or cannot be opened as a non-symlink directory.
+pub fn resolve_mcp_screenshot_root(
+    explicit: Option<&str>,
+) -> Result<Option<McpScreenshotRoot>, CliError> {
+    if let Some(raw) = explicit {
+        return McpScreenshotRoot::open(Path::new(raw)).map(Some);
+    }
+    let Some(env_val) = std::env::var_os(MCP_SCREENSHOT_DIR_ENV) else {
+        return Ok(None);
+    };
+    let lossy = env_val.to_string_lossy();
+    if lossy.contains('\0') {
+        return Err(CliError::bad_request(
+            "invalid_screenshot_dir",
+            format!("{MCP_SCREENSHOT_DIR_ENV} cannot contain NUL bytes"),
+        ));
+    }
+    if lossy.trim().is_empty() {
+        return Ok(None);
+    }
+    McpScreenshotRoot::open(Path::new(&env_val)).map(Some)
+}
+
+/// Resolves the operator-configured MCP screenshot directory from explicit `--screenshot-dir`
+/// or `PHONE_CLI_MCP_SCREENSHOT_DIR`, failing closed when configured to an invalid path.
+///
+/// # Errors
+///
+/// Returns exit-2 [`CliError`] (`invalid_screenshot_dir`) when a configured directory does not
+/// exist, cannot be canonicalized, or is not a directory.
+pub fn resolve_mcp_screenshot_dir(explicit: Option<&str>) -> Result<Option<PathBuf>, CliError> {
+    resolve_mcp_screenshot_root(explicit).map(|opt| opt.map(|root| root.canonical_path))
+}
+
+fn parse_confined_relative_segments(raw: &str) -> Result<Vec<OsString>, CliError> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(CliError::bad_request(
+            "unsafe_path",
+            "screenshot path must be a non-empty relative filename inside --screenshot-dir",
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(CliError::bad_request(
+            "unsafe_path",
+            "screenshot path cannot contain NUL bytes",
+        ));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(CliError::bad_request(
+            "unsafe_path",
+            "screenshot path must be a relative filename inside --screenshot-dir (no leading or trailing path separators)",
+        ));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(CliError::bad_request(
+            "unsafe_path",
+            "screenshot path must not include a drive prefix",
+        ));
+    }
+    #[cfg(not(windows))]
+    if raw.contains('\\') {
+        return Err(CliError::bad_request(
+            "unsafe_path",
+            "screenshot path must use '/' separators without backslashes",
+        ));
+    }
+
+    for part in raw.split(['/', '\\']) {
+        if part.is_empty() {
+            return Err(CliError::bad_request(
+                "unsafe_path",
+                "screenshot path contains an empty path component",
+            ));
+        }
+        if part == "." {
+            return Err(CliError::bad_request(
+                "unsafe_path",
+                "screenshot path must not contain '.' segments",
+            ));
+        }
+        if part == ".." {
+            return Err(CliError::bad_request(
+                "unsafe_path",
+                "screenshot path must not contain '..' traversal segments",
+            ));
+        }
+    }
+
+    let mut segments = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return Err(CliError::bad_request(
+                        "unsafe_path",
+                        "screenshot path contains an empty component",
+                    ));
+                }
+                segments.push(seg.to_os_string());
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(CliError::bad_request(
+                    "unsafe_path",
+                    "screenshot path must be relative to --screenshot-dir",
+                ));
+            }
+            Component::ParentDir => {
+                return Err(CliError::bad_request(
+                    "unsafe_path",
+                    "screenshot path must not contain '..' traversal segments",
+                ));
+            }
+            Component::CurDir => {
+                return Err(CliError::bad_request(
+                    "unsafe_path",
+                    "screenshot path must not contain '.' segments",
+                ));
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(CliError::bad_request(
+            "unsafe_path",
+            "screenshot path must name a file inside --screenshot-dir",
+        ));
+    }
+    Ok(segments)
+}
+
+#[cfg(unix)]
+fn map_dir_open_errno(err: Errno, display_path: &Path) -> CliError {
+    if matches!(err, Errno::LOOP | Errno::NOTDIR) {
+        return CliError::bad_request(
+            "unsafe_path",
+            format!(
+                "refusing symlink or non-directory component inside --screenshot-dir: {}",
+                display_path.display()
+            ),
+        );
+    }
+    CliError::runtime(
+        "io_error",
+        format!(
+            "failed to inspect {} inside --screenshot-dir: {}",
+            display_path.display(),
+            io::Error::from(err)
+        ),
+    )
+}
+
+#[cfg(unix)]
+fn preflight_confined_screenshot_target(
+    root: &McpScreenshotRoot,
+    segments: &[OsString],
+) -> Result<(), CliError> {
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur_dir: Option<OwnedFd> = None;
+    let mut display_path = root.canonical_path.clone();
+    let parent_count = segments.len().saturating_sub(1);
+
+    for seg in &segments[..parent_count] {
+        display_path.push(seg);
+        let parent_fd = cur_dir.as_ref().map_or_else(|| root.dir_fd(), AsFd::as_fd);
+        match openat(parent_fd, seg, dir_flags, Mode::empty()) {
+            Ok(next_fd) => {
+                cur_dir = Some(next_fd);
+            }
+            Err(Errno::NOENT) => return Ok(()),
+            Err(err) => return Err(map_dir_open_errno(err, &display_path)),
+        }
+    }
+
+    let leaf = &segments[segments.len() - 1];
+    display_path.push(leaf);
+    let parent_fd = cur_dir.as_ref().map_or_else(|| root.dir_fd(), AsFd::as_fd);
+    match statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => {
+            let ftype = FileType::from_raw_mode(stat.st_mode);
+            if ftype == FileType::Symlink {
+                return Err(CliError::bad_request(
+                    "unsafe_path",
+                    format!(
+                        "refusing symlink target inside --screenshot-dir: {}",
+                        display_path.display()
+                    ),
+                ));
+            }
+            if ftype == FileType::Directory {
+                return Err(CliError::bad_request(
+                    "unsafe_path",
+                    format!(
+                        "screenshot target inside --screenshot-dir is a directory: {}",
+                        display_path.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(Errno::NOENT) => Ok(()),
+        Err(err) => Err(CliError::runtime(
+            "io_error",
+            format!(
+                "failed to inspect {}: {}",
+                display_path.display(),
+                io::Error::from(err)
+            ),
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn open_or_create_parent_dir_unix(
+    root: &McpScreenshotRoot,
+    parent_segments: &[OsString],
+) -> Result<(Option<OwnedFd>, PathBuf), CliError> {
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_mode = Mode::RUSR | Mode::WUSR | Mode::XUSR;
+    let mut cur_dir: Option<OwnedFd> = None;
+    let mut display_path = root.canonical_path.clone();
+
+    for seg in parent_segments {
+        display_path.push(seg);
+        let parent_fd = cur_dir.as_ref().map_or_else(|| root.dir_fd(), AsFd::as_fd);
+        let next_fd = match openat(parent_fd, seg, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                match mkdirat(parent_fd, seg, dir_mode) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(err) => {
+                        return Err(CliError::runtime(
+                            "io_error",
+                            format!(
+                                "failed to create subdirectory {} inside --screenshot-dir: {}",
+                                display_path.display(),
+                                io::Error::from(err)
+                            ),
+                        ));
+                    }
+                }
+                openat(parent_fd, seg, dir_flags, Mode::empty())
+                    .map_err(|err| map_dir_open_errno(err, &display_path))?
+            }
+            Err(err) => return Err(map_dir_open_errno(err, &display_path)),
+        };
+        cur_dir = Some(next_fd);
+    }
+
+    Ok((cur_dir, display_path))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_exclusive_leaf_unix(
+    parent_fd: BorrowedFd<'_>,
+    leaf: &OsStr,
+    display_path: &Path,
+) -> Result<fs::File, CliError> {
+    let file_flags =
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file_mode = Mode::RUSR | Mode::WUSR;
+    match openat(parent_fd, leaf, file_flags, file_mode) {
+        Ok(fd) => Ok(fs::File::from(fd)),
+        Err(Errno::EXIST) => {
+            if let Ok(stat) = statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                let ftype = FileType::from_raw_mode(stat.st_mode);
+                if ftype == FileType::Symlink {
+                    return Err(CliError::bad_request(
+                        "unsafe_path",
+                        format!(
+                            "refusing symlink target inside --screenshot-dir: {}",
+                            display_path.display()
+                        ),
+                    ));
+                }
+                if ftype == FileType::Directory {
+                    return Err(CliError::bad_request(
+                        "unsafe_path",
+                        format!(
+                            "screenshot target inside --screenshot-dir is a directory: {}",
+                            display_path.display()
+                        ),
+                    ));
+                }
+            }
+            Err(CliError::bad_request(
+                "already_exists",
+                format!(
+                    "refusing to overwrite existing screenshot file: {}",
+                    display_path.display()
+                ),
+            ))
+        }
+        Err(Errno::LOOP | Errno::ISDIR) => Err(CliError::bad_request(
+            "unsafe_path",
+            format!(
+                "refusing symlink or directory target inside --screenshot-dir: {}",
+                display_path.display()
+            ),
+        )),
+        Err(err) => Err(CliError::runtime(
+            "io_error",
+            format!(
+                "failed to create screenshot file {}: {}",
+                display_path.display(),
+                io::Error::from(err)
+            ),
+        )),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn write_file_and_cleanup_on_error_at<W>(
+    parent_fd: BorrowedFd<'_>,
+    leaf: &OsStr,
+    display_path: &Path,
+    mut file: fs::File,
+    write_fn: W,
+) -> Result<(), CliError>
+where
+    W: FnOnce(&mut fs::File) -> io::Result<()>,
+{
+    if let Err(err) = write_fn(&mut file) {
+        drop(file);
+        // INVARIANT: cleanup stays anchored to the opened parent directory fd so post-open path
+        // swaps can never redirect unlink outside the screenshot root.
+        let _ = unlinkat(parent_fd, leaf, AtFlags::empty());
+        return Err(CliError::runtime(
+            "io_error",
+            format!(
+                "failed to write screenshot {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn write_mcp_screenshot_exclusive(
+    root: &McpScreenshotRoot,
+    rel_path: Option<&str>,
+    png_bytes: &[u8],
+) -> Result<PathBuf, CliError> {
+    if let Some(rel) = rel_path {
+        let segments = parse_confined_relative_segments(rel)?;
+        let parent_count = segments.len().saturating_sub(1);
+        let (parent_dir, mut display_path) =
+            open_or_create_parent_dir_unix(root, &segments[..parent_count])?;
+        let leaf = segments[segments.len() - 1].as_os_str();
+        display_path.push(leaf);
+        let parent_fd = parent_dir
+            .as_ref()
+            .map_or_else(|| root.dir_fd(), AsFd::as_fd);
+        let file = open_exclusive_leaf_unix(parent_fd, leaf, &display_path)?;
+        write_file_and_cleanup_on_error_at(parent_fd, leaf, &display_path, file, |f| {
+            f.write_all(png_bytes).and_then(|()| f.sync_all())
+        })?;
+        return Ok(display_path);
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    for suffix in 0..=MAX_MCP_AUTO_SCREENSHOT_SUFFIX {
+        let file_name = if suffix == 0 {
+            format!("phone-screenshot-{ts}.png")
+        } else {
+            format!("phone-screenshot-{ts}-{suffix}.png")
+        };
+        let display_path = root.canonical_path.join(&file_name);
+        let leaf = OsStr::new(&file_name);
+        match open_exclusive_leaf_unix(root.dir_fd(), leaf, &display_path) {
+            Ok(file) => {
+                write_file_and_cleanup_on_error_at(
+                    root.dir_fd(),
+                    leaf,
+                    &display_path,
+                    file,
+                    |f| f.write_all(png_bytes).and_then(|()| f.sync_all()),
+                )?;
+                return Ok(display_path);
+            }
+            Err(err) if err.code == "already_exists" => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(CliError::runtime(
+        "already_exists",
+        format!(
+            "all auto-named screenshot filenames already exist in {}",
+            root.canonical_path.display()
+        ),
+    ))
+}
+
+#[cfg(not(unix))]
+fn ensure_confined_screenshot_root_non_unix(canonical_root: &Path) -> Result<(), CliError> {
+    let root_meta = fs::symlink_metadata(canonical_root).map_err(|err| {
+        CliError::runtime(
+            "io_error",
+            format!(
+                "failed to inspect --screenshot-dir {}: {err}",
+                canonical_root.display()
+            ),
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(CliError::bad_request(
+            "unsafe_path",
+            format!(
+                "--screenshot-dir {} is no longer a regular directory",
+                canonical_root.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_confined_parent_dir_non_unix(cur: &Path) -> Result<(), CliError> {
+    fs::DirBuilder::new().create(cur).map_err(|err| {
+        CliError::runtime(
+            "io_error",
+            format!(
+                "failed to create subdirectory {} inside --screenshot-dir: {err}",
+                cur.display()
+            ),
+        )
+    })?;
+    let meta = fs::symlink_metadata(cur).map_err(|err| {
+        CliError::runtime(
+            "io_error",
+            format!("failed to verify subdirectory {}: {err}", cur.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CliError::bad_request(
+            "unsafe_path",
+            format!(
+                "refusing symlink directory component inside --screenshot-dir: {}",
+                cur.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_confined_screenshot_target_non_unix(
+    canonical_root: &Path,
+    segments: &[OsString],
+    create_parents: bool,
+) -> Result<PathBuf, CliError> {
+    ensure_confined_screenshot_root_non_unix(canonical_root)?;
+
+    let mut cur = canonical_root.to_path_buf();
+    let parent_count = segments.len().saturating_sub(1);
+    for seg in &segments[..parent_count] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CliError::bad_request(
+                    "unsafe_path",
+                    format!(
+                        "refusing symlink directory component inside --screenshot-dir: {}",
+                        cur.display()
+                    ),
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(CliError::bad_request(
+                    "unsafe_path",
+                    format!(
+                        "parent path inside --screenshot-dir is not a directory: {}",
+                        cur.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if create_parents {
+                    create_confined_parent_dir_non_unix(&cur)?;
+                } else {
+                    let mut full = cur;
+                    for rem in &segments[parent_count..] {
+                        full.push(rem);
+                    }
+                    return Ok(full);
+                }
+            }
+            Err(err) => {
+                return Err(CliError::runtime(
+                    "io_error",
+                    format!("failed to inspect {}: {err}", cur.display()),
+                ));
+            }
+        }
+
+        let canonical_parent = fs::canonicalize(&cur).map_err(|err| {
+            CliError::runtime(
+                "io_error",
+                format!("failed to resolve {}: {err}", cur.display()),
+            )
+        })?;
+        if !canonical_parent.starts_with(canonical_root) {
+            return Err(CliError::bad_request(
+                "unsafe_path",
+                format!(
+                    "screenshot directory {} escapes --screenshot-dir {}",
+                    cur.display(),
+                    canonical_root.display()
+                ),
+            ));
+        }
+    }
+
+    cur.push(&segments[segments.len() - 1]);
+    match fs::symlink_metadata(&cur) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(CliError::bad_request(
+                "unsafe_path",
+                format!(
+                    "refusing symlink target inside --screenshot-dir: {}",
+                    cur.display()
+                ),
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(CliError::bad_request(
+                "unsafe_path",
+                format!(
+                    "screenshot target inside --screenshot-dir is a directory: {}",
+                    cur.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CliError::runtime(
+                "io_error",
+                format!("failed to inspect {}: {err}", cur.display()),
+            ));
+        }
+    }
+
+    Ok(cur)
+}
+
+#[cfg(not(unix))]
+fn preflight_confined_screenshot_target(
+    root: &McpScreenshotRoot,
+    segments: &[OsString],
+) -> Result<(), CliError> {
+    let _ = verify_confined_screenshot_target_non_unix(&root.canonical_path, segments, false)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn open_exclusive_screenshot_file_non_unix(path: &Path) -> Result<fs::File, CliError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    return CliError::bad_request(
+                        "unsafe_path",
+                        format!(
+                            "refusing symlink target inside --screenshot-dir: {}",
+                            path.display()
+                        ),
+                    );
+                }
+                return CliError::bad_request(
+                    "already_exists",
+                    format!(
+                        "refusing to overwrite existing screenshot file: {}",
+                        path.display()
+                    ),
+                );
+            }
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return CliError::bad_request(
+                    "unsafe_path",
+                    format!(
+                        "refusing symlink target inside --screenshot-dir: {}",
+                        path.display()
+                    ),
+                );
+            }
+            CliError::runtime(
+                "io_error",
+                format!("failed to create screenshot file {}: {err}", path.display()),
+            )
+        })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn write_mcp_screenshot_exclusive(
+    root: &McpScreenshotRoot,
+    rel_path: Option<&str>,
+    png_bytes: &[u8],
+) -> Result<PathBuf, CliError> {
+    let canonical_root = &root.canonical_path;
+    if let Some(rel) = rel_path {
+        let segments = parse_confined_relative_segments(rel)?;
+        let dest = verify_confined_screenshot_target_non_unix(canonical_root, &segments, true)?;
+        let mut file = open_exclusive_screenshot_file_non_unix(&dest)?;
+        if let Err(err) = file.write_all(png_bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&dest);
+            return Err(CliError::runtime(
+                "io_error",
+                format!("failed to write screenshot {}: {err}", dest.display()),
+            ));
+        }
+        return Ok(dest);
+    }
+
+    ensure_confined_screenshot_root_non_unix(canonical_root)?;
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    for suffix in 0..=MAX_MCP_AUTO_SCREENSHOT_SUFFIX {
+        let file_name = if suffix == 0 {
+            format!("phone-screenshot-{ts}.png")
+        } else {
+            format!("phone-screenshot-{ts}-{suffix}.png")
+        };
+        let candidate = canonical_root.join(&file_name);
+        if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(CliError::bad_request(
+                "unsafe_path",
+                format!(
+                    "refusing symlink target inside --screenshot-dir: {}",
+                    candidate.display()
+                ),
+            ));
+        }
+        match open_exclusive_screenshot_file_non_unix(&candidate) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(png_bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(CliError::runtime(
+                        "io_error",
+                        format!("failed to write screenshot {}: {err}", candidate.display()),
+                    ));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.code == "already_exists" => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(CliError::runtime(
+        "already_exists",
+        format!(
+            "all auto-named screenshot filenames already exist in {}",
+            canonical_root.display()
+        ),
+    ))
+}
+
 /// Runs the stdio MCP JSON-RPC 2.0 loop until EOF on stdin.
 #[must_use]
 pub fn run_mcp_stdio(defaults: &GlobalOptions) -> u8 {
+    run_mcp_stdio_with_screenshot_root(defaults, None)
+}
+
+/// Runs the stdio MCP JSON-RPC 2.0 loop with an optional canonicalized screenshot output directory.
+#[must_use]
+pub fn run_mcp_stdio_with_screenshot_dir(
+    defaults: &GlobalOptions,
+    screenshot_dir: Option<&Path>,
+) -> u8 {
+    let opened_root = match screenshot_dir {
+        Some(dir) => match McpScreenshotRoot::open(dir) {
+            Ok(root) => Some(root),
+            Err(err) => {
+                return crate::output::emit_error(
+                    &err,
+                    defaults.output_format() == OutputFormat::Json,
+                );
+            }
+        },
+        None => None,
+    };
+    run_mcp_stdio_with_screenshot_root(defaults, opened_root.as_ref())
+}
+
+/// Runs the stdio MCP JSON-RPC 2.0 loop with an optional startup-opened screenshot root handle.
+#[must_use]
+pub fn run_mcp_stdio_with_screenshot_root(
+    defaults: &GlobalOptions,
+    screenshot_root: Option<&McpScreenshotRoot>,
+) -> u8 {
     let _ios_scope = crate::ios_native::IosNativeSessionScope::enter();
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
@@ -97,7 +935,12 @@ pub fn run_mcp_stdio(defaults: &GlobalOptions) -> u8 {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reply) = handle_jsonrpc_line(trimmed, defaults, &dispatch_command) {
+        if let Some(reply) = handle_jsonrpc_line_with_screenshot_root(
+            trimmed,
+            defaults,
+            screenshot_root,
+            &dispatch_command,
+        ) {
             if let Ok(encoded) = serde_json::to_string(&reply) {
                 if writeln!(stdout, "{encoded}").is_err() || stdout.flush().is_err() {
                     return 1;
@@ -113,6 +956,78 @@ pub fn run_mcp_stdio(defaults: &GlobalOptions) -> u8 {
 /// Notifications (messages without `"id"` or `notifications/*`) return `None`.
 #[must_use]
 pub fn handle_jsonrpc_line<F>(line: &str, defaults: &GlobalOptions, executor: &F) -> Option<Value>
+where
+    F: Fn(&GlobalOptions, &Command) -> Result<CommandOutput, CliError>,
+{
+    handle_jsonrpc_line_with_screenshot_root(line, defaults, None, executor)
+}
+
+/// Processes a single JSON-RPC 2.0 line with an optional operator-configured screenshot directory.
+///
+/// Notifications (messages without `"id"` or `notifications/*`) return `None`.
+#[must_use]
+pub fn handle_jsonrpc_line_with_screenshot_dir<F>(
+    line: &str,
+    defaults: &GlobalOptions,
+    screenshot_dir: Option<&Path>,
+    executor: &F,
+) -> Option<Value>
+where
+    F: Fn(&GlobalOptions, &Command) -> Result<CommandOutput, CliError>,
+{
+    let Some(dir) = screenshot_dir else {
+        return handle_jsonrpc_line_with_screenshot_root(line, defaults, None, executor);
+    };
+    match McpScreenshotRoot::open(dir) {
+        Ok(root) => handle_jsonrpc_line_with_screenshot_root(line, defaults, Some(&root), executor),
+        Err(err) => {
+            let parsed: Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(parse_err) => {
+                    return Some(jsonrpc_error(
+                        &Value::Null,
+                        -32700,
+                        &format!("Parse error: {parse_err}"),
+                    ));
+                }
+            };
+            let Some(obj) = parsed.as_object() else {
+                return Some(jsonrpc_error(
+                    &Value::Null,
+                    -32600,
+                    "Invalid Request: expected JSON object",
+                ));
+            };
+            let method = obj.get("method").and_then(Value::as_str);
+            let id = obj.get("id").cloned();
+            if method.is_some_and(|m| m.starts_with("notifications/")) || id.is_none() {
+                return None;
+            }
+            let req_id = id.unwrap_or(Value::Null);
+            let text = serde_json::to_string_pretty(&err.to_json_value())
+                .unwrap_or_else(|_| err.to_compact_text());
+            Some(jsonrpc_ok(
+                &req_id,
+                &json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": err.to_json_value(),
+                    "isError": true
+                }),
+            ))
+        }
+    }
+}
+
+/// Processes a single JSON-RPC 2.0 line with an optional startup-opened screenshot root handle.
+///
+/// Notifications (messages without `"id"` or `notifications/*`) return `None`.
+#[must_use]
+pub fn handle_jsonrpc_line_with_screenshot_root<F>(
+    line: &str,
+    defaults: &GlobalOptions,
+    screenshot_root: Option<&McpScreenshotRoot>,
+    executor: &F,
+) -> Option<Value>
 where
     F: Fn(&GlobalOptions, &Command) -> Result<CommandOutput, CliError>,
 {
@@ -174,9 +1089,16 @@ where
         "ping" => Some(jsonrpc_ok(&req_id, &json!({}))),
         "tools/list" => Some(jsonrpc_ok(
             &req_id,
-            &json!({ "tools": mcp_tool_definitions() }),
+            &json!({ "tools": mcp_tool_definitions_with_options(defaults, screenshot_root.map(McpScreenshotRoot::path)) }),
         )),
-        "tools/call" => Some(handle_tools_call(&req_id, &params, defaults, executor)),
+        "tools/call" => Some(handle_tools_call_with_http_namespace(
+            &req_id,
+            &params,
+            defaults,
+            screenshot_root,
+            None,
+            executor,
+        )),
         other => Some(jsonrpc_error(
             &req_id,
             -32601,
@@ -214,16 +1136,68 @@ fn mcp_call_targets_macos_desktop(global: &GlobalOptions, cmd: &Command) -> bool
             && crate::backend::device_resolves_to_macos(global.device.as_deref()))
 }
 
-fn handle_tools_call<F>(
-    req_id: &Value,
-    params: &Value,
-    defaults: &GlobalOptions,
+fn execute_mcp_screenshot_in_dir<F>(
+    global: &GlobalOptions,
+    root: &McpScreenshotRoot,
+    rel_path: Option<&str>,
+    want_base64: bool,
     executor: &F,
-) -> Value
+) -> Result<CommandOutput, CliError>
 where
     F: Fn(&GlobalOptions, &Command) -> Result<CommandOutput, CliError>,
 {
-    handle_tools_call_with_http_namespace(req_id, params, defaults, None, executor)
+    let capture_cmd = Command::Screenshot {
+        path: None,
+        base64: true,
+    };
+    let out = executor(global, &capture_cmd)?;
+    if out.exit_code != EXIT_OK {
+        return Ok(out);
+    }
+    let encoded = out
+        .json
+        .get("base64")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::runtime(
+                "screenshot_error",
+                "screenshot capture did not return PNG bytes",
+            )
+        })?;
+    let png_bytes = decode_base64(encoded).map_err(|err| {
+        CliError::runtime(
+            "screenshot_error",
+            format!("invalid screenshot base64 payload: {err}"),
+        )
+    })?;
+    let written = write_mcp_screenshot_exclusive(root, rel_path, &png_bytes)?;
+    let written_str = written.display().to_string();
+
+    let text = if want_base64 {
+        format!(
+            "ok: saved screenshot to {written_str} ({} bytes)\n{encoded}",
+            png_bytes.len()
+        )
+    } else {
+        format!(
+            "ok: saved screenshot to {written_str} ({} bytes)",
+            png_bytes.len()
+        )
+    };
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("bytes".to_string(), json!(png_bytes.len()));
+    payload.insert("mimeType".to_string(), json!("image/png"));
+    if let Some((width, height)) = png_dimensions(&png_bytes) {
+        payload.insert("width".to_string(), json!(width));
+        payload.insert("height".to_string(), json!(height));
+    }
+    payload.insert("path".to_string(), json!(written_str));
+    if want_base64 {
+        payload.insert("base64".to_string(), json!(encoded));
+    }
+    Ok(CommandOutput::ok(text, Value::Object(payload)))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -231,6 +1205,7 @@ fn handle_tools_call_with_http_namespace<F>(
     req_id: &Value,
     params: &Value,
     defaults: &GlobalOptions,
+    screenshot_root: Option<&McpScreenshotRoot>,
     http_ctx: Option<McpHttpCallContext<'_>>,
     executor: &F,
 ) -> Value
@@ -260,6 +1235,13 @@ where
         return jsonrpc_error(req_id, -32602, MCP_X86SIM_BIN_REJECTED_MSG);
     }
 
+    if args
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("screenshotDir") || obj.contains_key("screenshot_dir"))
+    {
+        return jsonrpc_error(req_id, -32602, MCP_SCREENSHOT_DIR_REJECTED_MSG);
+    }
+
     if args.as_object().is_some_and(|obj| {
         MCP_VISION_FORBIDDEN_KEYS
             .iter()
@@ -268,20 +1250,22 @@ where
         return jsonrpc_error(req_id, -32602, MCP_VISION_OVERRIDE_REJECTED_MSG);
     }
 
-    let (mut global, cmd) = match parse_mcp_tool_call(name, &args, defaults) {
-        Ok(pair) => pair,
-        Err(err) => {
-            let text = serde_json::to_string_pretty(&err.to_json_value())
-                .unwrap_or_else(|_| err.to_compact_text());
-            return jsonrpc_ok(
-                req_id,
-                &json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": true
-                }),
-            );
-        }
-    };
+    let (mut global, cmd) =
+        match parse_mcp_tool_call_with_screenshot_root(name, &args, defaults, screenshot_root) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let text = serde_json::to_string_pretty(&err.to_json_value())
+                    .unwrap_or_else(|_| err.to_compact_text());
+                return jsonrpc_ok(
+                    req_id,
+                    &json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": err.to_json_value(),
+                        "isError": true
+                    }),
+                );
+            }
+        };
 
     if let Some(ctx) = http_ctx {
         if !ctx.authenticated {
@@ -317,7 +1301,14 @@ where
         }
     }
 
-    match executor(&global, &cmd) {
+    let exec_result = match (&cmd, screenshot_root) {
+        (Command::Screenshot { path, base64 }, Some(root)) if path.is_some() || !*base64 => {
+            execute_mcp_screenshot_in_dir(&global, root, path.as_deref(), *base64, executor)
+        }
+        _ => executor(&global, &cmd),
+    };
+
+    match exec_result {
         Ok(out) => {
             let is_error = out.exit_code != EXIT_OK;
             let structured = out.to_json_envelope();
@@ -327,6 +1318,23 @@ where
                 out.text
             };
             let mut content = vec![json!({ "type": "text", "text": text })];
+            if matches!(cmd, Command::Screenshot { .. }) {
+                if let Some(b64) = structured
+                    .get("base64")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mime = structured
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": mime
+                    }));
+                }
+            }
             if matches!(
                 cmd,
                 Command::Snapshot {
@@ -401,13 +1409,50 @@ where
 /// # Errors
 ///
 /// Returns [`CliError`] for unknown tool names or invalid tool arguments.
-#[allow(clippy::too_many_lines)]
 pub fn parse_mcp_tool_call(
     tool_name: &str,
     args: &Value,
     defaults: &GlobalOptions,
 ) -> Result<(GlobalOptions, Command), CliError> {
+    parse_mcp_tool_call_with_screenshot_dir(tool_name, args, defaults, None)
+}
+
+/// Parses an MCP `tools/call` invocation with an optional operator-configured screenshot root.
+///
+/// # Errors
+///
+/// Returns [`CliError`] for unknown tool names, operator mode-lock conflicts, disabled or unsafe
+/// screenshot paths, or invalid tool arguments.
+pub fn parse_mcp_tool_call_with_screenshot_dir(
+    tool_name: &str,
+    args: &Value,
+    defaults: &GlobalOptions,
+    screenshot_dir: Option<&Path>,
+) -> Result<(GlobalOptions, Command), CliError> {
+    let opened_root = match screenshot_dir {
+        Some(dir) if tool_name == "phone_screenshot" => Some(McpScreenshotRoot::open(dir)?),
+        _ => None,
+    };
+    parse_mcp_tool_call_with_screenshot_root(tool_name, args, defaults, opened_root.as_ref())
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_mcp_tool_call_with_screenshot_root(
+    tool_name: &str,
+    args: &Value,
+    defaults: &GlobalOptions,
+    screenshot_root: Option<&McpScreenshotRoot>,
+) -> Result<(GlobalOptions, Command), CliError> {
     let mut global = defaults.clone();
+    if args
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("screenshotDir") || obj.contains_key("screenshot_dir"))
+    {
+        return Err(CliError::bad_request(
+            "invalid_params",
+            MCP_SCREENSHOT_DIR_REJECTED_MSG,
+        ));
+    }
     if let Some(dev) = args.get("device").and_then(Value::as_str) {
         if !dev.trim().is_empty() {
             global.device = Some(dev.trim().to_string());
@@ -524,8 +1569,34 @@ pub fn parse_mcp_tool_call(
             "cannot combine x86sim* options with wdaUrl or vphone*; pass only one",
         ));
     }
-    if let Some(cloud) = args.get("cloud").and_then(Value::as_bool) {
-        global.cloud = cloud;
+    match args.get("cloud") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(requested)) => {
+            if *requested != defaults.cloud {
+                let msg = if defaults.cloud {
+                    "MCP server is locked to Lusor Cloud mode by the operator (`phone mcp --cloud`); per-call cloud: false is not allowed"
+                } else {
+                    "MCP server is locked to local mode by the operator (`phone mcp`); per-call cloud: true is not allowed"
+                };
+                return Err(CliError::bad_request("mode_locked", msg));
+            }
+        }
+        Some(_) => {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "cloud must be a boolean",
+            ));
+        }
+    }
+    if let Some(raw_humanize) = args.get("humanize") {
+        if let Some(val) = raw_humanize.as_bool() {
+            global.humanize = Some(val);
+        } else if !raw_humanize.is_null() {
+            return Err(CliError::bad_request(
+                "bad_request",
+                "humanize must be a boolean",
+            ));
+        }
     }
     if global.ios_host.is_some() {
         if global.cloud {
@@ -596,6 +1667,31 @@ pub fn parse_mcp_tool_call(
                     ));
                 }
             };
+            if !defaults.cloud && target == DoctorTarget::Cloud {
+                return Err(CliError::bad_request(
+                    "mode_locked",
+                    "MCP server is locked to local mode by the operator (`phone mcp`); phone_doctor target \"cloud\" is not allowed",
+                ));
+            }
+            if defaults.cloud
+                && matches!(
+                    target,
+                    DoctorTarget::Ios | DoctorTarget::Android | DoctorTarget::MacOs
+                )
+            {
+                let name = match target {
+                    DoctorTarget::Ios => "ios",
+                    DoctorTarget::Android => "android",
+                    DoctorTarget::MacOs => "macos",
+                    DoctorTarget::All | DoctorTarget::Cloud => unreachable!(),
+                };
+                return Err(CliError::bad_request(
+                    "mode_locked",
+                    format!(
+                        "MCP server is locked to Lusor Cloud mode by the operator (`phone mcp --cloud`); phone_doctor target \"{name}\" is not allowed"
+                    ),
+                ));
+            }
             Command::Doctor(target)
         }
         "phone_snapshot" => {
@@ -710,6 +1806,7 @@ pub fn parse_mcp_tool_call(
         "phone_tap" => parse_mcp_tap_command(args)?,
         "phone_type" => Command::Type(parse_mcp_type(args)?),
         "phone_swipe" => Command::Swipe(parse_mcp_swipe(args)?),
+        "phone_swipe_catch" => Command::SwipeCatch(parse_mcp_swipe_catch(args)?),
         "phone_scroll" => {
             let dir_str = args
                 .get("direction")
@@ -748,15 +1845,67 @@ pub fn parse_mcp_tool_call(
             }
         }
         "phone_screenshot" => {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let base64 = args
-                .get("base64")
-                .and_then(Value::as_bool)
-                .unwrap_or(path.is_none());
-            Command::Screenshot { path, base64 }
+            let raw_path = match args.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    if screenshot_root.is_none() {
+                        return Err(CliError::bad_request(
+                            "screenshot_path_disabled",
+                            "MCP phone_screenshot returns inline bytes only by default and cannot write host files; omit 'path' or start `phone mcp --screenshot-dir <dir>`",
+                        ));
+                    }
+                    return Err(CliError::bad_request(
+                        "bad_request",
+                        "path must be a string",
+                    ));
+                }
+            };
+            let raw_base64 = match args.get("base64") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Err(CliError::bad_request(
+                        "bad_request",
+                        "base64 must be a boolean",
+                    ));
+                }
+            };
+            match screenshot_root {
+                None => {
+                    if raw_path.is_some() {
+                        return Err(CliError::bad_request(
+                            "screenshot_path_disabled",
+                            "MCP phone_screenshot returns inline bytes only by default and cannot write host files; omit 'path' or start `phone mcp --screenshot-dir <dir>` (or set PHONE_CLI_MCP_SCREENSHOT_DIR)",
+                        ));
+                    }
+                    if raw_base64 == Some(false) {
+                        return Err(CliError::bad_request(
+                            "screenshot_path_disabled",
+                            "MCP phone_screenshot returns inline bytes only by default and cannot disable base64 output; omit 'base64' (or pass base64: true) or start `phone mcp --screenshot-dir <dir>`",
+                        ));
+                    }
+                    Command::Screenshot {
+                        path: None,
+                        base64: true,
+                    }
+                }
+                Some(root) => {
+                    let validated_rel = match raw_path {
+                        Some(rel) => {
+                            let segments = parse_confined_relative_segments(rel)?;
+                            preflight_confined_screenshot_target(root, &segments)?;
+                            Some(rel.to_string())
+                        }
+                        None => None,
+                    };
+                    let base64 = raw_base64.unwrap_or(validated_rel.is_none());
+                    Command::Screenshot {
+                        path: validated_rel,
+                        base64,
+                    }
+                }
+            }
         }
         "phone_browser" | "phone_cdp" => {
             let action = args
@@ -1114,6 +2263,119 @@ fn parse_mcp_swipe(args: &Value) -> Result<SwipeSpec, CliError> {
     ))
 }
 
+fn parse_mcp_u32_opt(
+    args: &Value,
+    camel: &str,
+    snake: &str,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32, CliError> {
+    let raw = args.get(camel).or_else(|| args.get(snake));
+    match raw {
+        None | Some(Value::Null) => Ok(default),
+        Some(val) => {
+            let parsed = val
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| (min..=max).contains(&n))
+                .ok_or_else(|| {
+                    CliError::bad_request(
+                        "bad_request",
+                        format!("{camel} must be an integer between {min} and {max}"),
+                    )
+                })?;
+            Ok(parsed)
+        }
+    }
+}
+
+fn parse_mcp_swipe_catch(args: &Value) -> Result<crate::cli::SwipeCatchSpec, CliError> {
+    use lusor_drivers::humanize::{
+        SwipeCatchOpts, SWIPE_CATCH_DEFAULT_AFTER_MS, SWIPE_CATCH_DEFAULT_DURATION_MS,
+        SWIPE_CATCH_DEFAULT_HOLD_MS, SWIPE_CATCH_MAX_AFTER_MS, SWIPE_CATCH_MAX_DURATION_MS,
+        SWIPE_CATCH_MAX_HOLD_MS, SWIPE_CATCH_MIN_HOLD_MS,
+    };
+
+    let duration_ms = match args
+        .get("ms")
+        .or_else(|| args.get("durationMs"))
+        .or_else(|| args.get("duration_ms"))
+    {
+        None | Some(Value::Null) => SWIPE_CATCH_DEFAULT_DURATION_MS,
+        Some(val) => val
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| (1..=SWIPE_CATCH_MAX_DURATION_MS).contains(&n))
+            .ok_or_else(|| {
+                CliError::bad_request(
+                    "bad_request",
+                    format!("ms must be an integer between 1 and {SWIPE_CATCH_MAX_DURATION_MS}"),
+                )
+            })?,
+    };
+    let catch_after_ms = parse_mcp_u32_opt(
+        args,
+        "catchAfterMs",
+        "catch_after_ms",
+        SWIPE_CATCH_DEFAULT_AFTER_MS,
+        0,
+        SWIPE_CATCH_MAX_AFTER_MS,
+    )?;
+    let catch_hold_ms = parse_mcp_u32_opt(
+        args,
+        "catchHoldMs",
+        "catch_hold_ms",
+        SWIPE_CATCH_DEFAULT_HOLD_MS,
+        SWIPE_CATCH_MIN_HOLD_MS,
+        SWIPE_CATCH_MAX_HOLD_MS,
+    )?;
+    let catch_back_px = parse_mcp_u32_opt(args, "catchBackPx", "catch_back_px", 0, 0, 5_000)?;
+
+    let opts = SwipeCatchOpts {
+        duration_ms,
+        catch_after_ms,
+        catch_hold_ms,
+        catch_back_px,
+    };
+
+    if let Some(dir) = args.get("direction").and_then(Value::as_str) {
+        return Ok(crate::cli::SwipeCatchSpec {
+            target: crate::cli::SwipeCatchTarget::Directed {
+                direction: Direction::parse(dir)?,
+            },
+            opts,
+        });
+    }
+    if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+        args.get("x1").and_then(Value::as_i64),
+        args.get("y1").and_then(Value::as_i64),
+        args.get("x2").and_then(Value::as_i64),
+        args.get("y2").and_then(Value::as_i64),
+    ) {
+        let p1 = Point {
+            x: i32::try_from(x1)
+                .map_err(|_| CliError::bad_request("bad_request", "x1 out of range"))?,
+            y: i32::try_from(y1)
+                .map_err(|_| CliError::bad_request("bad_request", "y1 out of range"))?,
+        };
+        let p2 = Point {
+            x: i32::try_from(x2)
+                .map_err(|_| CliError::bad_request("bad_request", "x2 out of range"))?,
+            y: i32::try_from(y2)
+                .map_err(|_| CliError::bad_request("bad_request", "y2 out of range"))?,
+        };
+        return Ok(crate::cli::SwipeCatchSpec {
+            target: crate::cli::SwipeCatchTarget::Coords { start: p1, end: p2 },
+            opts,
+        });
+    }
+    Err(CliError::bad_request(
+        "bad_request",
+        "phone_swipe_catch requires direction or x1, y1, x2, y2",
+    ))
+}
+
 fn parse_mcp_map_input(args: &Value) -> Result<MapInput, CliError> {
     if args.as_object().is_some_and(|obj| obj.contains_key("path")) {
         return Err(CliError::bad_request(
@@ -1136,45 +2398,130 @@ fn parse_mcp_map_input(args: &Value) -> Result<MapInput, CliError> {
     Ok(MapInput::Inline(map_val.clone()))
 }
 
-/// Returns the list of 15 MCP tool definitions exposed by `phone mcp`.
+/// Returns the list of 16 MCP tool definitions exposed by `phone mcp` in default local bytes-only mode.
+#[must_use]
+pub fn mcp_tool_definitions() -> Vec<Value> {
+    mcp_tool_definitions_for(&GlobalOptions::default())
+}
+
+/// Returns the list of 16 MCP tool definitions tailored to `defaults` (local vs `--cloud`, bytes-only screenshots).
+#[must_use]
+pub fn mcp_tool_definitions_for(defaults: &GlobalOptions) -> Vec<Value> {
+    mcp_tool_definitions_with_options(defaults, None)
+}
+
+/// Returns the list of 16 MCP tool definitions tailored to `defaults` and optional `--screenshot-dir`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn mcp_tool_definitions() -> Vec<Value> {
+pub fn mcp_tool_definitions_with_options(
+    defaults: &GlobalOptions,
+    screenshot_dir: Option<&Path>,
+) -> Vec<Value> {
+    let cloud_mode = defaults.cloud;
+    let platform_enum = if cloud_mode {
+        json!(["ios", "android"])
+    } else {
+        json!(["ios", "android", "macos"])
+    };
+
+    let devices_schema = if cloud_mode {
+        json!({
+            "type": "object",
+            "properties": {
+                "platform": { "type": "string", "enum": ["ios", "android"] },
+                "format": { "type": "string", "enum": ["compact", "markdown", "json"] }
+            }
+        })
+    } else {
+        json!({
+            "type": "object",
+            "properties": {
+                "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
+                "format": { "type": "string", "enum": ["compact", "markdown", "json"] },
+                "wdaUrl": { "type": "string" },
+                "vphoneSock": { "type": "string" },
+                "vphoneUrl": { "type": "string" },
+                "x86simUrl": { "type": "string" },
+                "x86simSock": { "type": "string" }
+            }
+        })
+    };
+
+    let devices_desc = if cloud_mode {
+        "List Lusor Cloud phones (server locked to Lusor Cloud mode)."
+    } else {
+        "List connected local Apple devices (iPhones, iPads, Simulators, vphone-cli 3.x virtual guests, out-of-process Linux x86sim iOS/iPadOS/tvOS/watchOS/visionOS simulators, native macOS desktop) and Android devices (phones, tablets, Android TV, Fire TV, Wear OS) with formFactor and deviceOs metadata (server locked to local mode)."
+    };
+
+    let doctor_schema = if cloud_mode {
+        json!({
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "enum": ["cloud", "all"] }
+            }
+        })
+    } else {
+        json!({
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "enum": ["all", "ios", "android", "macos"] },
+                "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
+                "wdaUrl": { "type": "string" },
+                "vphoneSock": { "type": "string" },
+                "vphoneUrl": { "type": "string" },
+                "x86simUrl": { "type": "string" },
+                "x86simSock": { "type": "string" }
+            }
+        })
+    };
+
+    let doctor_desc = if cloud_mode {
+        "Check Lusor Cloud authentication and connectivity (server locked to Lusor Cloud mode)."
+    } else {
+        "Check local iOS, vphone, x86sim, Android, and macOS desktop drivers (server locked to local mode)."
+    };
+
+    let (screenshot_desc, screenshot_schema) = if screenshot_dir.is_some() {
+        (
+            "Capture a PNG screenshot of the screen as inline image bytes, or write exclusively to a relative filename inside the operator-configured --screenshot-dir (never overwrites existing files).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Optional relative filename inside the operator-configured --screenshot-dir (no absolute paths, '..', '.', or symlinks; fails if the file already exists)."
+                    },
+                    "base64": {
+                        "type": "boolean",
+                        "description": "Return inline base64 PNG bytes and an MCP image content block (defaults to true when path is omitted)."
+                    },
+                    "device": { "type": "string" },
+                    "platform": { "type": "string", "enum": platform_enum },
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
+                }
+            }),
+        )
+    } else {
+        (
+            "Capture a PNG screenshot of the screen and return inline image bytes only (writes no host files).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string" },
+                    "platform": { "type": "string", "enum": platform_enum },
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
+                }
+            }),
+        )
+    };
+
     vec![
-        tool_def(
-            "phone_devices",
-            "List connected local Apple devices (iPhones, iPads, Simulators, vphone-cli 3.x virtual guests, out-of-process Linux x86sim iOS/iPadOS/tvOS/watchOS/visionOS simulators, native macOS desktop), Android devices (phones, tablets, Android TV, Fire TV, Wear OS), or Lusor Cloud phones with formFactor and deviceOs metadata.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "format": { "type": "string", "enum": ["compact", "markdown", "json"] },
-                    "cloud": { "type": "boolean" },
-                    "wdaUrl": { "type": "string" },
-                    "vphoneSock": { "type": "string" },
-                    "vphoneUrl": { "type": "string" },
-                    "x86simUrl": { "type": "string" },
-                    "x86simSock": { "type": "string" }
-                }
-            }),
-        ),
-        tool_def(
-            "phone_doctor",
-            "Check local iOS/vphone/x86sim/Android/macOS desktop drivers or Lusor Cloud authentication.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "target": { "type": "string", "enum": ["all", "ios", "android", "macos", "cloud"] },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
-                    "wdaUrl": { "type": "string" },
-                    "vphoneSock": { "type": "string" },
-                    "vphoneUrl": { "type": "string" },
-                    "x86simUrl": { "type": "string" },
-                    "x86simSock": { "type": "string" }
-                }
-            }),
-        ),
+        tool_def("phone_devices", devices_desc, devices_schema, cloud_mode),
+        tool_def("phone_doctor", doctor_desc, doctor_schema, cloud_mode),
         tool_def(
             "phone_snapshot",
             "Read the current UI tree stamped with generational seq and e0..eN refs (iOS, Android, or native macOS desktop), optionally fusing zero-key local hybrid vision (read: \"hybrid\") and returning a PNG screenshot or Set-of-Mark (som: true) overlay.",
@@ -1187,13 +2534,13 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "screenshot": { "type": "boolean", "description": "Capture a PNG screenshot alongside the UI tree and return it as an image content block (default false)." },
                     "format": { "type": "string", "enum": ["compact", "markdown", "json"] },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
+                    "platform": { "type": "string", "enum": platform_enum },
                     "session": { "type": "string" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_read",
@@ -1207,13 +2554,13 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "screenshot": { "type": "boolean", "description": "Capture a PNG screenshot alongside the screen read and return it as an image content block (default false)." },
                     "format": { "type": "string", "enum": ["markdown", "compact", "json"] },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
+                    "platform": { "type": "string", "enum": platform_enum },
                     "session": { "type": "string" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_tap",
@@ -1231,14 +2578,15 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "index": { "type": "integer" },
                     "long": { "type": "boolean", "description": "Press and hold instead of a quick tap (default false)." },
                     "durationMs": { "type": "integer", "minimum": 50, "maximum": 10000, "description": "Hold duration in milliseconds for long tap (implies long: true; default 600)." },
+                    "humanize": { "type": "boolean", "description": "Use natural touch motion with clamped coordinate jitter and natural tap hold (default false)." },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
+                    "platform": { "type": "string", "enum": platform_enum },
                     "session": { "type": "string" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_type",
@@ -1256,14 +2604,15 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "index": { "type": "integer" },
                     "clear": { "type": "boolean" },
                     "submit": { "type": "boolean" },
+                    "humanize": { "type": "boolean", "description": "Use natural per-chunk typing cadence (default false)." },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
+                    "platform": { "type": "string", "enum": platform_enum },
                     "session": { "type": "string" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_swipe",
@@ -1277,14 +2626,40 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "x2": { "type": "integer" },
                     "y2": { "type": "integer" },
                     "ms": { "type": "integer" },
+                    "humanize": { "type": "boolean", "description": "Use natural curved Bezier swipe motion with ease-in-out timing (default false)." },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
+                    "platform": { "type": "string", "enum": platform_enum },
                     "session": { "type": "string" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
+        ),
+        tool_def(
+            "phone_swipe_catch",
+            "Perform a guarded flick swipe followed by a catch stop to brake scroll momentum cleanly inside screen bounds.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "x1": { "type": "integer" },
+                    "y1": { "type": "integer" },
+                    "x2": { "type": "integer" },
+                    "y2": { "type": "integer" },
+                    "ms": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Flick duration in milliseconds (default 300)." },
+                    "catchAfterMs": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Delay in milliseconds between flick lift and catch touch (default 150)." },
+                    "catchHoldMs": { "type": "integer", "minimum": 100, "maximum": 300, "description": "Catch hold duration in milliseconds (default 150)." },
+                    "catchBackPx": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Distance in pixels/points to step back along the swipe axis before catching (default 0)." },
+                    "humanize": { "type": "boolean", "description": "Apply natural touch motion alongside swipe-catch (default false)." },
+                    "device": { "type": "string" },
+                    "platform": { "type": "string", "enum": platform_enum },
+                    "session": { "type": "string" },
+                    "lease": { "type": "string" },
+                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
+                }
+            }),
+            cloud_mode,
         ),
         tool_def(
             "phone_scroll",
@@ -1295,14 +2670,15 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                     "amount": { "type": "number" },
+                    "humanize": { "type": "boolean", "description": "Use natural curved scroll motion with ease-in-out timing (default false)." },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
+                    "platform": { "type": "string", "enum": platform_enum },
                     "session": { "type": "string" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_press",
@@ -1316,13 +2692,13 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                         "description": "Key name, alias, or macOS modifier chord (for example home, back, enter, cmd+c, cmd+shift+p, dpad_up, dpad_center, select, menu, play_pause, stem_primary, crown)."
                     },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
+                    "platform": { "type": "string", "enum": platform_enum },
                     "session": { "type": "string" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_open",
@@ -1333,30 +2709,19 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": { "type": "string" },
                     "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
+                    "platform": { "type": "string", "enum": platform_enum },
                     "session": { "type": "string" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_screenshot",
-            "Capture a PNG screenshot of the screen (save to path or return base64).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "base64": { "type": "boolean" },
-                    "device": { "type": "string" },
-                    "platform": { "type": "string", "enum": ["ios", "android", "macos"] },
-                    "cloud": { "type": "boolean" },
-                    "session": { "type": "string" },
-                    "lease": { "type": "string" },
-                    "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
-                }
-            }),
+            screenshot_desc,
+            screenshot_schema,
+            cloud_mode,
         ),
         tool_def(
             "phone_browser",
@@ -1376,11 +2741,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "cdpCompat": { "type": "boolean" },
                     "device": { "type": "string" },
                     "platform": { "type": "string", "enum": ["ios", "android"] },
-                    "cloud": { "type": "boolean" },
                     "lease": { "type": "string" },
                     "waitSecs": { "type": "integer", "minimum": 0, "maximum": 3600 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_map_show",
@@ -1393,6 +2758,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "format": { "type": "string", "enum": ["compact", "markdown", "json", "mermaid"] }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_map_route",
@@ -1408,6 +2774,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "maxDepth": { "type": "integer", "minimum": 1, "maximum": 8 }
                 }
             }),
+            cloud_mode,
         ),
         tool_def(
             "phone_map_validate",
@@ -1420,11 +2787,12 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "strict": { "type": "boolean", "description": "Require sanitized == true, canonical SHA-256 screen keys, no unknown fields, and reject raw point edges." }
                 }
             }),
+            cloud_mode,
         ),
     ]
 }
 
-fn tool_def(name: &str, description: &str, mut input_schema: Value) -> Value {
+fn tool_def(name: &str, description: &str, mut input_schema: Value, cloud_mode: bool) -> Value {
     const IOS_HOST_TOOLS: &[&str] = &[
         "phone_devices",
         "phone_doctor",
@@ -1433,13 +2801,14 @@ fn tool_def(name: &str, description: &str, mut input_schema: Value) -> Value {
         "phone_tap",
         "phone_type",
         "phone_swipe",
+        "phone_swipe_catch",
         "phone_scroll",
         "phone_press",
         "phone_open",
         "phone_screenshot",
         "phone_browser",
     ];
-    if IOS_HOST_TOOLS.contains(&name) {
+    if !cloud_mode && IOS_HOST_TOOLS.contains(&name) {
         if let Some(props) = input_schema
             .get_mut("properties")
             .and_then(Value::as_object_mut)
@@ -1658,6 +3027,8 @@ pub struct McpHttpConfig {
     pub bearer_token: Option<String>,
     /// Optional name of the environment variable from which `bearer_token` was read (never the value).
     pub bearer_token_env: Option<String>,
+    /// Optional operator-configured directory confining MCP `phone_screenshot` file writes.
+    pub screenshot_dir: Option<PathBuf>,
 }
 
 /// Public startup metadata reported by [`McpHttpServer::info`].
@@ -1709,6 +3080,7 @@ struct ToolDispatchJob {
     req_id: Value,
     params: Value,
     defaults: GlobalOptions,
+    screenshot_root: Option<McpScreenshotRoot>,
     http_session_key: String,
     http_authenticated: bool,
     deadline: Instant,
@@ -1720,6 +3092,7 @@ struct ToolDispatchJob {
 struct McpHttpState {
     port: u16,
     defaults: GlobalOptions,
+    screenshot_root: Option<McpScreenshotRoot>,
     bearer_token: Option<String>,
     tool_timeout: Duration,
     sessions: Mutex<HashMap<String, McpHttpSession>>,
@@ -1760,6 +3133,36 @@ impl McpHttpServer {
 
     pub(crate) fn bind_with_executor_and_timeout<F>(
         config: McpHttpConfig,
+        tool_timeout: Duration,
+        executor: F,
+    ) -> Result<Self, CliError>
+    where
+        F: Fn(&GlobalOptions, &Command) -> Result<CommandOutput, CliError> + Send + 'static,
+    {
+        if !config.bind.ip().is_loopback() {
+            return Err(CliError::bad_request(
+                "forbidden_bind",
+                format!(
+                    "refusing non-loopback bind address {}; `phone mcp --http` only binds to loopback",
+                    config.bind
+                ),
+            ));
+        }
+        let validated_screenshot_root = match &config.screenshot_dir {
+            Some(dir) => Some(McpScreenshotRoot::open(dir)?),
+            None => None,
+        };
+        Self::bind_with_root_executor_and_timeout(
+            config,
+            validated_screenshot_root,
+            tool_timeout,
+            executor,
+        )
+    }
+
+    fn bind_with_root_executor_and_timeout<F>(
+        config: McpHttpConfig,
+        screenshot_root: Option<McpScreenshotRoot>,
         tool_timeout: Duration,
         executor: F,
     ) -> Result<Self, CliError>
@@ -1824,6 +3227,7 @@ impl McpHttpServer {
                         &job.req_id,
                         &job.params,
                         &job.defaults,
+                        job.screenshot_root.as_ref(),
                         Some(McpHttpCallContext {
                             session_namespace: job.http_session_key.as_str(),
                             authenticated: job.http_authenticated,
@@ -1851,6 +3255,7 @@ impl McpHttpServer {
         let state = Arc::new(McpHttpState {
             port: local_addr.port(),
             defaults: config.defaults,
+            screenshot_root,
             bearer_token: config.bearer_token,
             tool_timeout,
             sessions: Mutex::new(HashMap::new()),
@@ -1943,13 +3348,29 @@ impl McpHttpServer {
 /// # Errors
 ///
 /// Returns [`CliError`] if the bind address is non-loopback, `--bearer-token-env` is unset or
-/// empty, or binding the socket fails.
+/// empty, `--screenshot-dir` / `PHONE_CLI_MCP_SCREENSHOT_DIR` is invalid, or binding fails.
 pub fn run_mcp_http(
     global: &GlobalOptions,
     bind: &str,
     bearer_token_env: Option<&str>,
 ) -> Result<CommandOutput, CliError> {
+    run_mcp_http_with_screenshot_dir(global, bind, bearer_token_env, None)
+}
+
+/// Starts the loopback Streamable HTTP MCP server with an explicit optional `--screenshot-dir`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if the bind address is non-loopback, `--bearer-token-env` is unset or
+/// empty, `--screenshot-dir` / `PHONE_CLI_MCP_SCREENSHOT_DIR` is invalid, or binding fails.
+pub fn run_mcp_http_with_screenshot_dir(
+    global: &GlobalOptions,
+    bind: &str,
+    bearer_token_env: Option<&str>,
+    screenshot_dir: Option<&str>,
+) -> Result<CommandOutput, CliError> {
     let bind_addr = parse_loopback_bind_addr(bind)?;
+    let resolved_screenshot_root = resolve_mcp_screenshot_root(screenshot_dir)?;
     let bearer_token = match bearer_token_env {
         Some(env_name) => {
             validate_env_var_name(env_name)?;
@@ -1975,12 +3396,20 @@ pub fn run_mcp_http(
         None => None,
     };
 
-    let server = McpHttpServer::bind(McpHttpConfig {
-        bind: bind_addr,
-        defaults: global.clone(),
-        bearer_token,
-        bearer_token_env: bearer_token_env.map(ToString::to_string),
-    })?;
+    let server = McpHttpServer::bind_with_root_executor_and_timeout(
+        McpHttpConfig {
+            bind: bind_addr,
+            defaults: global.clone(),
+            bearer_token,
+            bearer_token_env: bearer_token_env.map(ToString::to_string),
+            screenshot_dir: resolved_screenshot_root
+                .as_ref()
+                .map(|root| root.path().to_path_buf()),
+        },
+        resolved_screenshot_root,
+        MCP_HTTP_TOOL_TIMEOUT,
+        dispatch_command,
+    )?;
 
     let info = server.info().clone();
     let payload = info.to_json_value();
@@ -2890,7 +4319,15 @@ fn handle_mcp_http_post(
 
     let reply = match method {
         "ping" => jsonrpc_ok(&req_id, &json!({})),
-        "tools/list" => jsonrpc_ok(&req_id, &json!({ "tools": mcp_tool_definitions() })),
+        "tools/list" => jsonrpc_ok(
+            &req_id,
+            &json!({
+                "tools": mcp_tool_definitions_with_options(
+                    &state.defaults,
+                    state.screenshot_root.as_ref().map(McpScreenshotRoot::path)
+                )
+            }),
+        ),
         "tools/call" => {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -2900,6 +4337,7 @@ fn handle_mcp_http_post(
                 req_id: req_id.clone(),
                 params,
                 defaults: state.defaults.clone(),
+                screenshot_root: state.screenshot_root.clone(),
                 http_session_key: session_snapshot.session_key,
                 http_authenticated: state.bearer_token.is_some(),
                 deadline: job_deadline,

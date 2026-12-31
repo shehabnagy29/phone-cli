@@ -1,0 +1,483 @@
+{
+  "schemaVersion": 1,
+  "app": "com.google.android.youtube",
+  "platform": "android",
+  "sanitized": true,
+  "screens": [
+    {
+      "key": "k9f1c7fd460c18dbe4ea7b91901bd19d7",
+      "app": "com.google.android.youtube",
+      "title": "Home",
+      "layout": "button,image,view|pivot_bar,toolbar",
+      "controls": [
+        "Search",
+        "Home",
+        "Shorts",
+        "Create",
+        "Subscriptions",
+        "You"
+      ]
+    },
+    {
+      "key": "ka183c922eff3cd1422d580ff702b1929",
+      "app": "com.google.android.youtube",
+      "title": "Search",
+      "layout": "button,image,input,text|search_box,results_recycler_view",
+      "controls": [
+        "Navigate up",
+        "Voice search",
+        "com.google.android.youtube:id/search_edit_text"
+      ]
+    },
+    {
+      "key": "k3995e90d18477bf58dddd501d9841c47",
+      "app": "com.google.android.youtube",
+      "title": "Search results",
+      "layout": "button,image,text,view|search_box,results,pivot_bar",
+      "controls": [
+        "Navigate up",
+        "Clear",
+        "Voice search",
+        "More options",
+        "Home",
+        "Shorts",
+        "Subscriptions",
+        "You"
+      ]
+    },
+    {
+      "key": "ka7475c41a812426495351f516603248b",
+      "app": "com.google.android.youtube",
+      "title": "Search menu",
+      "layout": "text,view|popup_menu",
+      "controls": [
+        "Search filters",
+        "Help & feedback"
+      ]
+    },
+    {
+      "key": "k2604985731de7af072ad109fc1f36043",
+      "app": "com.google.android.youtube",
+      "title": "Search filters",
+      "layout": "button,text,view|filter_dialog_content,dialog_spinners,dialog_clouds",
+      "controls": [
+        "Type",
+        "Duration",
+        "Upload date",
+        "Prioritize",
+        "Live",
+        "4K",
+        "HD",
+        "Subtitles/CC",
+        "Creative Commons",
+        "360°",
+        "VR180",
+        "3D",
+        "HDR",
+        "Location",
+        "Purchased",
+        "Cancel",
+        "Apply"
+      ]
+    },
+    {
+      "key": "k9ed7dcf2363e468b9511b3abf2bd1e08",
+      "app": "com.google.android.youtube",
+      "title": "Type options",
+      "layout": "text,view|spinner_dropdown_item",
+      "controls": [
+        "All",
+        "Videos",
+        "Shorts",
+        "Channels",
+        "Playlists",
+        "Movies"
+      ]
+    },
+    {
+      "key": "k5915149037398de9540181550b2a22a7",
+      "app": "com.google.android.youtube",
+      "title": "Duration options",
+      "layout": "text,view|spinner_dropdown_item",
+      "controls": [
+        "Any",
+        "Under 3 minutes",
+        "3 - 20 minutes",
+        "Over 20 minutes"
+      ]
+    },
+    {
+      "key": "ka9f6b7572534b598feb1c08741dc55b4",
+      "app": "com.google.android.youtube",
+      "title": "Upload date options",
+      "layout": "text,view|spinner_dropdown_item",
+      "controls": [
+        "Anytime",
+        "Today",
+        "This week",
+        "This month",
+        "This year"
+      ]
+    },
+    {
+      "key": "k90a9b5f312a9bb02fcdfdbbcf7558572",
+      "app": "com.google.android.youtube",
+      "title": "Prioritize options",
+      "layout": "text,view|spinner_dropdown_item",
+      "controls": [
+        "Relevance",
+        "Popularity"
+      ]
+    },
+    {
+      "key": "k2b45f6a62ddedbfb9f8342ba4a00870b",
+      "app": "com.google.android.youtube",
+      "title": "Video player",
+      "layout": "image,slider,switch,view|player_overlays,watch_panel,video_metadata_layout",
+      "controls": [
+        "Video player",
+        "Autoplay is on",
+        "Captions",
+        "More options",
+        "Pause video",
+        "Enter fullscreen",
+        "Dislike this video",
+        "More actions",
+        "Close minimized player"
+      ]
+    },
+    {
+      "key": "k5a7f9d1687c872dc690263efc314e70d",
+      "app": "com.google.android.youtube",
+      "title": "Player settings",
+      "layout": "image,view|design_bottom_sheet",
+      "controls": [
+        "Quality",
+        "Playback speed",
+        "Captions",
+        "Lock screen",
+        "On-the-go",
+        "More",
+        "Drag handle"
+      ]
+    },
+    {
+      "key": "kad2c1656a402fc73fc9260ade223e5ca",
+      "app": "com.google.android.youtube",
+      "title": "Description",
+      "layout": "image,text,view|engagement_panel,footer",
+      "controls": [
+        "Close",
+        "Google Lens",
+        "Chapters",
+        "Key Concepts",
+        "Show transcript",
+        "Summarize the video"
+      ]
+    },
+    {
+      "key": "kf552edae064e9fab0a22c0493ff15dbb",
+      "app": "com.google.android.youtube",
+      "title": "Chapters",
+      "layout": "image,text,view|engagement_panel",
+      "controls": [
+        "Close"
+      ]
+    },
+    {
+      "key": "kc5c6756652c77798745abcdf35790167",
+      "app": "com.google.android.youtube",
+      "title": "Comments",
+      "layout": "button,text,view|engagement_panel",
+      "controls": [
+        "Close",
+        "Top",
+        "Timed",
+        "Newest"
+      ]
+    },
+    {
+      "key": "k6c85142297657b966d4c60736319d94a",
+      "app": "com.google.android.youtube",
+      "title": "Channel",
+      "layout": "button,image,text,view|appbar_layout,tabs",
+      "controls": [
+        "Navigate up",
+        "Search",
+        "More options",
+        "Home",
+        "Videos",
+        "Shorts",
+        "Live",
+        "Podcasts",
+        "Playlists"
+      ]
+    },
+    {
+      "key": "k3da12029317822a9b8c37b44b24cd0ee",
+      "app": "com.google.android.youtube",
+      "title": "Channel videos",
+      "layout": "button,text,view|chips,results",
+      "controls": [
+        "Latest",
+        "Popular",
+        "Oldest"
+      ]
+    },
+    {
+      "key": "k2bef6cb12e6c67b7a313f7e0dce222f1",
+      "app": "com.google.android.youtube",
+      "title": "Minimized player",
+      "layout": "image,view|slim_status_bar_player_container",
+      "controls": [
+        "Minimized player",
+        "Pause video",
+        "Close minimized player"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "k9f1c7fd460c18dbe4ea7b91901bd19d7",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "Search"
+      },
+      "to": "ka183c922eff3cd1422d580ff702b1929",
+      "count": 2
+    },
+    {
+      "from": "k3995e90d18477bf58dddd501d9841c47",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "Clear"
+      },
+      "to": "ka183c922eff3cd1422d580ff702b1929",
+      "count": 3
+    },
+    {
+      "from": "ka183c922eff3cd1422d580ff702b1929",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "type",
+        "kind": "res",
+        "value": "com.google.android.youtube:id/search_edit_text"
+      },
+      "to": "k3995e90d18477bf58dddd501d9841c47",
+      "count": 3
+    },
+    {
+      "from": "k3995e90d18477bf58dddd501d9841c47",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "More options"
+      },
+      "to": "ka7475c41a812426495351f516603248b",
+      "count": 3
+    },
+    {
+      "from": "ka7475c41a812426495351f516603248b",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "text",
+        "value": "Search filters"
+      },
+      "to": "k2604985731de7af072ad109fc1f36043",
+      "count": 3
+    },
+    {
+      "from": "k2604985731de7af072ad109fc1f36043",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "res",
+        "value": "com.google.android.youtube:id/spinner_0"
+      },
+      "to": "k9ed7dcf2363e468b9511b3abf2bd1e08",
+      "count": 3
+    },
+    {
+      "from": "k9ed7dcf2363e468b9511b3abf2bd1e08",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "text",
+        "value": "Videos"
+      },
+      "to": "k2604985731de7af072ad109fc1f36043",
+      "count": 3
+    },
+    {
+      "from": "k2604985731de7af072ad109fc1f36043",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "res",
+        "value": "com.google.android.youtube:id/spinner_1"
+      },
+      "to": "k5915149037398de9540181550b2a22a7",
+      "count": 3
+    },
+    {
+      "from": "k5915149037398de9540181550b2a22a7",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "text",
+        "value": "3 - 20 minutes"
+      },
+      "to": "k2604985731de7af072ad109fc1f36043",
+      "count": 2
+    },
+    {
+      "from": "k2604985731de7af072ad109fc1f36043",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "res",
+        "value": "com.google.android.youtube:id/spinner_2"
+      },
+      "to": "ka9f6b7572534b598feb1c08741dc55b4",
+      "count": 1
+    },
+    {
+      "from": "k2604985731de7af072ad109fc1f36043",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "res",
+        "value": "com.google.android.youtube:id/spinner_3"
+      },
+      "to": "k90a9b5f312a9bb02fcdfdbbcf7558572",
+      "count": 3
+    },
+    {
+      "from": "k90a9b5f312a9bb02fcdfdbbcf7558572",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "text",
+        "value": "Popularity"
+      },
+      "to": "k2604985731de7af072ad109fc1f36043",
+      "count": 3
+    },
+    {
+      "from": "k2604985731de7af072ad109fc1f36043",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "text",
+        "value": "Apply"
+      },
+      "to": "k3995e90d18477bf58dddd501d9841c47",
+      "count": 2
+    },
+    {
+      "from": "k2604985731de7af072ad109fc1f36043",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "text",
+        "value": "Cancel"
+      },
+      "to": "k3995e90d18477bf58dddd501d9841c47",
+      "count": 1
+    },
+    {
+      "from": "k2b45f6a62ddedbfb9f8342ba4a00870b",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "More options"
+      },
+      "to": "k5a7f9d1687c872dc690263efc314e70d",
+      "count": 2
+    },
+    {
+      "from": "kad2c1656a402fc73fc9260ade223e5ca",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "Chapters"
+      },
+      "to": "kf552edae064e9fab0a22c0493ff15dbb",
+      "count": 2
+    },
+    {
+      "from": "kf552edae064e9fab0a22c0493ff15dbb",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "Close"
+      },
+      "to": "kad2c1656a402fc73fc9260ade223e5ca",
+      "count": 2
+    },
+    {
+      "from": "kad2c1656a402fc73fc9260ade223e5ca",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "Close"
+      },
+      "to": "k2b45f6a62ddedbfb9f8342ba4a00870b",
+      "count": 3
+    },
+    {
+      "from": "kc5c6756652c77798745abcdf35790167",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "Close"
+      },
+      "to": "k2b45f6a62ddedbfb9f8342ba4a00870b",
+      "count": 3
+    },
+    {
+      "from": "k2b45f6a62ddedbfb9f8342ba4a00870b",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "swipe",
+        "kind": "describe",
+        "value": "down on player"
+      },
+      "to": "k2bef6cb12e6c67b7a313f7e0dce222f1",
+      "count": 3
+    },
+    {
+      "from": "k2bef6cb12e6c67b7a313f7e0dce222f1",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "Close minimized player"
+      },
+      "to": "k3995e90d18477bf58dddd501d9841c47",
+      "count": 3
+    },
+    {
+      "from": "k6c85142297657b966d4c60736319d94a",
+      "app": "com.google.android.youtube",
+      "action": {
+        "verb": "tap",
+        "kind": "desc",
+        "value": "Videos"
+      },
+      "to": "k3da12029317822a9b8c37b44b24cd0ee",
+      "count": 2
+    }
+  ]
+}
