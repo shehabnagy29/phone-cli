@@ -3193,6 +3193,8 @@ fn single_quote_sh(value: &str) -> String {
 mod tests {
     use super::*;
 
+    static STUB_ADB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn parses_adb_devices_all_states_and_transports() {
         let output = "\
